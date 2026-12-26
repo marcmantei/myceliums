@@ -268,20 +268,11 @@ impl CallResolutionStats {
 
     /// After re-indexing `changed` incrementally: their unlinked calls are
     /// no longer known (the incremental resolver sees only the changed
-    /// files, so what it leaves unlinked is not comparable), and `deleted`
-    /// files have none.
-    pub fn forget_files<'a>(
-        &mut self,
-        changed: impl IntoIterator<Item = &'a str>,
-        deleted: impl IntoIterator<Item = &'a str>,
-    ) {
+    /// files, so what it leaves unlinked is not comparable).
+    pub fn forget_files<'a>(&mut self, changed: impl IntoIterator<Item = &'a str>) {
         for file in changed {
             self.unlinked_by_caller.remove(file);
             self.stale_files.insert(file.to_string());
-        }
-        for file in deleted {
-            self.unlinked_by_caller.remove(file);
-            self.stale_files.remove(file);
         }
         // The per-name counts follow the per-caller record; an older record
         // has no per-caller entries to derive them from.
@@ -3028,12 +3019,10 @@ mod tests {
         // Incremental re-indexing forgets what it cannot know: the file's
         // per-caller entries and its call sites in the per-name counts.
         let mut recorded = stats.clone();
-        recorded.forget_files(["app.py"], []);
+        recorded.forget_files(["app.py"]);
         assert!(recorded.unlinked_from("app.py", "main").is_empty());
         assert_eq!(recorded.unlinked_named("python", "get"), 0);
         assert!(recorded.is_stale("app.py"));
-        recorded.forget_files([], ["app.py"]);
-        assert!(!recorded.is_stale("app.py"));
     }
 
     // --- re-check of #144: bases the resolver cannot see -------------------

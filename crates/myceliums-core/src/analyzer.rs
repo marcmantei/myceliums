@@ -341,47 +341,14 @@ impl Analyzer {
         Ok(names)
     }
 
-    /// The `extends` bases the last full analysis recorded.
-    async fn recorded_resolution_configs(&self) -> Vec<String> {
-        match self
-            .store
-            .get_index_meta(index_scope::RESOLUTION_CONFIGS_META_KEY)
-            .await
-        {
-            Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Whether re-indexing `changed` (absolute or repository-relative paths)
-    /// needs a full analysis rather than [`analyze_files`](Self::analyze_files):
-    /// one of them is `.myceliums.toml`, a file that decides what JS/TS
-    /// imports bind (`package.json`, a tsconfig, a recorded `extends` base;
-    /// #169) or a configured SCIP index (#219). `analyze_files` reads source
-    /// files only, so it would leave every edge these decide as it was.
-    pub async fn needs_full_analysis(&self, changed: &[PathBuf]) -> bool {
-        let scope = match IndexScope::new(self.config.as_ref()) {
-            Ok(scope) => scope,
-            Err(_) => return true,
-        }
-        .with_resolution_configs(self.recorded_resolution_configs().await);
-        changed.iter().any(|path| {
-            let rel = path.strip_prefix(&self.repo_path).unwrap_or(path);
-            scope.needs_full_analysis(rel)
-        })
-    }
-
-    /// After an incremental re-index of `changed` files (repository-relative)
-    /// or the removal of `deleted` ones: drop their callers' unlinked calls
-    /// from the recorded statistics and mark the changed files as unknown
-    /// until the next full analysis (#169). Best effort, like the record.
-    async fn forget_unlinked_calls(&self, changed: &[String], deleted: &[String]) {
+    /// After an incremental re-index of `changed` files (repository-relative):
+    /// drop their callers' unlinked calls from the recorded statistics and mark
+    /// the files as unknown until the next full analysis (#169). Best effort,
+    /// like the record.
+    async fn forget_unlinked_calls(&self, changed: &[String]) {
         match crate::resolver::CallResolutionStats::load(&self.store).await {
             Ok(Some(mut stats)) => {
-                stats.forget_files(
-                    changed.iter().map(String::as_str),
-                    deleted.iter().map(String::as_str),
-                );
+                stats.forget_files(changed.iter().map(String::as_str));
                 if let Err(e) = stats.record(&self.store).await {
                     warn!("cannot update the call resolution statistics: {e}");
                 }
@@ -641,8 +608,8 @@ impl Analyzer {
     }
 
     /// Records the fingerprints of the text indexed for memory files
-    /// ([`index_scope::INDEXED_TEXT_META_KEY`]). Best effort: without them
-    /// freshness compares with the committed version.
+    /// ([`index_scope::INDEXED_TEXT_META_KEY`]). Best effort: without them a
+    /// new managed block counts as a change.
     async fn record_fingerprints(&self, fingerprints: &std::collections::BTreeMap<String, String>) {
         let json = match serde_json::to_string(fingerprints) {
             Ok(json) => json,
@@ -1842,7 +1809,7 @@ impl Analyzer {
                     .to_string()
             })
             .collect();
-        self.forget_unlinked_calls(&changed_rel, &[]).await;
+        self.forget_unlinked_calls(&changed_rel).await;
         // Name references from elsewhere into the changed files (#179): the
         // deletion below drops them with the files' symbols; they are linked
         // again to the re-indexed symbols by name.
@@ -2435,20 +2402,6 @@ impl Analyzer {
         );
 
         Ok(result)
-    }
-
-    /// Handle a deleted file by removing its data from the store.
-    pub async fn handle_file_deleted(&self, path: &Path) -> Result<()> {
-        let rel_path = path
-            .strip_prefix(&self.repo_path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-        self.store.delete_file_data(&rel_path).await?;
-        self.forget_unlinked_calls(&[], std::slice::from_ref(&rel_path))
-            .await;
-        info!("Removed data for deleted file: {}", rel_path);
-        Ok(())
     }
 
     /// Return a reference to the underlying store.
@@ -3353,12 +3306,11 @@ mod tests {
         assert_eq!(analyze("in.scip").await.unwrap(), 1, "it is empty");
     }
 
-    /// #169: a change to a file that decides what imports bind needs a full
-    /// analysis — by name, a recorded `extends` base, `.myceliums.toml` —
-    /// and an incremental re-index marks its files' unlinked calls unknown
-    /// instead of keeping a record that no longer matches them.
+    /// #169: a full analysis records the `extends` bases that decide what
+    /// imports bind, and an incremental re-index marks its files' unlinked
+    /// calls unknown instead of keeping a record that no longer matches them.
     #[tokio::test]
-    async fn config_changes_need_a_full_analysis_and_incremental_runs_forget_unlinked_calls() {
+    async fn an_analysis_records_extends_bases_and_incremental_runs_forget_unlinked_calls() {
         let dir = TempDir::new().unwrap();
         let root = make_test_root(&dir);
         fs::create_dir_all(root.join("app")).unwrap();
@@ -3386,27 +3338,12 @@ mod tests {
             .unwrap();
         assert!(stats.records_unlinked_calls());
         assert_eq!(stats.unlinked_from("app/main.ts", "main").len(), 1);
-        assert_eq!(
-            analyzer.recorded_resolution_configs().await,
-            ["cfg/base.json"]
-        );
-
-        for (path, full) in [
-            ("app/main.ts", false),
-            ("notes.md", false),
-            ("data.json", false),
-            ("package.json", true),
-            ("app/tsconfig.json", true),
-            ("cfg/base.json", true),
-            (crate::config::CONFIG_FILENAME, true),
-            ("node_modules/x/package.json", false),
-        ] {
-            assert_eq!(
-                analyzer.needs_full_analysis(&[root.join(path)]).await,
-                full,
-                "{path}"
-            );
-        }
+        let bases = analyzer
+            .store()
+            .get_index_meta(index_scope::RESOLUTION_CONFIGS_META_KEY)
+            .await
+            .unwrap();
+        assert_eq!(bases.as_deref(), Some(r#"["cfg/base.json"]"#));
 
         analyzer
             .analyze_files(&[root.join("app/main.ts")])
@@ -3418,15 +3355,6 @@ mod tests {
             .unwrap();
         assert!(stats.unlinked_from("app/main.ts", "main").is_empty());
         assert!(stats.is_stale("app/main.ts"));
-        analyzer
-            .handle_file_deleted(&root.join("app/main.ts"))
-            .await
-            .unwrap();
-        let stats = crate::resolver::CallResolutionStats::load(analyzer.store())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!stats.is_stale("app/main.ts"));
         // A full analysis starts a fresh record.
         fs::write(root.join("app/main.ts"), "export function main() {}\n").unwrap();
         analyzer.store().delete_repo_data().await.unwrap();

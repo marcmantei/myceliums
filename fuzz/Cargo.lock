@@ -4353,6 +4353,7 @@ dependencies = [
  "arrow-array",
  "arrow-data",
  "arrow-schema",
+ "fs4",
  "futures",
  "lancedb",
  "serde",

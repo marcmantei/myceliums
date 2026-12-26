@@ -16,12 +16,15 @@
 //! models run in [`onnx`] (#157).
 
 mod chunking;
+mod loaded_models;
 mod onnx;
 mod text;
 
 pub use chunking::{text_hash, Chunking};
 pub use onnx::{session_threads, BatchLimits, THREADS_ENV};
 pub use text::{is_container, Document, TextTemplate};
+
+use loaded_models::LoadedModels;
 
 use crate::config::EmbeddingSection;
 use crate::error::bail;
@@ -33,7 +36,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
 /// The model cache inside the data directory (`MYCELIUMS_DATA_DIR`, else
@@ -2049,50 +2051,22 @@ pub(crate) fn report_download(status: Option<DownloadStatus>) {
     *current = Some((status, at));
 }
 
-// ── Cached instances ──────────────────────────────────────────────────
+// ── Loaded models ─────────────────────────────────────────────────────
 
-/// One cached instance per key, initialized at most once: concurrent first
-/// uses of the same key wait for the one load, other keys do not.
-type InstanceCache<T> = std::sync::Mutex<HashMap<String, Arc<OnceCell<Arc<T>>>>>;
-
-/// The cell for `key`, created on first use. The map's lock is held only to
-/// find or insert the cell, never during a load.
-fn instance_cell<T>(cache: &InstanceCache<T>, key: &str) -> Arc<OnceCell<Arc<T>>> {
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(key.to_string())
-        .or_default()
-        .clone()
-}
-
-/// Load an instance on the blocking pool: a first use downloads and hashes
-/// hundreds of megabytes, which must not stall a runtime worker.
-async fn load_blocking<T: Send + 'static>(
-    load: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<Arc<T>> {
-    tokio::task::spawn_blocking(load)
-        .await
-        .map_err(|e| anyhow!("the model loading task failed: {e}"))?
-        .map(Arc::new)
-}
-
-/// Embedder instances cached per fingerprint, so a model is loaded at most
-/// once per process even when serving multiple indexes.
-static EMBEDDER_CACHE: std::sync::LazyLock<InstanceCache<Embedder>> =
+/// The loaded embedders, by fingerprint: serving several indexes loads a model
+/// once.
+static EMBEDDERS: std::sync::LazyLock<LoadedModels<Embedder>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Get or initialize a cached embedder for the given metadata.
+/// The embedder for the given metadata, loaded if it is not.
 ///
 /// Concurrent first uses of the same model wait for one load (and one
 /// download); a lookup of another model, or of one already loaded, does not
-/// wait for it. A failed load is not cached: the next call tries again.
+/// wait for it. A failed load is not kept: the next call tries again. A model
+/// that nobody used for a minute or two is unloaded.
 pub async fn get_embedder_for(meta: IndexEmbeddingMeta) -> Result<Arc<Embedder>> {
-    let cell = instance_cell(&EMBEDDER_CACHE, &meta.fingerprint());
-    let embedder = cell
-        .get_or_try_init(|| load_blocking(move || Embedder::new(meta)))
-        .await?;
-    Ok(embedder.clone())
+    let key = meta.fingerprint();
+    EMBEDDERS.get(&key, move || Embedder::new(meta)).await
 }
 
 /// Read the embedding metadata recorded in an index, falling back to the
@@ -2178,12 +2152,12 @@ impl Reranker {
     }
 }
 
-/// Reranker instances cached per registry id.
-static RERANKER_CACHE: std::sync::LazyLock<InstanceCache<Reranker>> =
+/// The loaded rerankers, by registry id.
+static RERANKERS: std::sync::LazyLock<LoadedModels<Reranker>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Get or initialize a cached reranker by registry id (`None` = default),
-/// loaded like [`get_embedder_for`]'s models.
+/// The reranker with this registry id (`None` = default), loaded and unloaded
+/// like [`get_embedder_for`]'s models.
 pub async fn get_reranker(id: Option<&str>) -> Result<Arc<Reranker>> {
     let id = id.unwrap_or(DEFAULT_RERANKER_MODEL);
     let spec = reranker_spec(id).ok_or_else(|| {
@@ -2193,11 +2167,7 @@ pub async fn get_reranker(id: Option<&str>) -> Result<Arc<Reranker>> {
             known_reranker_ids()
         )
     })?;
-    let cell = instance_cell(&RERANKER_CACHE, spec.id);
-    let reranker = cell
-        .get_or_try_init(|| load_blocking(move || Reranker::new(spec)))
-        .await?;
-    Ok(reranker.clone())
+    RERANKERS.get(spec.id, move || Reranker::new(spec)).await
 }
 
 #[cfg(test)]

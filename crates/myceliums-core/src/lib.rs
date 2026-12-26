@@ -120,6 +120,7 @@ pub mod embeddings;
 pub mod error;
 pub mod explore;
 pub mod file_guard;
+pub mod freshness;
 pub mod gaps;
 pub mod git_metadata;
 pub mod git_read;
@@ -132,6 +133,8 @@ pub mod http_guard;
 pub mod hybrid_search;
 pub mod imap;
 pub mod impact;
+#[cfg(feature = "embeddings")]
+pub mod index_build;
 pub mod index_scope;
 pub mod llm;
 pub mod lock;
@@ -152,6 +155,8 @@ pub mod pdf;
 pub mod pending_embeddings;
 pub mod process;
 pub mod progress;
+#[cfg(feature = "embeddings")]
+pub mod refresh;
 pub mod rename;
 pub mod scip;
 pub mod search;
@@ -196,7 +201,7 @@ pub use arch_diagram::{
     generate_architecture_diagram, ArchDiagram, ServiceConnection, ServiceNode,
 };
 pub use arch_lint::{lint_architecture, LintFinding, LintReport, LintSeverity};
-pub use cache::{check_cache, get_head_commit, CacheCheckConfig, CacheDecision, QueryCache};
+pub use cache::{check_cache, get_head_commit, CacheDecision, QueryCache};
 pub use centrality::{compute_centrality, NodeCentrality};
 pub use codeowners::{
     compute_ownership, parse_codeowners, FileOwnership, OwnershipEntry, OwnershipReport,
@@ -230,6 +235,7 @@ pub use embeddings::{
 };
 pub use error::MyceliumError;
 pub use file_guard::{should_skip_file, FileSkipReason};
+pub use freshness::{Freshness, FreshnessState};
 pub use git_metadata::{GitMetadata, GitMetadataExtractor};
 pub use global_config::GlobalConfig;
 pub use god_nodes::{compute_god_nodes, GodNodeItem};
@@ -245,6 +251,10 @@ pub use hybrid_search::{
     VectorSearcher,
 };
 pub use impact::{detect_impact, run_git_diff, ImpactReport};
+#[cfg(feature = "embeddings")]
+pub use index_build::{
+    remove_indexes_of_gone_worktrees, BuildOptions, BuildRecord, BuiltIndex, IndexBuild,
+};
 pub use lock::{AnalysisLock, LockOutcome};
 pub use mbox::parse_mbox;
 pub use mentions::{extract_mentions, extract_mentions_llm};
@@ -252,13 +262,15 @@ pub use mermaid_export::{export_mermaid, export_mermaid_with_communities, Mermai
 pub use neo4j_export::export_neo4j_cypher;
 pub use ontology::{EdgeType, EntityType, Ontology, Property};
 #[cfg(feature = "embeddings")]
-pub use other_checkouts::CheckoutIndex;
+pub use other_checkouts::{CheckoutIndex, NewWorktree};
 #[cfg(feature = "embeddings")]
 pub use pending_embeddings::{
     embed_pending, pending_symbols, PendingOutcome, PendingProgress, PENDING_SLICE_SYMBOLS,
 };
 pub use process::{ProcessFilter, ProcessTracer};
 pub use progress::{AnalysisPhase, ProgressReporter, SilentReporter};
+#[cfg(feature = "embeddings")]
+pub use refresh::{is_index_of_project, keeps_vectors, RefreshNeed, LONGEST_WAIT};
 pub use rename::RenamePlan;
 pub use search::{
     search_symbols, search_symbols_explain, search_symbols_ranked, KeywordMatch, KeywordRanking,
@@ -276,7 +288,9 @@ pub use snapshot::{
     snapshot_dir, snapshot_path, DiffEntry, GraphDiff, GraphSnapshot, SnapshotSummary,
     SNAPSHOTS_KEPT,
 };
-pub use staging::{is_internal_entry, recover_leftovers, remove_index, Recovered, StagedIndex};
+pub use staging::{
+    delete_index, is_internal_entry, recover_leftovers, remove_index, Recovered, StagedIndex,
+};
 pub use surprising_connections::{compute_surprising_connections, SurprisingConnectionItem};
 pub use timing::{Timer, TimingReport};
 pub use wiki_export::{export_wiki, WikiExportConfig, WikiExportResult};

@@ -1,13 +1,18 @@
 //! Data-home paths and repository/symbol resolution shared by the tools.
 
 use crate::errors::{repo_id_error, service_error, ToolError};
+use crate::refresh::{refresh, state_of, Refreshed, Target, LONGEST_REFRESH};
 use crate::MyceliumsMcp;
-use myceliums_core::{GlobalConfig, GraphCacheLimits, GraphService, GraphTable, RepoGraph};
+use myceliums_core::{
+    Freshness, GlobalConfig, GraphCacheLimits, GraphService, GraphTable, NewWorktree, RefreshNeed,
+    RepoGraph,
+};
 use myceliums_storage::{
     CodeSymbol, Community, FileNode, Process, Relationship, RepoInfo, RepoRegistry, Store,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The process's graph service over [`data_dir`], its cache bounded by the
 /// `[mcp]` `graph_cache_*` keys of `config.toml` (defaults when the file is
@@ -243,71 +248,194 @@ impl MyceliumsMcp {
     /// One call's view of `repo_id`'s graph: the registry and the index
     /// fingerprint are checked once, and every table read through it belongs
     /// to the same index generation. Take one per call per repository.
-    /// [`MyceliumsMcp::resolve_repo_id`] and [`MyceliumsMcp::graph`] in one,
-    /// parsing the registry once.
+    /// [`MyceliumsMcp::resolve_repo_id`] and [`MyceliumsMcp::graph`] in one.
+    ///
+    /// Without `repo_id`, a session in a linked git worktree that has no index
+    /// gets one, if another checkout of the repository has one (#184).
     pub(crate) async fn graph_for(&self, repo_id: Option<&str>) -> Result<Graph<'_>, ToolError> {
         let registry = registry()?;
+        if repo_id.is_none() {
+            let here = std::env::current_dir().ok();
+            if let Some(worktree) = here.and_then(|dir| NewWorktree::around(&registry, &dir)) {
+                return self.graph_of_new_worktree(&registry, worktree).await;
+            }
+        }
         let id = resolve_in(&registry, repo_id)?;
-        self.service
-            .graph_in(&registry, &id)
+        self.up_to_date(self.open(&registry, &id).await?).await
+    }
+
+    /// `repo_id`'s graph, as [`MyceliumsMcp::graph_for`] returns it.
+    pub(crate) async fn graph(&self, repo_id: &str) -> Result<Graph<'_>, ToolError> {
+        self.up_to_date(self.open(&registry()?, repo_id).await?)
             .await
-            .map(Graph)
+    }
+
+    /// `repo_id`'s graph as it is, without a look at the files: for what
+    /// belongs to an answer whose graph is up to date already.
+    pub(crate) async fn graph_as_it_is(
+        &self,
+        repo_id: Option<&str>,
+    ) -> Result<Graph<'_>, ToolError> {
+        let registry = registry()?;
+        let id = resolve_in(&registry, repo_id)?;
+        Ok(Graph {
+            graph: self.open(&registry, &id).await?,
+            index_line: None,
+        })
+    }
+
+    async fn open(&self, registry: &RepoRegistry, id: &str) -> Result<RepoGraph<'_>, ToolError> {
+        self.service
+            .graph_in(registry, id)
+            .await
             .map_err(service_error)
     }
 
-    pub(crate) async fn graph(&self, repo_id: &str) -> Result<Graph<'_>, ToolError> {
-        self.service
-            .graph(repo_id)
-            .await
-            .map(Graph)
-            .map_err(service_error)
+    /// `graph`, or the one that replaces it when files changed since: the
+    /// answer shows the project as it was when the question came, if bringing
+    /// the index up to date does not take too long.
+    async fn up_to_date<'a>(&'a self, mut graph: RepoGraph<'a>) -> Result<Graph<'a>, ToolError> {
+        const ANALYZE: &str = "run analyze to refresh";
+        let asked = Instant::now();
+        let id = graph.repo_id().to_string();
+        let mut is_refreshed = false;
+        let (freshness, advice) = loop {
+            let (freshness, need) = state_of(&graph).await.map_err(service_error)?;
+            let time = match need {
+                RefreshNeed::Analysis(time) if !is_refreshed && time <= LONGEST_REFRESH => time,
+                _ => break (freshness, ANALYZE.to_string()),
+            };
+            match refresh(Target::Index(id.clone()), &self.service, time).await {
+                Refreshed::Since(started) => {
+                    graph = self.open(&registry()?, &id).await?;
+                    // One that was running already may have missed the last
+                    // edit. Files that change all the time are no reason to
+                    // go on.
+                    is_refreshed = started >= asked;
+                }
+                Refreshed::Running(time) => {
+                    let advice = format!(
+                        "a refresh is running ({} s so far), ask again for the current state",
+                        time.as_secs()
+                    );
+                    break (freshness, advice);
+                }
+                Refreshed::Blocked => {
+                    let advice = "another process is working on the index, ask again later";
+                    break (freshness, advice.to_string());
+                }
+                Refreshed::Failed(e) => {
+                    break (freshness, format!("the refresh failed ({e}), run analyze"))
+                }
+            }
+        };
+        crate::refresh::embed_left_over(&self.service, &graph).await;
+        Ok(Graph {
+            index_line: Some(index_line(&id, &freshness, &advice)),
+            graph,
+        })
+    }
+
+    /// The graph of `worktree`, which has no index yet, or that of the checkout
+    /// around it with a line that says so.
+    async fn graph_of_new_worktree(
+        &self,
+        registry: &RepoRegistry,
+        worktree: NewWorktree,
+    ) -> Result<Graph<'_>, ToolError> {
+        let project = worktree.project.clone();
+        let analyze = format!("run analyze with path={}", project.display());
+        let need = RefreshNeed::of_new_worktree(&worktree, self.service.data_dir()).await;
+        let next = match need {
+            RefreshNeed::Analysis(time) if time <= LONGEST_REFRESH => {
+                let target = Target::Worktree(worktree);
+                let id = target.repo_id();
+                match refresh(target, &self.service, time).await {
+                    Refreshed::Since(_) => return self.graph(&id).await,
+                    Refreshed::Running(time) => format!(
+                        "it is being built ({} s so far), ask again in a moment",
+                        time.as_secs()
+                    ),
+                    Refreshed::Blocked => {
+                        "another process is working on it, ask again later".to_string()
+                    }
+                    Refreshed::Failed(e) => format!("building it failed ({e}), {analyze}"),
+                }
+            }
+            _ => analyze,
+        };
+        let missing = format!("The git worktree {} has no index yet", project.display());
+        let Some(around) = registry.find_containing(&project) else {
+            return Err(ToolError::recoverable(format!("{missing}."), next));
+        };
+        let mut graph = self.graph(&around.id).await?;
+        if let Some(line) = &mut graph.index_line {
+            line.push_str(&format!(
+                "\n{missing}: {next}. This is the checkout around it."
+            ));
+        }
+        Ok(graph)
     }
 }
 
+/// `Index: <repo_id>, <how current it is>.`: the line names the repository it
+/// describes, so an answer about the wrong codebase cannot pass unnoticed.
+fn index_line(repo_id: &str, freshness: &Freshness, advice: &str) -> String {
+    format!("Index: {repo_id}, {}.", freshness.line(advice))
+}
+
 /// [`RepoGraph`] with errors mapped onto the tool contract.
-pub(crate) struct Graph<'a>(RepoGraph<'a>);
+pub(crate) struct Graph<'a> {
+    graph: RepoGraph<'a>,
+    index_line: Option<String>,
+}
 
 impl Graph<'_> {
+    /// Which index this is and how current: the first line of every result.
+    pub(crate) fn index_line(&self) -> &str {
+        self.index_line.as_deref().unwrap_or_default()
+    }
+
     /// The repository's shared store handle, for reads the graph cache does
     /// not cover.
     pub(crate) fn store(&self) -> Arc<Store> {
-        self.0.store()
+        self.graph.store()
     }
 
     /// Checks, after a read through [`Graph::store`] (vector search), that
     /// the index is still the generation this call's tables come from.
     pub(crate) fn verify(&self) -> Result<(), ToolError> {
-        self.0.verify().map_err(service_error)
+        self.graph.verify().map_err(service_error)
     }
 
     /// The repository this call reads.
     pub(crate) fn repo_id(&self) -> &str {
-        self.0.repo_id()
+        self.graph.repo_id()
     }
 
     /// The repository's registry entry, as of this call.
     pub(crate) fn info(&self) -> &RepoInfo {
-        self.0.info()
+        self.graph.info()
     }
 
     pub(crate) async fn symbols(&self) -> Result<GraphTable<CodeSymbol>, ToolError> {
-        self.0.symbols().await.map_err(service_error)
+        self.graph.symbols().await.map_err(service_error)
     }
 
     pub(crate) async fn relationships(&self) -> Result<GraphTable<Relationship>, ToolError> {
-        self.0.relationships().await.map_err(service_error)
+        self.graph.relationships().await.map_err(service_error)
     }
 
     pub(crate) async fn files(&self) -> Result<GraphTable<FileNode>, ToolError> {
-        self.0.files().await.map_err(service_error)
+        self.graph.files().await.map_err(service_error)
     }
 
     pub(crate) async fn communities(&self) -> Result<GraphTable<Community>, ToolError> {
-        self.0.communities().await.map_err(service_error)
+        self.graph.communities().await.map_err(service_error)
     }
 
     pub(crate) async fn processes(&self) -> Result<GraphTable<Process>, ToolError> {
-        self.0.processes().await.map_err(service_error)
+        self.graph.processes().await.map_err(service_error)
     }
 }
 

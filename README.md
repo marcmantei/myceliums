@@ -591,11 +591,7 @@ reviewed. All 30 tasks: 10 turns 87 % / 83 % / 90 %, 40 turns 97 % / 87 % / 90 %
 
 ### Cache-aware analysis
 
-`myc analyze` automatically skips re-analysis when the cache is fresh:
-
-- **Age**: Analysis older than 60 minutes triggers re-analysis (configurable via `--max-age`)
-- **Changed files**: More than 50 files changed since last analysis triggers re-analysis
-- **Structural files**: Changes to `package.json`, `Cargo.toml`, `tsconfig.json`, or `pyproject.toml` always trigger re-analysis
+`myc analyze` does nothing when no file has changed since the last analysis and that is not older than 60 minutes (`--max-age`). `--force` analyzes in any case.
 
 ---
 
@@ -808,7 +804,7 @@ myc doctor               # Checks registry, data integrity, orphans, stale locks
 
 ### Branch checkout behavior
 
-Analysis is keyed by repository path, not branch. When you switch branches, the next `myc session` or `myc analyze` detects changed files via `git diff` and automatically re-indexes. The existing LanceDB data for that repo path is overwritten — there is no per-branch storage.
+Analysis is keyed by repository path, not branch. After a switch of branches, the next question finds the files that are different and [brings the index up to date](docs/guides/current-index.md). To work on several branches at the same time, use git worktrees: each has an index of its own.
 
 ### How orphaned data happens
 
@@ -884,6 +880,7 @@ The workspace has seven crates:
 | Cypher query guide | [docs/guides/cypher-queries.md](docs/guides/cypher-queries.md) |
 | Search modes | [docs/guides/search-modes.md](docs/guides/search-modes.md) |
 | Large codebases | [docs/guides/large-codebases.md](docs/guides/large-codebases.md) |
+| How the index follows the code | [docs/guides/current-index.md](docs/guides/current-index.md) |
 | Non-git projects | [docs/guides/non-git-projects.md](docs/guides/non-git-projects.md) |
 | CLI reference | [docs/reference/commands.md](docs/reference/commands.md) |
 | MCP tools reference | [docs/reference/mcp-tools.md](docs/reference/mcp-tools.md) |

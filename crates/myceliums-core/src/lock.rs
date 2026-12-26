@@ -12,6 +12,7 @@ use crate::error::Result;
 use anyhow::Context;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A guard that holds an analysis lock file. The lock is released when the
 /// guard is dropped.
@@ -125,6 +126,13 @@ pub const LOCKS_DIR: &str = ".locks";
 /// The lock file of `repo_id`.
 pub fn lock_path(data_dir: &Path, repo_id: &str) -> PathBuf {
     locks_dir(data_dir).join(format!("{repo_id}.lock"))
+}
+
+/// How long whoever has the lock of `repo_id` has had it. `None` when nobody
+/// does.
+pub fn held_for(data_dir: &Path, repo_id: &str) -> Option<Duration> {
+    let taken = fs::metadata(lock_path(data_dir, repo_id)).ok()?.modified();
+    Some(taken.ok()?.elapsed().unwrap_or_default())
 }
 
 /// The PID on the first line of a lock file.

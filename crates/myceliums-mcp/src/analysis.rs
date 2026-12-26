@@ -6,10 +6,10 @@
 //!   the other requests of the server. (The analyzer's parse phase already
 //!   fanned out to rayon from `spawn_blocking`; the rest used to run on a
 //!   runtime worker.)
-//! * **Atomic.** The new index is built in a [`StagedIndex`] beside the live
-//!   one and swapped in only when complete. A failed or cancelled analysis
-//!   deletes the staging directory; tools keep answering from the previous
-//!   index throughout. The graph cache is invalidated at the swap.
+//! * **Atomic.** [`IndexBuild`] builds the new index beside the live one and
+//!   swaps it in only when complete. A failed or cancelled analysis deletes
+//!   the staging directory; tools keep answering from the previous index
+//!   throughout. The graph cache is invalidated at the swap.
 //! * **One at a time per repository.** A second `analyze` of a repository
 //!   that is being analyzed — by this server or by another process such as
 //!   `myc analyze` — is an `isError` result ([`RunningGuard`],
@@ -24,13 +24,12 @@
 
 use crate::errors::ToolError;
 use crate::output::AnalyzeOutput;
-use myceliums_core::analyzer::Analyzer;
 use myceliums_core::config::ProjectConfig;
 use myceliums_core::{
-    build_snapshot, AnalysisLock, AnalysisPhase, CheckoutIndex, CommunityPlan, GraphService,
-    LockOutcome, PreviousVectors, ProcessTracer, ProgressReporter, StagedIndex,
+    AnalysisLock, AnalysisPhase, BuildOptions, EmbedOptions, GraphService, IndexBuild, LockOutcome,
+    ProgressReporter,
 };
-use myceliums_storage::{RepoInfo, RepoRegistry, Store};
+use myceliums_storage::RepoRegistry;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::{Peer, RequestContext, RoleServer};
 use std::collections::HashSet;
@@ -49,7 +48,7 @@ static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::defaul
 /// calls in one server deterministically.
 pub(crate) struct RunningGuard {
     // Fields drop in order: the file lock goes before the in-process mark.
-    _lock: AnalysisLock,
+    lock: AnalysisLock,
     _claim: Claim,
 }
 
@@ -127,9 +126,14 @@ impl RunningGuard {
             }
         };
         Ok(Self {
-            _lock: lock,
+            lock,
             _claim: claim,
         })
+    }
+
+    /// The repository's analysis lock, which this holds.
+    pub(crate) fn lock(&self) -> &AnalysisLock {
+        &self.lock
     }
 }
 
@@ -216,6 +220,7 @@ impl SinkInner {
             ),
             AnalysisPhase::DetectingCommunities => self.send(85, "detecting communities"),
             AnalysisPhase::TracingProcesses => self.send(90, "tracing execution flows"),
+            AnalysisPhase::ReplacingIndex => self.send(95, "replacing the previous index"),
         }
     }
 }
@@ -279,18 +284,12 @@ impl ProgressReporter for Reporters {
 /// Everything a full analysis needs, owned, so it can move to a blocking
 /// thread.
 pub(crate) struct Rebuild {
-    pub repo_id: String,
-    pub repo_name: String,
+    /// The canonical path of the project.
     pub project: PathBuf,
     pub config: Option<ProjectConfig>,
-    pub skip_embeddings: bool,
-    /// Skip community detection (the `skip_communities` parameter).
-    pub skip_communities: bool,
+    pub options: BuildOptions,
     pub data_dir: PathBuf,
     pub service: Arc<GraphService>,
-    /// Recorded as the index time.
-    pub started_at: String,
-    pub analyzed_commit: Option<String>,
     pub guard: RunningGuard,
 }
 
@@ -328,242 +327,104 @@ impl Rebuild {
         ct: CancellationToken,
     ) -> Result<AnalyzeOutput, ToolError> {
         let Rebuild {
-            repo_id,
-            repo_name,
             project,
             config,
-            skip_embeddings,
-            skip_communities,
+            options,
             data_dir,
             service,
-            started_at,
-            analyzed_commit,
             guard,
         } = self;
-        let cancelled = || {
-            ct.is_cancelled().then(|| {
+        let sink = reporters.sink.clone();
+        let embed_options = embed_options(config.as_ref());
+        let skip_embeddings = options.skip_embeddings;
+        let build = IndexBuild::prepare(&data_dir, &project, config, options)
+            .await
+            .map_err(|e| ToolError::internal("cannot prepare the analysis", e))?
+            // The model runs after the swap, in the background (#157).
+            .embed_later()
+            .with_progress(Arc::new(reporters))
+            .with_cancel(Arc::new(move || ct.is_cancelled()))
+            .with_service(service.clone());
+        let built = build.run(guard.lock()).await.map_err(|e| {
+            if e.is_cancelled() {
                 ToolError::recoverable(
                     "analyze was cancelled before the new index was complete; the previous \
                      index is unchanged.",
                     "call analyze again to re-index",
                 )
-            })
-        };
-        let sink = reporters.sink.clone();
-        let reporters: Arc<dyn ProgressReporter> = Arc::new(reporters);
-        let step = |phase: AnalysisPhase| reporters.report(phase);
-
-        let live = RepoRegistry::repo_db_path(&data_dir, &repo_id);
-        // The vectors of the index being replaced: unchanged symbols keep
-        // them, so a run that does not embed (skip_embeddings, or a model
-        // that fails) does not drop the embeddings (#151). Only an index the
-        // registry knows, at the current vector geometry. Unreadable: the
-        // run embeds what it can, as without a previous index.
-        let registry = crate::repo::registry()?;
-        let geometry = registry
-            .get(&repo_id)
-            .map(|info| info.vector_geometry_version);
-        let previous = match (geometry, Store::open_existing(&live, &repo_id).await) {
-            (Some(geometry), Ok(store)) => PreviousVectors::load(&store, geometry)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!("cannot read the previous index's vectors: {e}");
-                    None
-                }),
-            _ => None,
-        };
-        // What it has no vector for, another worktree or clone may have
-        // (#184).
-        let embedding = config.as_ref().map(|c| c.embedding.clone());
-        let other_checkouts = CheckoutIndex::of_project(
-            &registry,
-            &data_dir,
-            &project,
-            &embedding.unwrap_or_default(),
-        )
-        .await;
-        let staged = StagedIndex::create(&live)
-            .map_err(|e| ToolError::internal("cannot create the staging directory", e))?;
-
-        let store = Store::open(staged.path(), &repo_id)
-            .await
-            .map_err(|e| ToolError::internal("cannot open the new index", e))?;
-        let embed_options = config
-            .as_ref()
-            .map(|c| {
-                myceliums_core::EmbedOptions::new(
-                    c.analysis.embedding_batch_size,
-                    c.analysis.embedding_batch_tokens,
-                )
-            })
-            .unwrap_or_default();
-        let community_plan = CommunityPlan::new(
-            config.as_ref().map(|c| &c.community),
-            skip_communities,
-            "`skip_communities`",
-        );
-        let analyzer = match config {
-            Some(cfg) => Analyzer::with_config(store, project.clone(), cfg),
-            None => Analyzer::new(store, project.clone()),
-        }
-        .set_skip_embeddings(skip_embeddings)
-        // The model runs after the swap, in the background (#157).
-        .defer_embeddings(!skip_embeddings)
-        .with_previous_vectors(previous)
-        .with_other_checkouts(other_checkouts)
-        .with_progress(reporters.clone())
-        .with_cancel({
-            let ct = ct.clone();
-            Arc::new(move || ct.is_cancelled())
-        });
-        let result = analyzer.analyze().await;
-        drop(analyzer);
-        let result = match result {
-            Ok(result) => result,
-            Err(e) if e.is_cancelled() => return Err(cancelled().expect("cancelled")),
-            Err(e) => return Err(ToolError::internal("analysis failed", e)),
-        };
-        if let Some(e) = cancelled() {
-            return Err(e);
-        }
-
-        let store = Store::open(staged.path(), &repo_id)
-            .await
-            .map_err(|e| ToolError::internal("cannot open the new index", e))?;
-        let embedding_model = match result.embeddings_pending {
-            0 => None,
-            _ => myceliums_core::index_embedding_meta(&store)
-                .await
-                .ok()
-                .map(|meta| meta.model),
-        };
-        let symbols = store
-            .get_symbols()
-            .await
-            .map_err(|e| ToolError::internal("cannot read symbols", e))?;
-        let relationships = store
-            .get_relationships()
-            .await
-            .map_err(|e| ToolError::internal("cannot read relationships", e))?;
-
-        step(AnalysisPhase::DetectingCommunities);
-        let communities_started = std::time::Instant::now();
-        let detection = community_plan
-            .execute(&store, &symbols, &relationships, &repo_id)
-            .await
-            .map_err(|e| ToolError::internal("community detection failed", e))?;
-        let communities_ms = communities_started.elapsed().as_secs_f64() * 1000.0;
-        let community_count = detection.communities.len();
-        if let Some(e) = cancelled() {
-            return Err(e);
-        }
-
-        step(AnalysisPhase::TracingProcesses);
-        let processes_started = std::time::Instant::now();
-        let processes = ProcessTracer::trace(&symbols, &relationships, &repo_id)
-            .map_err(|e| ToolError::internal("process tracing failed", e))?;
-        let process_count = store
-            .store_processes(&processes)
-            .await
-            .map_err(|e| ToolError::internal("cannot store processes", e))?;
-        let processes_ms = processes_started.elapsed().as_secs_f64() * 1000.0;
-        drop(store);
-        if let Some(e) = cancelled() {
-            return Err(e);
-        }
-
-        // The swap. Cached handles point at the directory being replaced.
-        if let Some(sink) = &sink {
-            sink.send(95, "replacing the previous index");
-        }
-        service.invalidate(&repo_id);
-        staged
-            .commit()
-            .map_err(|e| ToolError::internal("cannot replace the previous index", e))?;
-
-        let mut registry = crate::repo::registry()?;
-        registry.register(RepoInfo {
-            id: repo_id.clone(),
-            name: repo_name,
-            path: project.to_string_lossy().to_string(),
-            analyzed_at: started_at,
-            symbol_count: result.symbol_count as u32,
-            file_count: result.file_count as u32,
-            analyzed_commit: analyzed_commit.clone(),
-            vector_geometry_version: myceliums_storage::schema::VECTOR_GEOMETRY_VERSION,
-            classification_version: myceliums_storage::schema::SYMBOL_CLASSIFICATION_VERSION,
-            call_record_version: myceliums_storage::schema::CALL_RECORD_VERSION,
-        });
-        registry
-            .save()
-            .map_err(|e| ToolError::internal("cannot save the repository registry", e))?;
-        // Reads from here on see the new index and its registry entry.
-        service.invalidate(&repo_id);
-
-        // Record this analysis for detect_architecture_drift. Best effort: a
-        // failed write costs the drift history, not the index.
-        let snapshot = build_snapshot(&repo_id, &symbols, &relationships);
-        if let Err(e) =
-            myceliums_core::record_snapshot(&data_dir, &snapshot, analyzed_commit.as_deref())
-        {
-            tracing::warn!("cannot record the graph snapshot: {e}");
-        }
+            } else {
+                ToolError::internal("analysis failed", e)
+            }
+        })?;
+        let result = &built.analysis;
+        let repo_id = built.info.id.clone();
 
         // The symbols left without a vector are embedded in the background,
         // under this analysis' lock (#157).
-        match &embedding_model {
+        match &built.pending_model {
             Some(model) => crate::embedding_jobs::start(crate::embedding_jobs::PendingJob {
+                db_path: RepoRegistry::repo_db_path(&data_dir, &repo_id),
                 repo_id: repo_id.clone(),
-                db_path: live.clone(),
                 model: model.clone(),
                 pending: result.embeddings_pending,
                 options: embed_options,
-                service: service.clone(),
+                service,
                 guard,
             }),
             None => drop(guard),
         }
-
         if let Some(sink) = &sink {
             sink.send(100, "done");
         }
-        let embedding_stats = result.embedding_stats();
         let embed_phase = if skip_embeddings {
             Some("skipped")
-        } else if embedding_model.is_some() {
+        } else if built.pending_model.is_some() {
             Some("in background")
         } else {
             None
         };
-        let phases = result.timing.clone().map(|t| {
-            t.with_graph_phases(communities_ms, processes_ms)
-                .phase_line(embed_phase)
-        });
+        let embedding_stats = result.embedding_stats();
         Ok(AnalyzeOutput {
             repo_id,
             symbols: result.symbol_count,
             files: result.file_count,
             relationships: result.relationship_count,
-            communities: community_count,
-            communities_state: Some(detection.status.state.to_string()),
-            communities_notice: detection.status.notice(),
-            phases,
-            processes: process_count,
+            communities: built.communities,
+            communities_state: Some(built.community_status.state.to_string()),
+            communities_notice: built.community_status.notice(),
+            phases: result
+                .timing
+                .as_ref()
+                .map(|timing| timing.phase_line(embed_phase)),
+            processes: built.processes,
             symbols_embedded: embedding_stats.symbols_embedded,
             symbols_total: embedding_stats.symbols_total,
             embedding_failures: embedding_stats.embedding_failures,
             embeddings_reused: result.embeddings_reused,
             embeddings_shared: result.embeddings_shared,
-            embeddings_pending: embedding_model
-                .as_ref()
-                .map_or(0, |_| result.embeddings_pending),
-            embedding_model,
+            embeddings_pending: match built.pending_model {
+                Some(_) => result.embeddings_pending,
+                None => 0,
+            },
+            embedding_model: built.pending_model.clone(),
             calls: Some(result.call_resolution.summary()),
             skipped: result.skip_summary(),
             scip: result.scip.summary(),
             cached: false,
         })
     }
+}
+
+/// Embedding batch limits from `[analysis]`.
+pub(crate) fn embed_options(config: Option<&ProjectConfig>) -> EmbedOptions {
+    config
+        .map(|c| {
+            EmbedOptions::new(
+                c.analysis.embedding_batch_size,
+                c.analysis.embedding_batch_tokens,
+            )
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -608,6 +469,7 @@ mod tests {
         });
         sink.report(&AnalysisPhase::DetectingCommunities);
         sink.report(&AnalysisPhase::TracingProcesses);
+        sink.report(&AnalysisPhase::ReplacingIndex);
         sink.send(100, "done");
         sink.close();
         sink.send(100, "after close");
@@ -632,7 +494,8 @@ mod tests {
             seen.push((p.progress, p.message.unwrap()));
         }
         let values: Vec<f64> = seen.iter().map(|(v, _)| *v).collect();
-        assert_eq!(values, vec![1.0, 2.0, 31.0, 62.0, 80.0, 85.0, 90.0, 100.0]);
+        let expected = [1.0, 2.0, 31.0, 62.0, 80.0, 85.0, 90.0, 95.0, 100.0];
+        assert_eq!(values, expected);
         assert_eq!(seen[2].1, "parsing files: 5/10");
         assert!(stopped);
     }

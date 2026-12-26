@@ -43,8 +43,8 @@ Every CALLS edge records how its target was found in its metadata (`line:<n>;res
 | page | the list is paged | the same call with `offset` |
 | calls made here got no CALLS edge | a walked symbol makes calls the resolver could not link that may reach project code (callbacks, more than two candidates, unbound names): each with file and line | read those lines |
 | call sites named like a symbol here got no CALLS edge | callers the graph may be missing | grep for the name |
-| unlinked calls unknown | the index predates the per-call record, or a walked symbol's file was re-indexed incrementally since the last full analysis (its entries were dropped, not kept stale) | `analyze` with `force=true` |
-| unlinked call sites unknown | on the callers side (`find_callers`, `impact_of_change`, `trace_flow`'s target): the index predates the record, or files were re-indexed incrementally since the last full analysis — the per-name counts are derived from the per-caller record, so those files' call sites were dropped from them too | `analyze` with `force=true` |
+| unlinked calls unknown | the index predates the per-call record | `analyze` with `force=true` |
+| unlinked call sites unknown | on the callers side (`find_callers`, `impact_of_change`, `trace_flow`'s target): the index predates the record | `analyze` with `force=true` |
 
 Every `Next` call names the repository (`repo_id=…`, `--repo …`). Direct callers (`depth` 1) are the whole answer to "who calls X", so their depth limit is not a reason; their unlinked call sites are. An index built before the per-call record (call record version 0 in the registry) is re-analyzed by the next `myc analyze`, `analyze` or SessionStart hook instead of being reused. On vuejs/core the record adds 122 KB to the index's statistics. Nothing is said when nothing was cut — which still does not make a graph answer complete: it is a heuristic, and for completeness-critical questions the agent guidance (server instructions, the routing block, the `code-explorer` subagent) says to read the source.
 
@@ -57,7 +57,7 @@ A bare specifier is a library unless the repository declares it (#169). Before t
 
 A bare specifier is tried against the importer's `paths`, then its `baseUrl`, then the workspace packages, then the `@/x`/`~/x` source-root convention; whatever names no indexed file stays a library. A call through such an import is labelled `import`, like any other import. `export *` and `export { … } from` chains are followed across packages as within one (up to three deep).
 
-Editing one of these files marks the index stale like editing a source file — the `Index:` line, the cache check of `myc analyze`/`analyze` and the SessionStart hook count `package.json`, `pnpm-workspace.yaml`, `lerna.json`, `tsconfig*.json` and `jsconfig*.json` (outside skipped directories) and the `extends` bases the analysis read under other names, which the index records (`index_meta` key `resolution_config_files`). `myc analyze --watch` runs a full analysis when one of them (or `.myceliums.toml`) changes or is deleted, since the incremental path reads source files only and a deletion only drops the file's own rows; it then re-reads `.myceliums.toml`.
+Editing one of these files makes the index outdated like editing a source file: the check before every answer, `myc analyze` and the SessionStart hook count `package.json`, `pnpm-workspace.yaml`, `lerna.json`, `tsconfig*.json` and `jsconfig*.json` (outside skipped directories) and the `extends` bases the analysis read under other names, which the index records (`index_meta` key `resolution_config_files`).
 
 Measured (#169):
 
@@ -263,8 +263,6 @@ What stays out:
 - implementations of library interfaces (no project declaration to link);
 - dispatch restricted to the receiver's subtypes (#194).
 
-An incremental re-index computes overrides among the changed files only, like their calls; the next full analysis restores the rest.
-
 **Cost.** On spring-framework (debug build, embeddings off, a shared machine) the analysis records 15,015 OVERRIDES edges next to 160,114 CALLS edges, and the override pass takes 0.8 s. Four analyses each, alternating with `origin/main` on a loaded machine: 105–108 s after, 92–104 s before, about +6% at the medians. Storing the extra edges is the rest. CALLS edges go from 158,733 to 160,114 through the Kotlin changes: member calls are named by the method, and calls to a method and its overrides link the method.
 
 **Whole-repository changes** (CALLS edges, each repository analyzed on its own):
@@ -296,7 +294,7 @@ What links (precision first; exact names only, nothing fuzzy):
 - A string in code links only to its own language family; a config file to Java, Kotlin or Python symbols. A name more than 8 symbols carry links none.
 - The edge starts at the innermost symbol around the string, else at the file: a config file, or module-level Python (a settings module). Config files that name a symbol are indexed as file nodes (language `properties`, `name-list`, `xml`, `yaml` or `ini`) with no symbols; other config files are not indexed. Build and hidden directories, `include`/`exclude` and the size limit apply as to source files.
 
-Not modelled: names assembled at run time (`"a.b." + name`, f-strings), names in other languages (C# `Type.GetType`, Ruby `constantize`, PHP class strings, Scala), Python modules as targets (`ROOT_URLCONF = "mysite.urls"`, `INSTALLED_APPS` entries naming a package), the indirection through a setting (`import_string(settings.X)` gets no edge to `X`; the settings line names the class), and config formats not listed above (JSON, `.conf`, Gradle files other than `*.gradle.kts`, which is Kotlin). Incremental runs (`myc analyze --watch`) link the changed files' strings and changed config files against all stored symbols. The name-reference edges from other files into a re-indexed file are read before it is deleted and linked again by their recorded name to the new symbols: an edit keeps them; a renamed, moved or deleted target drops them (a deleted file drops its incoming edges). A string in an unchanged file that starts to match only after the change (a class added under a name already written somewhere) is linked at the next full analysis.
+Not modelled: names assembled at run time (`"a.b." + name`, f-strings), names in other languages (C# `Type.GetType`, Ruby `constantize`, PHP class strings, Scala), Python modules as targets (`ROOT_URLCONF = "mysite.urls"`, `INSTALLED_APPS` entries naming a package), the indirection through a setting (`import_string(settings.X)` gets no edge to `X`; the settings line names the class), and config formats not listed above (JSON, `.conf`, Gradle files other than `*.gradle.kts`, which is Kotlin).
 
 **Measured** (precision only; a debug build on a shared machine, embeddings and communities off):
 
@@ -307,7 +305,7 @@ Not modelled: names assembled at run time (`"a.b." + name`, f-strings), names in
 
 `crates/myceliums-benchmarks/graph-gold/held-out/sample_name_refs.py` draws the samples from a dump of all edges (regenerated from the checkout by `myc analyze` and the ignored test `name_refs::sampling_dump`, as the script says), in a fixed order with seed 179. An agent labelled them after the rules were frozen, by reading each line and the target's package, enclosing types and declaration (`name-refs-samples.json` there; `labelled_by: agent`, not reviewed by a person; not tuned on). An earlier draw from the code before the concatenation rule, in another order, had 39/40. Its wrong edge was `PreComputeFieldFeature`'s field pattern `"org.springframework.core.NativeDetector#inNativeImage"` linked to the method `inNativeImage(Context...)`. That error class remains: `Type#member` links the field and every method of the name. One Spring sample edge is a log4j logger category. 1,388 of the Spring edges start in test sources or resources (XML bean definitions of test contexts); Django's include the `@override_settings` lists of its test suite. The Django case of the agent eval: `django/conf/global_settings.py:600` (`DEFAULT_EXCEPTION_REPORTER = "django.views.debug.ExceptionReporter"`) now names `ExceptionReporter`, which `get_exception_reporter_class` loads with `import_string`. Recall is not measured.
 
-**Cost.** On spring-framework the pass after parsing (walk for config files, read them, link) takes 0.41–0.42 s of a 94–107 s analysis, the literal scan during parsing 0.2 s of CPU (single-threaded, debug; it runs in the parallel parse); on Django 0.15–0.23 s and 0.1 s. An incremental run also reads the REFERENCES edges and, when there are any, the stored symbols once. CALLS edges and graph-eval are unchanged.
+**Cost.** On spring-framework the pass after parsing (walk for config files, read them, link) takes 0.41–0.42 s of a 94–107 s analysis, the literal scan during parsing 0.2 s of CPU (single-threaded, debug; it runs in the parallel parse); on Django 0.15–0.23 s and 0.1 s. CALLS edges and graph-eval are unchanged.
 
 ## What is modelled, and what is not
 

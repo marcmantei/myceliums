@@ -29,10 +29,13 @@ impl MyceliumsMcp {
         &self,
         Parameters(params): Parameters<ExplainSymbolParams>,
     ) -> TextResult {
-        let repo_id = self.resolve_repo_id(params.repo_id.as_deref())?;
         let max_lines = Page::new(params.max_source_lines, None, SOURCE_LINES).limit;
-        self.symbol_context_text(&repo_id, &params.symbol_name, max_lines)
-            .await
+        retry_on_index_change(|| async {
+            let graph = self.graph_for(params.repo_id.as_deref()).await?;
+            self.symbol_context_text(&graph, &params.symbol_name, max_lines)
+                .await
+        })
+        .await
     }
 
     #[tool(
@@ -49,7 +52,8 @@ impl MyceliumsMcp {
         &self,
         Parameters(params): Parameters<SymbolContextParams>,
     ) -> TextResult {
-        self.symbol_context_text(&params.repo_id, &params.symbol_name, SOURCE_LINES.default)
+        let graph = self.graph(&params.repo_id).await?;
+        self.symbol_context_text(&graph, &params.symbol_name, SOURCE_LINES.default)
             .await
     }
 
@@ -67,27 +71,8 @@ impl MyceliumsMcp {
         &self,
         Parameters(params): Parameters<FindCallsParams>,
     ) -> TextResult {
-        let repo_id = self.resolve_repo_id(params.repo_id.as_deref())?;
-        let detail = params.detail.unwrap_or_default();
-        let list = self
-            .call_list(
-                &repo_id,
-                &params.symbol_name,
-                navigation::Direction::Callers,
-                params.depth.unwrap_or(1),
-                params.limit,
-                params.offset,
-            )
-            .await?;
-        match detail {
-            Detail::Compact => text(
-                list.compact("callers")
-                    + &self
-                        .name_refs_of(&repo_id, &params.symbol_name, crate::name_refs::Way::Into)
-                        .await,
-            ),
-            Detail::Full => full_json(&list.into_callers()),
-        }
+        retry_on_index_change(|| self.find_calls_once(&params, navigation::Direction::Callers))
+            .await
     }
 
     #[tool(
@@ -104,27 +89,8 @@ impl MyceliumsMcp {
         &self,
         Parameters(params): Parameters<FindCallsParams>,
     ) -> TextResult {
-        let repo_id = self.resolve_repo_id(params.repo_id.as_deref())?;
-        let detail = params.detail.unwrap_or_default();
-        let list = self
-            .call_list(
-                &repo_id,
-                &params.symbol_name,
-                navigation::Direction::Callees,
-                params.depth.unwrap_or(1),
-                params.limit,
-                params.offset,
-            )
-            .await?;
-        match detail {
-            Detail::Compact => text(
-                list.compact("callees")
-                    + &self
-                        .name_refs_of(&repo_id, &params.symbol_name, crate::name_refs::Way::OutOf)
-                        .await,
-            ),
-            Detail::Full => full_json(&list.into_callees()),
-        }
+        retry_on_index_change(|| self.find_calls_once(&params, navigation::Direction::Callees))
+            .await
     }
 
     #[tool(
@@ -141,58 +107,7 @@ impl MyceliumsMcp {
         &self,
         Parameters(params): Parameters<TraceFlowParams>,
     ) -> TextResult {
-        let graph = self.graph_for(params.repo_id.as_deref()).await?;
-        let symbols = graph.symbols().await?;
-        let relationships = graph.relationships().await?;
-        let from = navigation::resolve(&symbols, &params.from_symbol)?;
-        let to = navigation::resolve(&symbols, &params.to_symbol)?;
-        if from.uid == to.uid {
-            return Err(ToolError::invalid(
-                "from_symbol and to_symbol name the same symbol",
-            ));
-        }
-        let max_depth = params.max_depth.unwrap_or(12).clamp(1, 30);
-        let extra = params.extra_calls.unwrap_or(0).min(5);
-        let page = Page::new(params.limit, params.offset, Budget::LIST);
-        let chains = navigation::call_chains(&symbols, &relationships, from, to, max_depth, extra);
-        // No chain, but the depth limit cut the search: how long the
-        // shortest chain is, if one exists within the hard limit, so that
-        // the next call lifts the cut instead of guessing.
-        let deeper = match &chains {
-            Err(none) if none.cut.is_cut() && max_depth < MAX_TRACE_DEPTH => {
-                navigation::call_chains(&symbols, &relationships, from, to, MAX_TRACE_DEPTH, 0)
-                    .ok()
-                    .map(|c| c.len())
-            }
-            _ => None,
-        };
-        let stats = crate::index_status::call_resolution(&graph.store()).await;
-        let call = TraceCall {
-            repo_id: graph.repo_id(),
-            from: &params.from_symbol,
-            to: &params.to_symbol,
-            max_depth,
-            extra,
-            page,
-        };
-        let block = trace_gaps(&call, from, to, chains.as_ref(), deeper, stats.as_ref());
-        let body = format::format_call_chains(from, to, chains.as_ref(), max_depth, page, &block);
-        // Strings on the flow that name symbols, and places naming `to`
-        // (#179): a step no CALLS edge shows.
-        let on_flow: Vec<&myceliums_storage::CodeSymbol> = match &chains {
-            Ok(c) => c
-                .shortest
-                .iter()
-                .map(|(s, _)| *s)
-                .chain(c.on_chains.iter().map(|step| step.symbol))
-                .collect(),
-            // No chain: what the walk reached may load `to` by name.
-            Err(none) => std::iter::once(from)
-                .chain(none.reached.iter().map(|(s, _)| *s))
-                .collect(),
-        };
-        let body = body + &crate::name_refs::flow_sections(&symbols, &relationships, &on_flow, to);
-        self.graph_text(&graph, body).await
+        retry_on_index_change(|| self.trace_flow_once(&params)).await
     }
 
     #[tool(
@@ -425,7 +340,7 @@ impl MyceliumsMcp {
     ) -> Result<Json<CallersOutput>, ToolError> {
         let list = self
             .call_list(
-                &params.repo_id,
+                &self.graph(&params.repo_id).await?,
                 &params.symbol_name,
                 navigation::Direction::Callers,
                 params.max_depth.unwrap_or(3),
@@ -452,7 +367,7 @@ impl MyceliumsMcp {
     ) -> Result<Json<CalleesOutput>, ToolError> {
         let list = self
             .call_list(
-                &params.repo_id,
+                &self.graph(&params.repo_id).await?,
                 &params.symbol_name,
                 navigation::Direction::Callees,
                 params.max_depth.unwrap_or(3),
@@ -1060,17 +975,109 @@ impl CallList {
 }
 
 impl MyceliumsMcp {
+    /// One run of `find_callers` or `find_callees` (see
+    /// [`retry_on_index_change`]).
+    async fn find_calls_once(
+        &self,
+        params: &FindCallsParams,
+        direction: navigation::Direction,
+    ) -> TextResult {
+        let graph = self.graph_for(params.repo_id.as_deref()).await?;
+        let list = self
+            .call_list(
+                &graph,
+                &params.symbol_name,
+                direction,
+                params.depth.unwrap_or(1),
+                params.limit,
+                params.offset,
+            )
+            .await?;
+        let (called, way) = match (direction, params.detail.unwrap_or_default()) {
+            (navigation::Direction::Callers, Detail::Full) => {
+                return full_json(&list.into_callers())
+            }
+            (navigation::Direction::Callees, Detail::Full) => {
+                return full_json(&list.into_callees())
+            }
+            (navigation::Direction::Callers, Detail::Compact) => {
+                ("callers", crate::name_refs::Way::Into)
+            }
+            (navigation::Direction::Callees, Detail::Compact) => {
+                ("callees", crate::name_refs::Way::OutOf)
+            }
+        };
+        let names = crate::name_refs::of_symbol(&graph, &params.symbol_name, way).await;
+        text(list.compact(called) + &names)
+    }
+
+    /// One run of `trace_flow` (see [`retry_on_index_change`]).
+    async fn trace_flow_once(&self, params: &TraceFlowParams) -> TextResult {
+        let graph = self.graph_for(params.repo_id.as_deref()).await?;
+        let symbols = graph.symbols().await?;
+        let relationships = graph.relationships().await?;
+        let from = navigation::resolve(&symbols, &params.from_symbol)?;
+        let to = navigation::resolve(&symbols, &params.to_symbol)?;
+        if from.uid == to.uid {
+            return Err(ToolError::invalid(
+                "from_symbol and to_symbol name the same symbol",
+            ));
+        }
+        let max_depth = params.max_depth.unwrap_or(12).clamp(1, 30);
+        let extra = params.extra_calls.unwrap_or(0).min(5);
+        let page = Page::new(params.limit, params.offset, Budget::LIST);
+        let chains = navigation::call_chains(&symbols, &relationships, from, to, max_depth, extra);
+        // No chain, but the depth limit cut the search: how long the
+        // shortest chain is, if one exists within the hard limit, so that
+        // the next call lifts the cut instead of guessing.
+        let deeper = match &chains {
+            Err(none) if none.cut.is_cut() && max_depth < MAX_TRACE_DEPTH => {
+                navigation::call_chains(&symbols, &relationships, from, to, MAX_TRACE_DEPTH, 0)
+                    .ok()
+                    .map(|c| c.len())
+            }
+            _ => None,
+        };
+        let stats = crate::index_status::call_resolution(&graph.store()).await;
+        let call = TraceCall {
+            repo_id: graph.repo_id(),
+            from: &params.from_symbol,
+            to: &params.to_symbol,
+            max_depth,
+            extra,
+            page,
+        };
+        let block = trace_gaps(&call, from, to, chains.as_ref(), deeper, stats.as_ref());
+        let body = format::format_call_chains(from, to, chains.as_ref(), max_depth, page, &block);
+        // Strings on the flow that name symbols, and places naming `to`
+        // (#179): a step no CALLS edge shows.
+        let on_flow: Vec<&myceliums_storage::CodeSymbol> = match &chains {
+            Ok(c) => c
+                .shortest
+                .iter()
+                .map(|(s, _)| *s)
+                .chain(c.on_chains.iter().map(|step| step.symbol))
+                .collect(),
+            // No chain: what the walk reached may load `to` by name.
+            Err(none) => std::iter::once(from)
+                .chain(none.reached.iter().map(|(s, _)| *s))
+                .collect(),
+        };
+        let body = body + &crate::name_refs::flow_sections(&symbols, &relationships, &on_flow, to);
+        self.graph_text(&graph, body).await
+    }
+
     /// Callers or callees of `name`, `depth` hops deep, one page of them.
     pub(crate) async fn call_list(
         &self,
-        repo_id: &str,
+        graph: &Graph<'_>,
         name: &str,
         direction: navigation::Direction,
         depth: u32,
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<CallList, ToolError> {
-        let graph = self.graph(repo_id).await?;
+        let repo_id = graph.repo_id();
         let symbols = graph.symbols().await?;
         let relationships = graph.relationships().await?;
         let start = navigation::resolve(&symbols, name)?;
@@ -1186,7 +1193,7 @@ impl MyceliumsMcp {
         };
         Ok(CallList {
             docs,
-            index_status: self.index_status(&graph).await?,
+            index_status: self.index_status(graph).await?,
             symbol_name: start.name.clone(),
             items,
             total_count,
@@ -1200,8 +1207,12 @@ impl MyceliumsMcp {
 
     /// A symbol's source (at most `max_lines` lines), signature, location,
     /// and direct callers and callees (the first [`CONTEXT_EDGES`] of each).
-    async fn symbol_context_text(&self, repo_id: &str, name: &str, max_lines: usize) -> TextResult {
-        let graph = self.graph(repo_id).await?;
+    async fn symbol_context_text(
+        &self,
+        graph: &Graph<'_>,
+        name: &str,
+        max_lines: usize,
+    ) -> TextResult {
         let symbols = graph.symbols().await?;
         let relationships = graph.relationships().await?;
         let symbol = navigation::resolve(&symbols, name)?;
@@ -1235,7 +1246,7 @@ impl MyceliumsMcp {
             metadata: symbol.metadata.clone(),
             source_notice,
         };
-        self.graph_text(&graph, format::format_symbol_context(&output))
+        self.graph_text(graph, format::format_symbol_context(&output))
             .await
     }
 }

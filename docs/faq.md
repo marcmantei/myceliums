@@ -28,7 +28,7 @@ Yes. Pass the `--no-git-check` flag:
 myc analyze ./my-project --no-git-check
 ```
 
-Without git, the cache layer uses file timestamps instead of git diffs to detect changes. Watch mode also works in non-git directories.
+The index follows your edits as in a git project: the file system says which files changed. Answers name no commit then.
 
 ### 3. How do I set up myceliums for CI/CD?
 
@@ -193,9 +193,9 @@ Run `myc setup` to auto-detect which ones are installed and configure them all a
 
 ### 13. What is the SessionStart hook?
 
-This is a Claude Code-specific feature. When enabled, Claude Code runs `myc session` automatically when the editor starts. This keeps the knowledge graph fresh without you having to remember to re-analyze.
+This is a Claude Code-specific feature. When enabled, Claude Code runs `myc session` automatically when the editor starts. So the index is current when the session begins. During the session, it [follows your edits](guides/current-index.md) by itself.
 
-It adds one line to the model's context (repository id, index freshness, the core tools to use) and shows you a status line. The hook returns in a fraction of a second: a missing or stale index is rebuilt in the background, and the context line says so until it is done.
+It adds one line to the model's context (repository id, state of the index, the core tools to use) and shows you a status line. The hook returns in a fraction of a second: an index that is missing or behind is built in the background, and the context line says so until it is done.
 
 You can enable it during `myc setup` or add it manually to your Claude Code hooks configuration.
 

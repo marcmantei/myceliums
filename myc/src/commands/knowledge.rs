@@ -1,12 +1,13 @@
 //! `myc knowledge`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::Result;
 use myceliums_core::KeywordRanking;
 use std::collections::HashMap;
 
 pub(crate) async fn cmd_knowledge(query: &str, repo: Option<&str>, limit: usize) -> Result<()> {
-    let (_, repo_info) = resolve_repo_or_latest(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo_or_latest(repo).await?).await?;
     let service = graph_service();
     let graph = service.graph(&repo_info.id).await?;
 

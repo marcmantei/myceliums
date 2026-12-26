@@ -153,8 +153,7 @@ pub(crate) async fn cmd_email_sync(account: Option<&str>) -> Result<()> {
                 );
 
                 // Register in repo registry
-                let mut registry = myceliums_storage::RepoRegistry::load(&registry_path())?;
-                registry.register(myceliums_storage::RepoInfo {
+                let info = myceliums_storage::RepoInfo {
                     id: repo_id.clone(),
                     name: format!("Email: {}", acct_id),
                     path: temp_dir.to_string_lossy().to_string(),
@@ -166,8 +165,10 @@ pub(crate) async fn cmd_email_sync(account: Option<&str>) -> Result<()> {
                     classification_version:
                         myceliums_storage::schema::SYMBOL_CLASSIFICATION_VERSION,
                     call_record_version: myceliums_storage::schema::CALL_RECORD_VERSION,
-                });
-                registry.save()?;
+                };
+                myceliums_storage::RepoRegistry::update(&registry_path(), |registry| {
+                    registry.register(info)
+                })?;
 
                 // Clean up temp files
                 // best-effort: temp dir removal failing does not affect user data.

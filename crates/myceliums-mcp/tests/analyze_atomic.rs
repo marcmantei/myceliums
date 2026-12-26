@@ -51,7 +51,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A fresh copy of the TypeScript fixture, analyzed once.
+/// A fresh copy of the TypeScript fixture, analyzed once. A question does not
+/// bring its index up to date: these tests are about who else may replace it.
 async fn analyzed_project(
     server: &MyceliumsMcp,
     name: &str,
@@ -61,6 +62,11 @@ async fn analyzed_project(
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/sample-ts-project");
     copy_dir(&fixture, &project);
+    std::fs::write(
+        project.join(".myceliums.toml"),
+        "[analysis]\nauto_refresh = false\n",
+    )
+    .unwrap();
     let project = project.canonicalize().unwrap();
     server
         .analyze_for_test(params(&project))

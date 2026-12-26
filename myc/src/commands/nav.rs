@@ -18,10 +18,10 @@ use myceliums_core::explore::{ExploreOptions, Explorer, WorkingTree};
 use myceliums_core::gaps::Gaps;
 use myceliums_core::navigation::{
     blast_radius, build_context_pack, build_context_pack_ranked, dependents_bounded, fit_to_budget,
-    index_freshness, resolve_symbol, similar_names, symbols_in_file, walk_calls_bounded,
-    CallDirection, ContextOptions, GraphHit, IndexFreshness, Reached, SymbolMatch, SymbolRef,
+    resolve_symbol, similar_names, symbols_in_file, walk_calls_bounded, CallDirection,
+    ContextOptions, GraphHit, Reached, SymbolMatch, SymbolRef,
 };
-use myceliums_core::GraphTable;
+use myceliums_core::{Freshness, GraphTable};
 use myceliums_storage::{CodeSymbol, Relationship, RepoInfo, RepoRegistry, Store};
 use serde_json::json;
 use std::sync::Arc;
@@ -50,16 +50,17 @@ pub struct OutputOptions {
 /// containing the working directory is used. Unlike other commands there is
 /// no fallback to the most recently analyzed repository: an agent in an
 /// unindexed directory must not get answers about a different codebase.
-fn resolve_repo(repo: Option<&str>) -> Result<RepoInfo> {
+async fn resolve_repo(repo: Option<&str>) -> Result<RepoInfo> {
     if let Some(r) = repo {
         return Ok(crate::repo::resolve_repo(r)?.1);
     }
     let registry = RepoRegistry::load(&crate::repo::registry_path())?;
-    let cwd = std::env::current_dir().context("Cannot read the working directory")?;
-    registry.find_containing(&cwd).cloned().with_context(|| {
+    let indexed = crate::repo::index_here(&registry).await?;
+    indexed.with_context(|| {
+        let here = std::env::current_dir().unwrap_or_default();
         format!(
             "No myceliums index covers {}. Run `myc analyze .` in the project root, or pass --repo.",
-            cwd.display()
+            here.display()
         )
     })
 }
@@ -67,16 +68,18 @@ fn resolve_repo(repo: Option<&str>) -> Result<RepoInfo> {
 /// A repository's symbols and relationships, loaded once per command.
 struct Graph {
     info: RepoInfo,
+    freshness: Freshness,
     store: Arc<Store>,
     symbols: GraphTable<CodeSymbol>,
     relationships: GraphTable<Relationship>,
 }
 
-/// Reads both tables from one [`myceliums_core::GraphService`] snapshot, so they come from
-/// the same index generation and a missing index is an error rather than a
-/// freshly created empty database.
+/// The index, up to date if that is quick (#184). Reads both tables from one
+/// [`myceliums_core::GraphService`] snapshot, so they come from the same index
+/// generation and a missing index is an error rather than a freshly created
+/// empty database.
 async fn load_graph(repo: Option<&str>) -> Result<Graph> {
-    let info = resolve_repo(repo)?;
+    let (info, freshness) = crate::refresh::refreshed(resolve_repo(repo).await?).await?;
     let service = crate::repo::graph_service();
     let graph = service.graph(&info.id).await?;
     Ok(Graph {
@@ -84,6 +87,7 @@ async fn load_graph(repo: Option<&str>) -> Result<Graph> {
         relationships: graph.relationships().await?,
         store: graph.store(),
         info,
+        freshness,
     })
 }
 
@@ -187,8 +191,13 @@ fn render_not_found(
     out
 }
 
-fn freshness_json(f: &IndexFreshness) -> serde_json::Value {
+fn freshness_json(f: &Freshness) -> serde_json::Value {
     serde_json::to_value(f).unwrap_or(serde_json::Value::Null)
+}
+
+/// The last line of an answer: `index: commit abc1234 = HEAD, up to date`.
+fn freshness_line(f: &Freshness) -> String {
+    format!("index: {}", f.line(super::analyze::REFRESH_ADVICE))
 }
 
 /// What a walk did not follow (#169), as the `myc` commands report it: the
@@ -245,7 +254,7 @@ fn shell_word(name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_calls(
     info: &RepoInfo,
-    freshness: &IndexFreshness,
+    freshness: &Freshness,
     target: &CodeSymbol,
     direction: CallDirection,
     depth: u32,
@@ -295,7 +304,7 @@ fn render_calls(
     if omitted > 0 {
         out.push_str(&format!("  +{omitted} more (raise --budget)\n"));
     }
-    out.push_str(&freshness.summary());
+    out.push_str(&freshness_line(freshness));
     out.push('\n');
     out
 }
@@ -356,12 +365,12 @@ pub async fn cmd_calls(
     }
     let incomplete = Incomplete::new(&gaps, noun, next);
     let hits: Vec<GraphHit> = walk.hits.iter().map(Reached::to_hit).collect();
-    let freshness = index_freshness(&graph.info);
+    let freshness = &graph.freshness;
     print!(
         "{}",
         render_calls(
             &graph.info,
-            &freshness,
+            freshness,
             target,
             direction,
             depth,
@@ -456,7 +465,7 @@ pub async fn cmd_impact_target(
         next.push(read);
     }
     let incomplete = Incomplete::new(&gaps, "dependents", next);
-    let freshness = index_freshness(&graph.info);
+    let freshness = &graph.freshness;
     let files_line = format!(
         "files ({}): {}",
         radius.files.len(),
@@ -473,7 +482,7 @@ pub async fn cmd_impact_target(
             "{}",
             json!({
                 "repo": graph.info.name,
-                "freshness": freshness_json(&freshness),
+                "freshness": freshness_json(freshness),
                 "target": target,
                 "roots": radius.roots,
                 "max_depth": depth,
@@ -504,7 +513,7 @@ pub async fn cmd_impact_target(
     }
     out.push_str(&files_line);
     out.push('\n');
-    out.push_str(&freshness.summary());
+    out.push_str(&freshness_line(freshness));
     out.push('\n');
     print!("{out}");
     Ok(())
@@ -555,12 +564,12 @@ pub async fn cmd_context(
     } else {
         build_context_pack(&graph.symbols, &graph.relationships, query, options)
     };
-    let freshness = index_freshness(&graph.info);
+    let freshness = &graph.freshness;
     if opts.json {
         let mut value = serde_json::to_value(&pack)?;
         if let Some(obj) = value.as_object_mut() {
             obj.insert("repo".into(), json!(graph.info.name));
-            obj.insert("freshness".into(), freshness_json(&freshness));
+            obj.insert("freshness".into(), freshness_json(freshness));
         }
         println!("{value}");
         return Ok(());
@@ -572,7 +581,7 @@ pub async fn cmd_context(
         pack.estimated_tokens
     );
     print!("{}", pack.render_text());
-    println!("{}", freshness.summary());
+    println!("{}", freshness_line(freshness));
     Ok(())
 }
 
@@ -612,18 +621,18 @@ pub async fn cmd_explore(
         &WorkingTree::around(here.as_deref(), &graph.info, &graph.symbols, &registry),
         &ExploreOptions::with_max_chars(opts.budget.saturating_mul(CHARS_PER_TOKEN)),
     );
-    let freshness = index_freshness(&graph.info);
+    let freshness = &graph.freshness;
     if opts.json {
         let mut value = serde_json::to_value(&answer)?;
         if let Some(obj) = value.as_object_mut() {
             obj.insert("repo".into(), json!(graph.info.name));
-            obj.insert("freshness".into(), freshness_json(&freshness));
+            obj.insert("freshness".into(), freshness_json(freshness));
         }
         println!("{value}");
         return Ok(());
     }
     print!("{}", answer.render_text());
-    println!("{}", freshness.summary());
+    println!("{}", freshness_line(freshness));
     Ok(())
 }
 
@@ -678,7 +687,7 @@ mod tests {
 
     #[test]
     fn calls_text_lists_location_per_line_and_ends_with_freshness() {
-        let fresh = IndexFreshness::compare("t", Some("abcdef0123"), Some("abcdef0123"));
+        let fresh = Freshness::new(&info(), Some("abcdef0123".into()), Some(0));
         let out = render_calls(
             &info(),
             &fresh,
@@ -695,12 +704,15 @@ mod tests {
             "callers of m::target (Function) src/t.rs:9: 2 direct"
         );
         assert_eq!(lines[1], "  m::a  src/x.rs:3");
-        assert_eq!(lines.last().copied(), Some("index: abcdef0 = HEAD"));
+        assert_eq!(
+            lines.last().copied(),
+            Some("index: commit abcdef0 = HEAD, up to date")
+        );
     }
 
     #[test]
     fn calls_text_shows_depth_and_via_for_transitive_walks_and_obeys_budget() {
-        let fresh = IndexFreshness::compare("t", None, None);
+        let fresh = Freshness::new(&info(), None, None);
         let hits: Vec<GraphHit> = (0..50)
             .map(|i| hit(&format!("f{i}"), 2, Some("mid")))
             .collect();
@@ -724,7 +736,7 @@ mod tests {
 
     #[test]
     fn calls_json_has_a_stable_shape() {
-        let fresh = IndexFreshness::compare("t", Some("a"), Some("b"));
+        let fresh = Freshness::new(&info(), Some("b".into()), Some(2));
         let out = render_calls(
             &info(),
             &fresh,
@@ -741,6 +753,7 @@ mod tests {
         assert_eq!(v["total"], 1);
         assert_eq!(v["omitted"], 0);
         assert_eq!(v["freshness"]["state"], "behind");
+        assert_eq!(v["freshness"]["changed_files"], 2);
         assert_eq!(v["symbol"]["file"], "src/t.rs");
         assert_eq!(v["results"][0]["name"], "a");
         assert_eq!(v["results"][0]["line"], 3);
@@ -750,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_cut_walk_says_so_right_under_the_first_line() {
-        let fresh = IndexFreshness::compare("t", Some("abcdef0123"), Some("abcdef0123"));
+        let fresh = Freshness::new(&info(), Some("abcdef0123".into()), Some(0));
         let mid = sym("mid", "mid", "src/m.rs", 4);
         let mut gaps = Gaps::default();
         gaps.depth_cut(
@@ -787,7 +800,10 @@ mod tests {
             ]
         );
         assert_eq!(lines[4], "  [1] m::a  src/x.rs:3");
-        assert_eq!(lines.last().copied(), Some("index: abcdef0 = HEAD"));
+        assert_eq!(
+            lines.last().copied(),
+            Some("index: commit abcdef0 = HEAD, up to date")
+        );
         let json = render_calls(
             &info(),
             &fresh,

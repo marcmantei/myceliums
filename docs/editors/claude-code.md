@@ -108,10 +108,11 @@ Claude Code asks each user once to approve a project's MCP server.
 }
 ```
 
-- **SessionStart** checks whether the project has a fresh index; if not, it
-  starts a re-index in the background and returns at once.
+- **SessionStart** checks whether the project has a current index; if not, it
+  starts an analysis in the background and returns at once. After that, the
+  index [follows the edits](../guides/current-index.md) of the session.
   It adds one line to the model's context (`additionalContext`: repository
-  id, index freshness, the core tools) and shows you a status line such as
+  id, state of the index, the core tools) and shows you a status line such as
   `[myceliums] my-project ready | 312 files · 1,247 symbols`. Details in the
   [guide](../guides/agent-integration.md#sessionstart-hook).
 - **UserPromptSubmit**, only with `--prompt-hook` (it
@@ -166,7 +167,7 @@ Myceliums reduces token consumption by replacing multi-step file-reading workflo
 
 ### "Hook causes high CPU on session start"
 
-The SessionStart hook returns at once and re-indexes in the background (`myc analyze`, log in `~/.myceliums/logs/session-<repo id>.log`), one run at a time per repository. For very large codebases, the initial analysis can take significant time and resources. Run `myc status` to check the size of the indexed project. If analysis consistently takes too long, consider using `--skip-embeddings` in your project's `.myceliums.toml` to speed things up.
+The SessionStart hook returns at once and re-indexes in the background (`myc analyze`, log in `~/.myceliums/logs/session-<repo id>.log`), one run at a time per repository. For very large codebases, the initial analysis can take significant time and resources. Run `myc status` to check the size of the indexed project. If the analysis takes too long, [exclude generated and vendored code](../guides/large-codebases.md#configure-exclusions). `auto_refresh = false` in the `[analysis]` section of `.myceliums.toml` leaves updates to the session start and to `analyze`.
 
 ### "I want only the MCP server"
 

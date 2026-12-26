@@ -2,13 +2,12 @@
 //! myceliums itself (#151).
 //!
 //! [`IndexScope`] is the one predicate behind the analyzer's file walk and
-//! the freshness checks (the MCP `Index:` line and the `analyze` tool's
-//! re-index decision, the non-git cache check): a change to a file the
-//! analyzer would not index cannot make the index stale, so it is not
-//! counted. The rules are the walk's: hidden files and directories and the
-//! usual build/dependency directories are skipped, the extension must map to
-//! a [`SourceLanguage`], `.myceliums.toml`'s `include`/`exclude` globs and
-//! `skip_patterns` apply, and the file must be within `max_file_size_kb`.
+//! [`crate::freshness`]: a change to a file the analyzer would not index
+//! cannot make the index stale, so it is not counted. The rules are the
+//! walk's: hidden files and directories and the usual build/dependency
+//! directories are skipped, the extension must map to a [`SourceLanguage`],
+//! `.myceliums.toml`'s `include`/`exclude` globs and `skip_patterns` apply,
+//! and the file must be within `max_file_size_kb`.
 //!
 //! The managed block (`<!-- BEGIN myceliums -->` … `<!-- END myceliums -->`)
 //! that `myc setup-claude` / `myc setup-codex` write into `CLAUDE.md` or
@@ -382,12 +381,6 @@ fn line_breaks(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether `current` and `previous` differ only in managed blocks (and
-/// trailing whitespace): then the analyzer indexes the same text for both.
-pub fn same_outside_managed_blocks(current: &str, previous: &str) -> bool {
-    blank_managed_blocks(current).trim_end() == blank_managed_blocks(previous).trim_end()
-}
-
 /// Build a `GlobSet` from glob patterns; `None` when there are none.
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
     if patterns.is_empty() {
@@ -566,13 +559,14 @@ mod tests {
 
     #[test]
     fn an_appended_block_is_no_change_but_an_edit_outside_it_is() {
+        let indexed = |text: &str| text_fingerprint(&blank_managed_blocks(text));
         let before = "# Project\n\nNotes.\n";
         let block = "<!-- BEGIN myceliums -->\nrouting\n<!-- END myceliums -->\n";
         let after = format!("{before}\n{block}");
-        assert!(same_outside_managed_blocks(&after, before));
+        assert_eq!(indexed(&after), indexed(before));
         // A new file holding only the block.
-        assert!(same_outside_managed_blocks(block, ""));
+        assert_eq!(indexed(block), indexed(""));
         let edited = format!("# Project\n\nOther notes.\n\n{block}");
-        assert!(!same_outside_managed_blocks(&edited, before));
+        assert_ne!(indexed(&edited), indexed(before));
     }
 }

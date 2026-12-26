@@ -1,12 +1,13 @@
 //! `myc report`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo};
 use anyhow::{Context, Result};
 use myceliums_core::{compute_god_nodes, compute_surprising_connections};
 use std::path::{Path, PathBuf};
 
 pub(crate) async fn cmd_report(repo: &str, output: Option<&Path>) -> Result<()> {
-    let (_, repo_info) = resolve_repo(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo(repo)?.1).await?;
     let service = graph_service();
     let graph = service.graph(&repo_info.id).await?;
 

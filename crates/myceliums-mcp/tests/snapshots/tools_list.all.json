@@ -9,7 +9,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Index a project (20+ languages, Markdown, PDF, email) into the graph. Run it when there is no index or the Index line says stale. Reuses a fresh index unless force=true; embeddings for search by meaning follow in the background. Writes only to the myceliums data directory.",
+    "description": "Index a project (20+ languages, Markdown, PDF, email) into the graph. Run it when there is no index or the Index line asks for it. Reuses a fresh index unless force=true; embeddings for search by meaning follow in the background. Writes only to the myceliums data directory.",
     "inputSchema": {
       "properties": {
         "force": {
@@ -659,7 +659,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "notice": {
@@ -892,7 +892,7 @@
           "description": "Set when this is not the whole answer: why, and the call that continues."
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "notice": {
@@ -1087,7 +1087,7 @@
           "description": "Set when this is not the whole answer: why, and the call that continues."
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "notice": {
@@ -1237,7 +1237,7 @@
           ]
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "notice": {
@@ -1349,7 +1349,7 @@
           "type": "integer"
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "internal_edge_count": {
@@ -1652,7 +1652,7 @@
           "type": "string"
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "notice": {
@@ -2139,7 +2139,7 @@
           "type": "integer"
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "language_counts": {
@@ -2314,7 +2314,7 @@
           "type": "string"
         },
         "index_status": {
-          "description": "Index freshness: analyzed commit vs current HEAD.",
+          "description": "How current the index is.",
           "type": "string"
         },
         "kind": {

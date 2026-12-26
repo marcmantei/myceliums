@@ -451,7 +451,7 @@ pub struct ProcessItem {
 // New output types
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct CommunitiesOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     /// Set when the index's communities are partial (the detection budget
     /// ran out) or were skipped, and why.
@@ -475,7 +475,7 @@ pub struct CommunityItem {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct CommunityDetailOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     /// Set when the index's communities are partial or were skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -503,7 +503,7 @@ pub struct SymbolItem {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct SymbolDefinitionOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     pub uid: String,
     pub name: String,
@@ -519,7 +519,7 @@ pub struct SymbolDefinitionOutput {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct DeadCodeOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     pub symbols: Vec<DeadCodeItem>,
     pub total_count: u32,
@@ -541,7 +541,7 @@ pub struct DeadCodeItem {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct CallersOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     pub symbol_name: String,
     pub callers: Vec<CallerItem>,
@@ -594,7 +594,7 @@ pub struct CallerItem {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct CalleesOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     pub symbol_name: String,
     pub callees: Vec<CalleeItem>,
@@ -636,7 +636,7 @@ pub struct CalleeItem {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct FileSymbolsOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     pub file_path: String,
     pub symbols: Vec<FileSymbolItem>,
@@ -658,7 +658,7 @@ pub struct FileSymbolItem {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct StatsOutput {
-    /// Index freshness: analyzed commit vs current HEAD.
+    /// How current the index is.
     pub index_status: String,
     pub symbol_counts: std::collections::HashMap<String, u32>,
     pub total_symbols: u32,

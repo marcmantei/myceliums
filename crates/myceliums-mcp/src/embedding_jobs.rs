@@ -183,6 +183,18 @@ pub(crate) fn cancel(repo_id: &str) -> bool {
     }
 }
 
+/// Drops the report of `repo_id`'s last job, which has ended: the index it
+/// worked on is replaced, with the vectors it stored.
+pub(crate) fn forget(repo_id: &str) {
+    let mut jobs = jobs();
+    if jobs
+        .get(repo_id)
+        .is_some_and(|job| job.state != JobState::Running)
+    {
+        jobs.remove(repo_id);
+    }
+}
+
 /// Waits until `repo_id`'s job no longer runs, at most `timeout`; whether it
 /// ended.
 pub(crate) async fn wait_until_stopped(repo_id: &str, timeout: Duration) -> bool {

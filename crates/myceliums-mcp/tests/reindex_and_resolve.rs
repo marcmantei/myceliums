@@ -1,9 +1,9 @@
 //! Two contract guarantees that need their own projects and index (#96):
 //!
-//! * When the `Index:` line says the index is stale or edited since
-//!   indexing, `analyze` (without `force`) really re-indexes, and the line
-//!   then says up to date — the advice is never a no-op, also for an
-//!   uncommitted deletion that `git status` keeps listing.
+//! * A question about an edited project is answered from an index that has
+//!   seen the edit (#184), also for an uncommitted deletion. Where the project
+//!   does not want that (`auto_refresh = false`), the `Index:` line says to run
+//!   `analyze`, which then really re-indexes: the advice is never a no-op.
 //! * Two real top-level functions with the same name (the parser gives both
 //!   `qualified_name == name`) are reported as ambiguous, and the
 //!   `file_path:qualified_name` handle from the error picks one — for
@@ -71,13 +71,13 @@ async fn drift(server: &MyceliumsMcp, repo_id: &str) -> Result<String, String> {
 }
 
 #[tokio::test]
-async fn analyze_refreshes_what_the_index_line_calls_stale_and_same_names_are_ambiguous() {
+async fn an_index_follows_the_files_and_same_names_are_ambiguous() {
     let data = tempfile::tempdir().unwrap();
     std::env::set_var("MYCELIUMS_DATA_DIR", data.path());
     let projects = tempfile::tempdir().unwrap();
     let server = MyceliumsMcp::new();
 
-    // ── Freshness advice is never a no-op ────────────────────────────────
+    // ── A question is answered from the files as they are ────────────────
     let project = projects.path().join("fresh-project");
     std::fs::create_dir_all(project.join("src")).unwrap();
     std::fs::write(
@@ -107,57 +107,57 @@ async fn analyze_refreshes_what_the_index_line_calls_stale_and_same_names_are_am
     let again = server.analyze_for_test(analyze(&project)).await.unwrap();
     assert!(again.contains("(cached)"), "{again}");
 
-    // An uncommitted edit: the core cache alone would still reuse the
-    // index (HEAD did not move); the freshness line calls it stale ...
-    std::fs::write(
-        project.join("src/app.ts"),
-        "export function start(): number {\n    return 2;\n}\nexport function later() {}\n",
-    )
-    .unwrap();
-    // (result lines reuse git state for up to 3 s)
-    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
-    let line = index_line(&server, &repo_id).await;
-    assert!(line.contains("1 file changed since indexing"), "{line}");
-    // ... so analyze without force re-indexes, and the line clears.
-    let refreshed = server.analyze_for_test(analyze(&project)).await.unwrap();
-    assert!(refreshed.contains("(fresh)"), "{refreshed}");
-    let line = index_line(&server, &repo_id).await;
-    assert!(line.ends_with("= HEAD, up to date."), "{line}");
-    // The drift since the first analysis is the new function, nothing else
-    // (symbol uids differ between analyses; snapshot keys do not).
+    // An edit nobody committed. The drift since the first analysis is the new
+    // function, nothing else (symbol uids differ between analyses; snapshot
+    // keys do not).
+    let edited =
+        "export function start(): number {\n    return 2;\n}\nexport function later() {}\n";
+    std::fs::write(project.join("src/app.ts"), edited).unwrap();
     let changes = drift(&server, &repo_id).await.unwrap();
     assert!(
         changes.contains("+1 -0 symbols")
             && changes.contains("+ symbol Function  later (src/app.ts)"),
         "{changes}"
     );
-
-    // A new commit moves HEAD: stale, and analyze re-indexes again.
-    git(&project, &["commit", "-q", "-am", "edit"]);
-    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
-    let line = index_line(&server, &repo_id).await;
-    assert!(line.contains("stale; run analyze"), "{line}");
-    let refreshed = server.analyze_for_test(analyze(&project)).await.unwrap();
-    assert!(refreshed.contains("(fresh)"), "{refreshed}");
-    assert!(index_line(&server, &repo_id)
-        .await
-        .ends_with("= HEAD, up to date."));
-
-    // An uncommitted deletion stays in `git status` until it is committed.
-    // It is a change while the index still holds the file, and no longer one
-    // once analyze has re-indexed without it — the line must clear, not
-    // call the index stale forever.
-    std::fs::remove_file(project.join("src/extra.ts")).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
-    let line = index_line(&server, &repo_id).await;
-    assert!(line.contains("1 file changed since indexing"), "{line}");
-    let refreshed = server.analyze_for_test(analyze(&project)).await.unwrap();
-    assert!(refreshed.contains("(fresh)"), "{refreshed}");
-    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
     let line = index_line(&server, &repo_id).await;
     assert!(line.ends_with("= HEAD, up to date."), "{line}");
+    // Nothing is left for analyze.
     let again = server.analyze_for_test(analyze(&project)).await.unwrap();
     assert!(again.contains("(cached)"), "{again}");
+
+    // The index has seen what this commits.
+    git(&project, &["commit", "-q", "-am", "edit"]);
+    let line = index_line(&server, &repo_id).await;
+    assert!(line.contains(", HEAD is now "), "{line}");
+    assert!(
+        line.ends_with(" with the same files, up to date."),
+        "{line}"
+    );
+
+    // An uncommitted deletion stays in `git status` until it is committed. It
+    // is a change only while the index still holds the file.
+    std::fs::remove_file(project.join("src/extra.ts")).unwrap();
+    let changes = drift(&server, &repo_id).await.unwrap();
+    assert!(
+        changes.contains("- symbol Function  extra (src/extra.ts)"),
+        "{changes}"
+    );
+    let line = index_line(&server, &repo_id).await;
+    assert!(line.ends_with("= HEAD, up to date."), "{line}");
+
+    // ── The advice is never a no-op ──────────────────────────────────────
+    let config = project.join(".myceliums.toml");
+    std::fs::write(config, "[analysis]\nauto_refresh = false\n").unwrap();
+    std::fs::write(project.join("src/app.ts"), "export function start() {}\n").unwrap();
+    let line = index_line(&server, &repo_id).await;
+    assert!(
+        line.ends_with(", but 2 files changed since indexing — run analyze to refresh."),
+        "{line}"
+    );
+    let refreshed = server.analyze_for_test(analyze(&project)).await.unwrap();
+    assert!(refreshed.contains("(fresh)"), "{refreshed}");
+    let line = index_line(&server, &repo_id).await;
+    assert!(line.ends_with("= HEAD, up to date."), "{line}");
 
     // ── Same-named top-level functions are ambiguous ─────────────────────
     let project = projects.path().join("twin-project");

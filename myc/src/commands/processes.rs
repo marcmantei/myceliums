@@ -1,5 +1,6 @@
 //! `myc processes`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo};
 use anyhow::Result;
 use myceliums_core::ProcessFilter;
@@ -11,7 +12,7 @@ pub(crate) async fn cmd_processes(
     limit: Option<usize>,
     min_steps: Option<u32>,
 ) -> Result<()> {
-    let (_, repo_info) = resolve_repo(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo(repo)?.1).await?;
     let service = graph_service();
     let graph = service.graph(&repo_info.id).await?;
 

@@ -8,6 +8,7 @@ use rmcp::model::*;
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
@@ -24,10 +25,10 @@ USE IT FIRST FOR:\n\
 - Show X with its source, callers and callees → explain_symbol\n\
 - How does control get from A to B? → trace_flow\n\
 - Which functions are never called? → find_dead_code\n\
-- No index yet, or a stale Index line → analyze\n\n\
+- No index yet → analyze\n\n\
 USE grep/read INSTEAD for string literals, comments, config files, exact line ranges, and editing.\n\n\
 READING RESULTS:\n\
-- Graph results start with an `Index:` line; if it says stale or edited since indexing, run analyze before trusting them.\n\
+- The index follows edits and commits by itself. The `Index:` line of a result says when it is behind and what to do.\n\
 - Lists are compact: one line per hit under its file. `path/to/file.py:Class.method` names one hit exactly wherever a symbol is asked for; explain_symbol shows its source and signature.\n\
 - Long lists are paged: a `Showing a-b of N` line names the offset for the next page.\n\
 - Calls marked `resolved: name-match` or `resolved: ambiguous` were matched by name only; verify them.\n\
@@ -152,7 +153,14 @@ pub struct ServeOptions {
     /// Write the local call statistics here as JSON: every
     /// [`STATS_FILE_INTERVAL`] while calls come in, and at shutdown.
     pub stats_file: Option<PathBuf>,
+    /// How to analyze a project whose files changed in a process of its own.
+    /// Without it, the server's process does.
+    pub analyze_apart: Option<AnalyzeApart>,
 }
+
+/// Brings the index of a project up to date, or builds its first one, apart
+/// from this process, and returns once that is done or the flag is set.
+pub type AnalyzeApart = fn(&Path, &AtomicBool) -> Result<()>;
 
 /// How often `--stats-file` is rewritten while the server is answering calls.
 pub const STATS_FILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -173,6 +181,7 @@ pub async fn run_mcp_server(opts: ServeOptions) -> Result<()> {
         opts.toolsets
     );
     recover_interrupted_rebuilds();
+    crate::refresh::analyze_apart_with(opts.analyze_apart);
     let server = MyceliumsMcp::new();
     let stats = StatsFile::start(opts.stats_file, server.stats.clone());
 
@@ -186,6 +195,7 @@ pub async fn run_mcp_server(opts: ServeOptions) -> Result<()> {
     // The client is gone: a background embedding stops within a model batch
     // instead of holding the process (#157); the next analyze resumes it.
     crate::embedding_jobs::stop_all();
+    crate::refresh::stop_all();
     stats.finish().await;
     served?;
     Ok(())
@@ -206,6 +216,7 @@ pub async fn run_mcp_http_server(http: McpHttpOptions, opts: ServeOptions) -> Re
 
     let security = HttpSecurity::plan(&http)?;
     recover_interrupted_rebuilds();
+    crate::refresh::analyze_apart_with(opts.analyze_apart);
     let addr = http.addr.as_str();
     info!(
         "Starting Myceliums MCP HTTP server on {addr} (toolsets: {})",
@@ -244,6 +255,7 @@ pub async fn run_mcp_http_server(http: McpHttpOptions, opts: ServeOptions) -> Re
     };
     // As for stdio: background embeddings stop, resumable (#157).
     crate::embedding_jobs::stop_all();
+    crate::refresh::stop_all();
     stats_file.finish().await;
     served?;
 

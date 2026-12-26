@@ -141,36 +141,34 @@ multi-column rows a value longer than 60 characters is cut with a visible `…`
 and a footer explains it.
 
 **Freshness.** Every result read from a repository's graph starts with one
-`Index:` line comparing the analyzed commit with the current `HEAD` and
-counting files changed since indexing (modified or new untracked files newer
-than the analysis start, and deleted files the index still holds). Only files
-the analysis would index or holds count — the same selection as `analyze`: no
-hidden files or directories (`.mcp.json`, `.claude/`), no `node_modules`,
-`target`, `dist`, `build`, `venv`, only extensions it parses,
+`Index:` line: the repository, the commit that was analyzed, and whether files
+changed since. When some did, the server brings the index up to date before it
+answers, so the usual line is `Index: my-app, commit 1a2b3c4 = HEAD, up to
+date.` [An index that follows the code](../guides/current-index.md) lists the
+other lines, and when an answer comes from the previous index instead.
+Structured results carry the line as `index_status`. Whenever it says that files
+changed, `analyze` without `force` analyzes again instead of reusing the index,
+so its advice always works.
+
+Only files the analysis would index or holds count — the same selection as
+`analyze`: no hidden files or directories (`.mcp.json`, `.claude/`), no
+`node_modules`, `target`, `dist`, `build`, `venv`, only extensions it parses,
 `.myceliums.toml`'s `include`/`exclude`/`skip_patterns` and size limit applied
 (an indexed file that grew past the limit counts: the next analysis drops it) —
-plus `.myceliums.toml` itself. The routing block `myc setup-claude` / `myc
-setup-codex` keep in a Markdown file (AGENTS.md; CLAUDE.md in installs from
-before #200) is not indexed, so
-a Markdown file whose text outside the block is what the analysis indexed is no
-change either: `myc analyze` followed by `myc setup-claude` leaves an index
-that is up to date. The comparison uses a fingerprint of the indexed text that
-the analysis records for CLAUDE.md, AGENTS.md and files holding a block; for an
-index without one it compares with the committed version (an uncommitted file
-then counts as changed once a block is added). In any other file the markers
-are plain text and every edit counts. It names
-the repository it describes, e.g. `Index: my-app, commit 1a2b3c4 = HEAD, up
-to date.` or `Index: my-app, commit 1a2b3c4, HEAD is now 9f8e7d6 — stale; run
-analyze to refresh.` Structured results carry it as `index_status`. Whenever the line
-calls an index stale or changed, `analyze` without `force` re-indexes instead
-of reusing the cached index, so the advice always works. Git runs read-only
-(`--no-optional-locks`, so it never takes the index lock beside your own git
-commands) with a short timeout and is cached for a few seconds (the
-`git diff HEAD` that `impact_of_change`, `get_review_context` and
-`get_suggested_questions` run when no `diff` is passed is read-only too, with
-a 30 s timeout); when
-`git status` fails or times out the line says `uncommitted edits unknown`
-rather than `up to date`, and without git it says the freshness is unknown.
+plus the files that decide what the analysis makes of them: `.myceliums.toml`
+itself, a configured SCIP index, `package.json`, `tsconfig.json` and the like.
+The routing block `myc setup-claude` / `myc setup-codex` keep in a Markdown file
+(AGENTS.md; CLAUDE.md in installs from before #200) is not indexed, so a
+Markdown file whose text outside the block is what the analysis indexed is no
+change either: `myc analyze` followed by `myc setup-claude` leaves an index that
+is up to date. (The analysis records a fingerprint of the text it indexed for
+CLAUDE.md, AGENTS.md and files holding a block.) In any other file the markers
+are plain text and every edit counts.
+
+Git runs read-only (`--no-optional-locks`, so it never takes the index lock
+beside your own git commands) with a short timeout. The `git diff HEAD` that
+`impact_of_change`, `get_review_context` and `get_suggested_questions` run when
+no `diff` is passed is read-only too, with a 30 s timeout.
 
 **Call-edge confidence.** CALLS edges are resolved by name. Each edge records
 how its target was picked: `exact` (a qualified name only one symbol has),
@@ -537,10 +535,7 @@ src/main/resources/beans.xml
   call chain reaches it.
 
 Past 8 places, a `Next (by name):` line gives the `grep -rnF` that lists them
-all. `detail: "full"` answers are unchanged. The section is as current as the
-index: after an incremental re-index (`myc analyze --watch`) of the named
-symbol's file, the places that name it are kept as long as a symbol of that
-qualified name is still there. Logger categories named after a class
+all. `detail: "full"` answers are unchanged. Logger categories named after a class
 (`LogFactory.getLog("a.b.C")`) are listed like any other place. What links
 and what does not:
 [references by name](../guides/call-resolution-limitations.md#references-by-name-179).
@@ -566,8 +561,8 @@ Analyze a codebase and build its knowledge graph. Parses source files in 20+ lan
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `path` | string | yes | | Path to the project directory |
-| `force` | bool | no | `false` | Force full re-analysis |
-| `max_age_minutes` | integer | no | `60` | Maximum cache age in minutes |
+| `force` | bool | no | `false` | Analyze even if the index is current |
+| `max_age_minutes` | integer | no | `60` | Analyze an index older than this again even if no file changed |
 | `skip_embeddings` | bool | no | `false` | Embed nothing, for faster analysis. Symbols the previous index, or that of another checkout, already embedded keep their vectors; new and changed ones have none |
 
 The response includes embedding accounting — `symbols_embedded` of `symbols_total`
@@ -604,7 +599,8 @@ same model; none when at most 1% of the symbols lack a vector). The response
 counts them: `Embeddings: 10588/10588 symbols (10588
 taken from other checkouts)`, and `embeddings_shared` in the structured content.
 An agent that works in a worktree of its own therefore has a complete index of
-it within seconds.
+it within seconds, and need not call `analyze` for it: the first question builds
+it ([git worktrees](../guides/current-index.md#git-worktrees)).
 
 A cached
 answer for an index built with `skip_embeddings` reports `0/N` symbols and the
@@ -628,11 +624,13 @@ that this write interrupts runs once more) and compacts the tables.
 
 The job stops between two model batches, or between two reads of the model
 download, when the server stops serving (stdin closed, Ctrl-C) — the process
-waits for it at most 5 seconds — and when an `analyze` re-analyzes the
-repository (another embedder, a moved `HEAD`, `force`), which stops it first.
-A stopped or failed job keeps what it stored, and `analyze` of the still fresh
-index resumes it (a cached answer that says `in the background`) instead of
-re-analyzing. A cached index is re-analyzed when the embedder it records
+waits for it at most 5 seconds — and when the index is built again, by
+`analyze` or by a refresh before an answer. A stopped or failed job keeps what it
+stored, and `analyze` of the still current index resumes it (a cached answer that
+says `in the background`) instead of analyzing again. After a refresh, and for an
+index that an earlier server or a `myc` command left without some vectors, the
+server embeds the rest by itself once the index has stayed the same for 30
+seconds. A cached index is re-analyzed when the embedder it records
 (model, template, chunking) differs from the one the project configures, or
 when it has no embeddings yet.
 

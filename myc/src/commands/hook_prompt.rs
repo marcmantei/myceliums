@@ -26,8 +26,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use myceliums_core::explore::{ExploreOptions, Explorer, Prompt, WorkingTree};
-use myceliums_core::navigation::index_freshness;
-use myceliums_core::GraphService;
+use myceliums_core::{Freshness, GraphService};
 use myceliums_storage::RepoRegistry;
 use serde_json::{json, Value};
 
@@ -117,11 +116,13 @@ async fn answer(
     if answer.files.is_empty() {
         return Ok(Err("nothing to quote".to_string()));
     }
+    let files = graph.files().await?.shared();
+    let freshness = Freshness::of(info, files, &graph.store()).await;
     let context = format!(
-        "Source for this prompt from the myceliums code graph of {} ({}); `explore_code` or \
-         `myc explore` answers further questions the same way.\n\n{}",
+        "Source for this prompt from the myceliums code graph of {} (index: {}); `explore_code` \
+         or `myc explore` answers further questions the same way.\n\n{}",
         info.name,
-        index_freshness(info).summary(),
+        freshness.line("they show the current state"),
         myceliums_mcp::framed_exploration(&answer)
     );
     let chars = context.chars().count();

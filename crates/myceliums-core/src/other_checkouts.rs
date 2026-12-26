@@ -12,7 +12,7 @@ use crate::embedding_stats::EmbeddingStats;
 use crate::embeddings::{IndexEmbeddingMeta, PreviousVectors, TakenVectors};
 use crate::error::Result;
 use myceliums_storage::schema::VECTOR_GEOMETRY_VERSION;
-use myceliums_storage::{CodeSymbol, RepoRegistry, Store};
+use myceliums_storage::{CodeSymbol, RepoInfo, RepoRegistry, Store};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -88,6 +88,46 @@ impl CheckoutIndex {
     }
 }
 
+/// A linked git worktree that has no index, of a repository that has one.
+#[derive(Debug, Clone)]
+pub struct NewWorktree {
+    /// The directory in it to analyze: what corresponds to the one that was
+    /// analyzed in the other checkout.
+    pub project: PathBuf,
+    /// The index in the other checkout.
+    pub like: RepoInfo,
+}
+
+impl NewWorktree {
+    /// The one that `dir` lies in, if it does. An index of the checkout
+    /// around the worktree (`.claude/worktrees/feature`) is not its own.
+    pub fn around(registry: &RepoRegistry, dir: &Path) -> Option<Self> {
+        let dir = dir.canonicalize().ok()?;
+        let here = Checkout::around(&dir).filter(|here| here.is_linked)?;
+        let indexed = |info: &RepoInfo| Path::new(&info.path).canonicalize().ok();
+        let own = registry.find_containing(&dir).and_then(indexed);
+        if own.is_some_and(|own| own.starts_with(&here.top)) {
+            return None;
+        }
+        let of_the_same_repository = registry.repos.values().filter_map(|info| {
+            let path = indexed(info)?;
+            let there = Checkout::around(&path)?;
+            let part = path.strip_prefix(&there.top).ok()?;
+            let project: PathBuf = here.top.components().chain(part.components()).collect();
+            let answers = there.repository == here.repository && dir.starts_with(&project);
+            answers.then(|| Self {
+                project,
+                like: info.clone(),
+            })
+        });
+        // The closest to `dir`, as for a directory in several indexes.
+        of_the_same_repository.max_by_key(|found| {
+            let depth = found.project.components().count();
+            (depth, found.like.analyzed_at.clone())
+        })
+    }
+}
+
 /// Gives the `symbols` that have no vector in `taken` those of the same text in
 /// `indexes`, one index after the other until hardly any symbol lacks one:
 /// reading another index takes as long as embedding a few symbols.
@@ -140,7 +180,7 @@ fn registered(registry: &RepoRegistry, data_dir: &Path, root: &Path) -> Option<V
         })
         .collect();
     others.sort_by(|a, b| b.analyzed_at.cmp(&a.analyzed_at));
-    let index = |info: &&myceliums_storage::RepoInfo| CheckoutIndex {
+    let index = |info: &&RepoInfo| CheckoutIndex {
         checkout: PathBuf::from(&info.path),
         repo_id: info.id.clone(),
         db_path: RepoRegistry::repo_db_path(data_dir, &info.id),
@@ -153,7 +193,6 @@ fn registered(registry: &RepoRegistry, data_dir: &Path, root: &Path) -> Option<V
 mod tests {
     use super::*;
     use crate::checkout::tests::{clone_of, repository};
-    use myceliums_storage::RepoInfo;
 
     fn register(registry: &mut RepoRegistry, path: &Path, analyzed_at: &str) {
         registry.register(RepoInfo {
@@ -197,6 +236,34 @@ mod tests {
         assert_eq!(checkouts(&registry, &main), [&*beside, &clone]);
         assert!(checkouts(&registry, &other).is_empty());
         assert!(checkouts(&registry, dir.path()).is_empty(), "no checkout");
+    }
+
+    #[test]
+    fn a_new_worktree_is_indexed_like_the_closest_index_of_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = repository(dir.path()).canonicalize().unwrap();
+        let (w, beside) = (main.join("w"), main.with_file_name("beside"));
+        let mut registry = RepoRegistry::default();
+        assert!(NewWorktree::around(&registry, &beside).is_none());
+
+        register(&mut registry, &main, "2026-01-01T00:00:00Z");
+        register(&mut registry, &main.join("src"), "2026-01-01T00:00:00Z");
+        let project = |dir: &Path| {
+            let found = NewWorktree::around(&registry, dir)?;
+            Some((found.project, PathBuf::from(found.like.path)))
+        };
+        // `w` lies in the checkout that has the index, `beside` next to it.
+        for worktree in [&w, &beside] {
+            assert_eq!(project(worktree), Some((worktree.clone(), main.clone())));
+            let src = worktree.join("src");
+            assert_eq!(project(&src), Some((src.clone(), main.join("src"))));
+        }
+        assert_eq!(project(&main), None, "not a worktree");
+
+        register(&mut registry, &beside, "2026-01-02T00:00:00Z");
+        assert!(NewWorktree::around(&registry, &beside.join("src")).is_none());
+        let found = NewWorktree::around(&registry, &w).unwrap();
+        assert_eq!(Path::new(&found.like.path), beside, "the latest analysis");
     }
 
     const DATA: &str = "data";

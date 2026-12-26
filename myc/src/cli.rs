@@ -42,12 +42,17 @@ pub(crate) enum Commands {
         /// time, set `[analysis] scip` in .myceliums.toml
         #[arg(long, value_name = "FILE")]
         scip: Vec<PathBuf>,
-        /// Watch for file changes and re-index incrementally
+        /// Keep running and bring the index up to date whenever a file changes
         #[arg(long)]
         watch: bool,
         /// Allow analyzing directories without a .git repository
         #[arg(long)]
         no_git_check: bool,
+        /// Nobody asked for this run: `myc session --yes` starts it
+        #[arg(long, hide = true, conflicts_with_all = [
+            "strict_embeddings", "skip_communities", "scip", "watch"
+        ])]
+        automatic: bool,
     },
     /// List all analyzed repositories
     List {

@@ -2171,7 +2171,7 @@ public class AcmeAutoConfiguration {
         analyzer.analyze_files(&[root.join(client)]).await.unwrap();
         assert!(name_edges(analyzer.store()).await.is_empty());
 
-        // Back, then the class deleted with its file.
+        // Back.
         write(
             &root,
             &[(
@@ -2181,12 +2181,6 @@ public class AcmeAutoConfiguration {
         );
         analyzer.analyze().await.unwrap();
         assert_eq!(name_edges(analyzer.store()).await, both);
-        std::fs::remove_file(root.join(client)).unwrap();
-        analyzer
-            .handle_file_deleted(&root.join(client))
-            .await
-            .unwrap();
-        assert!(name_edges(analyzer.store()).await.is_empty());
     }
 
     /// An incremental run links a changed Java file's strings to classes of
