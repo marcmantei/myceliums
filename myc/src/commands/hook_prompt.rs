@@ -111,7 +111,7 @@ async fn answer(
     let answer = explorer.explore(
         prompt.question(),
         &[],
-        &WorkingTree::around(Some(cwd), info, &registry),
+        &WorkingTree::around(Some(cwd), info, &symbols, &registry),
         &ExploreOptions::with_max_chars(ANSWER_CHARS),
     );
     if answer.files.is_empty() {
