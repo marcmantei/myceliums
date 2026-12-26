@@ -78,7 +78,7 @@ fn embedder_error(e: impl std::fmt::Display) -> ToolError {
 /// recorded at index time (no model load, no vector scan). An index built
 /// with `skip_embeddings` has none; so has a legacy index without metadata,
 /// as far as `auto` is concerned (it never loads a model it may not have).
-async fn has_vectors(store: &Store) -> bool {
+pub(super) async fn has_vectors(store: &Store) -> bool {
     let meta = store
         .get_index_meta(myceliums_core::IndexEmbeddingMeta::META_KEY)
         .await

@@ -235,6 +235,16 @@ async fn run(cli: Cli) -> Result<()> {
             let opts = commands::nav::OutputOptions { json, budget };
             commands::nav::cmd_context(&query.join(" "), repo.as_deref(), hybrid, opts).await
         }
+        Commands::Explore {
+            question,
+            repo,
+            hybrid,
+            json,
+            budget,
+        } => {
+            let opts = commands::nav::OutputOptions { json, budget };
+            commands::nav::cmd_explore(&question.join(" "), repo.as_deref(), hybrid, opts).await
+        }
         Commands::SemanticSearch {
             query,
             repo,

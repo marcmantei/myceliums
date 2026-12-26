@@ -1112,7 +1112,7 @@ pub struct ContextPack {
 
 /// Identifier-shaped words in free text, in order of first appearance:
 /// tokens with `_`, an inner capital, or a `.`/`::` qualifier.
-fn named_identifiers(text: &str) -> Vec<String> {
+pub(crate) fn named_identifiers(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw in text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '$'))) {

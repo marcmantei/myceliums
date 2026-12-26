@@ -119,6 +119,7 @@ pub mod embedding_stats;
 #[cfg(feature = "embeddings")]
 pub mod embeddings;
 pub mod error;
+pub mod explore;
 pub mod file_guard;
 pub mod gaps;
 pub mod git_metadata;
@@ -170,6 +171,7 @@ pub mod wiki_export;
 pub(crate) mod content;
 pub(crate) mod leiden;
 pub(crate) mod resolver;
+pub(crate) mod search_threads;
 pub use resolver::{
     language_family, CallResolution, CallResolutionStats, JsProject, UnlinkedCall, UnlinkedReason,
     MAX_AMBIGUOUS_TARGETS,

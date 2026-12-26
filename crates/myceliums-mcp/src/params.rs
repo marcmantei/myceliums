@@ -268,6 +268,16 @@ pub struct SearchCodeParams {
     pub docs: Option<DocsParam>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema, Default, Clone)]
+pub struct ExploreCodeParams {
+    /// Plain words, or names of symbols and files
+    pub query: String,
+    pub repo_id: Option<String>,
+    /// Answer size (default 12000)
+    #[schemars(range(min = 2000, max = 40000))]
+    pub max_chars: Option<usize>,
+}
+
 #[derive(Deserialize, schemars::JsonSchema, Default)]
 pub struct ExplainSymbolParams {
     /// Name, qualified name, or file_path:qualified_name

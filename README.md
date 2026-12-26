@@ -260,6 +260,7 @@ The MCP `analyze` tool does not wait for the model: it builds the graph, answers
 | `myc impact` | Detect which symbols are affected by the current git diff |
 | `myc impact <symbol\|file>` | What calls or imports a symbol or file, transitively, and in which files |
 | `myc callers <symbol>` / `myc callees <symbol>` | Callers / callees with file:line (`--depth N` for chains, `--json`) |
+| `myc explore <question>` | How does X work? The source of the functions involved and the calls between them, in one answer |
 | `myc context <task text>` | Token-budgeted context pack for a task (`--json` for agent harnesses) |
 | `myc rename <symbol> <new>` | Preview (or apply with `--apply`) a symbol rename |
 | `myc init` | Create a `.myceliums.toml` config in the current directory |
@@ -292,7 +293,7 @@ myc setup-claude                # in the project: files to commit for the team
 myc setup-claude --scope user   # or for all your projects
 ```
 
-This registers the MCP server, a SessionStart hook that keeps the index fresh, a result formatter, a routing block (`.claude/rules/myceliums.md`), a PreToolUse hook that answers a grep for a known symbol with the matching `myc` call, and a `code-explorer` subagent; the nine core MCP tools load up front through their own `_meta["anthropic/alwaysLoad"]` (a user-scope install also sets `alwaysLoad` on the entry). Opt out per layer with `--no-routing`, `--no-redirect-hook`, `--no-agent`, `--no-always-load`. On every Claude Code session you'll see:
+This registers the MCP server, a SessionStart hook that keeps the index fresh, a result formatter, a routing block (`.claude/rules/myceliums.md`), a PreToolUse hook that answers a grep for a known symbol with the matching `myc` call, and a `code-explorer` subagent; the ten core MCP tools load up front through their own `_meta["anthropic/alwaysLoad"]` (a user-scope install also sets `alwaysLoad` on the entry). Opt out per layer with `--no-routing`, `--no-redirect-hook`, `--no-agent`, `--no-always-load`. On every Claude Code session you'll see:
 
 ```
 SessionStart:startup says: [myceliums] my-project ready | 312 files · 1,247 symbols
@@ -335,13 +336,14 @@ myc setup-continue    # Continue
 
 Any other MCP-compatible editor can use myceliums by pointing to `myc mcp`.
 
-**MCP tools.** By default `myc mcp` exposes the **core toolset**: nine tools
+**MCP tools.** By default `myc mcp` exposes the **core toolset**: ten tools
 named after the questions agents ask, marked to load up front in Claude Code
 (`_meta["anthropic/alwaysLoad"]`) instead of hiding behind tool search:
 
 | Tool | Answers |
 |---|---|
 | `search_code` | Where is X implemented / which function does Y? (keyword, semantic or hybrid; `auto` picks) |
+| `explore_code` | How does X work? (the source of all functions involved and the calls between them, in one answer) |
 | `explain_symbol` | Show X with its source, signature, callers and callees |
 | `find_callers` | What calls X? (`depth` for callers of callers) |
 | `find_callees` | What does X call? |
@@ -371,13 +373,13 @@ hard; all five ship with this release:
 | Layer | What | Installed by |
 |---|---|---|
 | 1. Instructions | Routing block in `.claude/rules/myceliums.md` / AGENTS.md: structural questions to myceliums, grep for literals and config | `myc setup-claude`, `myc setup-codex` |
-| 2. Tool surface | 9 task-named core tools (`search_code`, `find_callers`, `impact_of_change`, ...) by default, loaded up front (`alwaysLoad`); 51 more opt-in by group | `myc mcp` default; `myc setup-claude` sets `alwaysLoad` |
+| 2. Tool surface | 10 task-named core tools (`explore_code`, `search_code`, `find_callers`, `impact_of_change`, ...) by default, loaded up front (`alwaysLoad`); 51 more opt-in by group | `myc mcp` default; `myc setup-claude` sets `alwaysLoad` |
 | 3. Hooks | PreToolUse hook: a grep for a known symbol gets the matching `myc callers …` call as context (never blocks) | `myc setup-claude` |
 | 4. Subagent | `code-explorer` with only the myceliums tools, Read and ToolSearch | `myc setup-claude` |
 | 5. Custom harness | Prefetch `myc context --json` into the prompt | [example](examples/agent-sdk-prefetch/) |
 
-The one-shot commands `myc callers`, `myc callees`, `myc impact <symbol|file>`
-and `myc context` give any agent with a shell the same answers in compact,
+The one-shot commands `myc explore`, `myc callers`, `myc callees`,
+`myc impact <symbol|file>` and `myc context` give any agent with a shell the same answers in compact,
 token-budgeted form. Measured in [#125](evals/agent/README.md#variant-matrix-125)
 (Claude Code 2.1.329, 20 multi-hop tasks): with layer 2 alone the agent called
 myceliums in 80 % of sessions; layers 1-3 together raised that to 100 % and

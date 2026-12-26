@@ -7,6 +7,7 @@ use crate::{
     SearchResultItem, StatsOutput, SuggestedQuestionsOutput, SurprisingConnectionsOutput,
     SymbolContextOutput, SymbolDefinitionOutput,
 };
+use myceliums_core::explore::Exploration;
 use myceliums_core::{
     ArchDecisionRecord, ArchDiagram, ContractsReport, HotspotItem, LintReport, OwnershipReport,
 };
@@ -575,6 +576,29 @@ pub fn untrusted(origin: &str, text: &str) -> String {
         "<<<UNTRUSTED {id} {origin}\n{}\n>>>END {id}",
         text.trim_end_matches('\n')
     )
+}
+
+/// The answer of `explore_code`: the calls, the source framed as data, and
+/// what is connected to it.
+pub fn exploration(answer: &Exploration) -> String {
+    if answer.is_empty() {
+        return format!(
+            "Nothing in the index fits this question. Name a symbol or a file, or use grep for \
+             strings, comments and config files.\n{}",
+            answer.cut_note()
+        );
+    }
+    let mut sections = vec![answer.render_calls()];
+    if !answer.files.is_empty() {
+        sections.push(format!(
+            "{}\n{}\n",
+            answer.source_heading(),
+            untrusted("source code", &answer.render_source())
+        ));
+    }
+    sections.push(answer.render_connections());
+    sections.retain(|section| !section.is_empty());
+    sections.join("\n")
 }
 
 // --- core tools: call chains and dependents ---

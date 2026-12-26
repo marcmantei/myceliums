@@ -12,12 +12,11 @@
 //! [`search_symbols`] and its variants copy the symbols it found.
 
 use crate::demotion::TestPolicy;
+use crate::search_threads;
 use crate::tokenize::{tokenize, words};
 use myceliums_storage::CodeSymbol;
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
-use std::sync::OnceLock;
 
 /// Per-term scoring breakdown for explain mode.
 #[derive(Debug, Clone, Serialize)]
@@ -123,7 +122,10 @@ impl<'a> KeywordRanking<'a> {
                 matches: Vec::new(),
             };
         }
-        let counts = count_in_parallel(symbols, &TermCounter::new(&query.terms));
+        let counter = TermCounter::new(&query.terms);
+        let counts = search_threads::map_init(symbols, String::new, |lowered, symbol| {
+            counter.count(symbol, lowered)
+        });
         let bm25 = Bm25::new(&counts, query.terms.len());
 
         let mut occurrences = vec![0; query.terms.len()];
@@ -303,37 +305,6 @@ impl TermCounts {
     fn of(&self, term: usize) -> Option<u32> {
         let found = self.terms.iter().find(|(found, _)| *found == term);
         found.map(|(_, count)| *count)
-    }
-}
-
-/// Counts the terms in every symbol, on threads of its own: an analysis
-/// parses on rayon's shared pool, and a search queued there would wait until
-/// it is done.
-fn count_in_parallel(symbols: &[CodeSymbol], counter: &TermCounter) -> Vec<TermCounts> {
-    static THREADS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let threads = THREADS.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .thread_name(|i| format!("keyword-search-{i}"))
-            .build()
-            .ok()
-    });
-    match threads {
-        Some(threads) => threads.install(|| {
-            symbols
-                .par_iter()
-                .map_init(String::new, |lowered, symbol| {
-                    counter.count(symbol, lowered)
-                })
-                .collect()
-        }),
-        // No threads to be had: slower, same result.
-        None => {
-            let mut lowered = String::new();
-            symbols
-                .iter()
-                .map(|symbol| counter.count(symbol, &mut lowered))
-                .collect()
-        }
     }
 }
 
@@ -751,39 +722,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!((hits[0].score - 5_000.0 * once).abs() < 1e-6 * hits[0].score);
         assert_eq!(ranking.explain(&symbols[0]).term_scores.len(), 5_000);
-    }
-
-    /// During an analysis every thread of rayon's shared pool is parsing.
-    #[test]
-    fn a_search_does_not_wait_for_the_shared_threads() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{mpsc, Arc, RwLock};
-        use std::time::Duration;
-
-        let gate = Arc::new(RwLock::new(()));
-        let closed = gate.write().unwrap();
-        let busy = Arc::new(AtomicUsize::new(0));
-        for _ in 0..rayon::current_num_threads() {
-            let (gate, busy) = (Arc::clone(&gate), Arc::clone(&busy));
-            rayon::spawn(move || {
-                busy.fetch_add(1, Ordering::SeqCst);
-                drop(gate.read());
-            });
-        }
-        while busy.load(Ordering::SeqCst) < rayon::current_num_threads() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        let (done, answer) = mpsc::channel();
-        std::thread::spawn(move || {
-            // Enough of them that the work is split between threads.
-            let symbols = vec![symbol("user", "", ""); 1_000];
-            let found = KeywordRanking::new(&symbols, "user").matches().len();
-            let _ = done.send(found);
-        });
-        let found = answer.recv_timeout(Duration::from_secs(10));
-        drop(closed);
-        assert_eq!(found, Ok(1_000), "the search waited for the shared threads");
     }
 
     #[test]

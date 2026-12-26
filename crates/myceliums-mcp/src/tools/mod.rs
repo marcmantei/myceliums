@@ -19,6 +19,7 @@ mod architecture;
 mod conversation;
 mod cross_repo;
 mod decisions;
+mod explore;
 mod graph;
 mod impact;
 mod knowledge;
@@ -137,6 +138,7 @@ impl MyceliumsMcp {
     pub(crate) fn tool_router() -> ToolRouter<Self> {
         Self::admin_router()
             + Self::search_router()
+            + Self::explore_router()
             + Self::graph_router()
             + Self::impact_router()
             + Self::architecture_router()

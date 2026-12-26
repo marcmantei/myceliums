@@ -465,3 +465,53 @@ async fn mcp_tools_answer_like_the_cli() {
     assert!(text.contains("No index covers"), "{text}");
     assert!(text.contains("Next: run analyze with path="), "{text}");
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+/// An agent working in a linked git worktree inside the indexed checkout,
+/// where Claude Code puts them, is shown the files it is editing (#217).
+#[tokio::test]
+async fn explore_shows_the_files_of_the_worktree_it_runs_in() {
+    let checkout = tempfile::Builder::new().prefix("app").tempdir().unwrap();
+    let main = checkout.path().canonicalize().unwrap();
+    let source = "export function expireSession() {\n  return 'main';\n}\n";
+    std::fs::write(main.join("session.ts"), source).unwrap();
+    std::fs::write(main.join(".gitignore"), ".claude\n").unwrap();
+    git(&main, &["init", "-q"]);
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "first"]);
+
+    let data = tempfile::tempdir().unwrap();
+    let out = myc(
+        data.path(),
+        &main,
+        &["analyze", ".", "--skip-embeddings"],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let worktree = main.join(".claude/worktrees/w");
+    let path = worktree.to_str().unwrap();
+    git(&main, &["worktree", "add", "-q", path, "-b", "w"]);
+    let edited = format!("// Edited.\n{}", source.replace("main", "worktree"));
+    std::fs::write(worktree.join("session.ts"), edited).unwrap();
+
+    let ask = |dir: &Path| stdout(&myc(data.path(), dir, &["explore", "expireSession"], None));
+    let here = ask(&worktree);
+    assert!(here.contains("3\t  return 'worktree';"), "{here}");
+    let place = format!("Source in {path} (the index is of {}), as", main.display());
+    assert!(here.contains(&place), "{here}");
+    let there = ask(&main);
+    assert!(there.contains("2\t  return 'main';"), "{there}");
+    assert!(!there.contains("worktree"), "{there}");
+}

@@ -754,6 +754,7 @@ async fn the_default_profile_is_the_core_toolset_loaded_up_front() {
         [
             "analyze",
             "explain_symbol",
+            "explore_code",
             "find_callees",
             "find_callers",
             "find_dead_code",

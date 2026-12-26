@@ -281,6 +281,23 @@ myc context how are sessions refreshed
 myc context --json --budget 1500 -- "Why does the login redirect twice?"
 ```
 
+### `myc explore`
+
+Answers "how does X work?" in one call: the source of the functions involved, how they call each other and what else depends on them. The lines are read from disk at the time of the call, so they are current even when the index is older; in a linked git worktree without an index of its own they are those of the worktree, not of the main checkout. The CLI twin of the MCP tool [`explore_code`](mcp-tools.md#explore_code), which explains the answer; unlike the tool it uses the index's embeddings only with `--hybrid`, because loading the model takes seconds. `myc context` lists signatures and neighbours without source.
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `<question>...` | positional, required | | The question in plain words, or names of symbols and files (quotes optional) |
+| `-r, --repo` | string, optional | index covering the cwd | Repository ID or path |
+| `--hybrid` | bool | `false` | Also start from vector search (needs embeddings; loads the model, which takes seconds) |
+| `--json` | bool | `false` | Output as JSON (`root`, `calls`, `files` with their quoted `parts`, `dependents`, `documents`, `not_shown`, `gone`, `freshness`) |
+| `--budget` | integer (tokens) | `3000` | Size of the answer in estimated tokens (1 token ≈ 4 characters), between 400 and 10,000 |
+
+```bash
+myc explore how are redirects followed
+myc explore --budget 6000 "Session.send and the adapters"
+```
+
 ### `myc hook-grep`
 
 Claude Code PreToolUse hook installed by `myc setup-claude`. Reads the hook JSON from stdin; when a Grep call or a grep/rg/git grep command searches for a function, method or type the index defines, prints `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "..."}}` naming the matching `myc` command. Prints nothing otherwise. Never blocks, always exits 0.

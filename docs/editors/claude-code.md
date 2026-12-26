@@ -39,7 +39,7 @@ nothing else, both only in the plain case; see [Your own instruction files](../g
 
 ### MCP server
 
-Registers myceliums as an MCP server so Claude Code can call tools like `search_code`, `find_callers`, and `impact_of_change`. By default `myc mcp` serves the nine core tools, and each carries `"_meta": {"anthropic/alwaysLoad": true}` in `tools/list`: Claude Code loads them into context at session start instead of deferring them behind tool search, while opt-in groups stay deferred; see [Toolsets](../reference/mcp-tools.md#toolsets).
+Registers myceliums as an MCP server so Claude Code can call tools like `explore_code`, `search_code`, `find_callers`, and `impact_of_change`. By default `myc mcp` serves the ten core tools, and each carries `"_meta": {"anthropic/alwaysLoad": true}` in `tools/list`: Claude Code loads them into context at session start instead of deferring them behind tool search, while opt-in groups stay deferred; see [Toolsets](../reference/mcp-tools.md#toolsets).
 
 **Project scope** (`.mcp.json`, shared with the team) writes no `alwaysLoad`:
 
