@@ -82,9 +82,9 @@ fn init_tracing(command: &Commands) {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     init_tracing(&cli.command);
-    // The grep hook runs once per tool call and must answer fast: a
+    // These hooks run before a tool call or a prompt and must answer fast: a
     // single-threaded runtime starts without spawning a worker per core.
-    let mut runtime = if matches!(cli.command, Commands::HookGrep) {
+    let mut runtime = if is_waited_for(&cli.command) {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()
@@ -102,11 +102,16 @@ fn main() -> Result<()> {
 /// running (a background embedding finishing its batch) before it exits.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether an agent waits for the command before it goes on.
+fn is_waited_for(command: &Commands) -> bool {
+    matches!(command, Commands::HookGrep | Commands::HookPrompt)
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // Restore or delete what interrupted index rebuilds of dead processes
-    // left in the data directory. Skipped by the grep hook, which must
-    // answer fast and only reads.
-    if !matches!(cli.command, Commands::HookGrep) {
+    // left in the data directory. Skipped by the hooks that must answer fast
+    // and only read.
+    if !is_waited_for(&cli.command) {
         myceliums_core::recover_leftovers(&data_dir().join("data"));
     }
     // First-run detection: offer setup wizard on first interactive use
@@ -302,11 +307,13 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Configure { set, reset } => cmd_configure(set.as_deref(), reset).await,
         Commands::FormatHook => cmd_format_hook().await,
         Commands::HookGrep => commands::hook_grep::cmd_hook_grep().await,
+        Commands::HookPrompt => commands::hook_prompt::cmd_hook_prompt().await,
         Commands::SetupClaude {
             scope,
             project,
             no_routing,
             no_redirect_hook,
+            no_prompt_hook,
             no_agent,
             no_always_load,
             uninstall,
@@ -314,6 +321,7 @@ async fn run(cli: Cli) -> Result<()> {
             let layers = commands::setup_claude::Layers {
                 routing: !no_routing,
                 redirect_hook: !no_redirect_hook,
+                prompt_hook: !no_prompt_hook,
                 agent: !no_agent,
                 tool_loading: commands::setup_claude::ToolLoading::for_config(no_always_load),
             };
@@ -386,6 +394,7 @@ fn is_interactive_command(cmd: &Commands) -> bool {
         Commands::Mcp { .. }
             | Commands::FormatHook
             | Commands::HookGrep
+            | Commands::HookPrompt
             | Commands::Session { yes: true, .. }
     )
 }

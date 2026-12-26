@@ -3,7 +3,7 @@
 //! | Layer | Project scope (default) | User scope |
 //! |---|---|---|
 //! | MCP server | `.mcp.json` | `claude mcp add -s user` (fallback `~/.claude.json`) |
-//! | Hooks: SessionStart index refresh, PostToolUse result formatter, PreToolUse grep redirect | `.claude/settings.json` | `~/.claude/settings.json` |
+//! | Hooks: SessionStart index refresh, UserPromptSubmit source for a prompt, PreToolUse grep redirect, PostToolUse result formatter | `.claude/settings.json` | `~/.claude/settings.json` |
 //! | Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` |
 //! | `code-explorer` subagent | `.claude/agents/code-explorer.md` | `~/.claude/agents/code-explorer.md` |
 //!
@@ -15,9 +15,9 @@
 //! Re-running is idempotent and makes the files match the chosen layers: an
 //! opt-out flag removes a layer installed earlier. `--uninstall` removes
 //! exactly the myceliums parts at that scope — the `myceliums` MCP entry, hook
-//! handlers that run `myc session|format-hook|hook-grep`, the marked routing
-//! block and an agent file that still carries the myceliums marker line — and
-//! leaves everything else in those files alone.
+//! handlers that run `myc session|format-hook|hook-grep|hook-prompt`, the
+//! marked routing block and an agent file that still carries the myceliums
+//! marker line — and leaves everything else in those files alone.
 //!
 //! File formats follow the Claude Code docs (checked 2026-11-18):
 //! hooks <https://code.claude.com/docs/en/hooks>, project MCP servers
@@ -50,6 +50,8 @@ pub struct Layers {
     pub routing: bool,
     /// PreToolUse hook that answers symbol greps with the matching myc call.
     pub redirect_hook: bool,
+    /// UserPromptSubmit hook that adds the source a prompt asks about.
+    pub prompt_hook: bool,
     /// `code-explorer` subagent.
     pub agent: bool,
     /// How Claude Code loads the MCP tools (layer 2).
@@ -61,6 +63,7 @@ impl Layers {
     pub const ALL: Layers = Layers {
         routing: true,
         redirect_hook: true,
+        prompt_hook: true,
         agent: true,
         tool_loading: ToolLoading::UpFront,
     };
@@ -237,7 +240,7 @@ Answer with the symbols as `name - path:line`, one per line, then at most two se
 // ── Hook handlers ────────────────────────────────────────────────────
 
 /// `myc` subcommands whose hook handlers belong to this integration.
-const OUR_SUBCOMMANDS: &[&str] = &["session", "format-hook", "hook-grep"];
+const OUR_SUBCOMMANDS: &[&str] = &["session", "format-hook", "hook-grep", "hook-prompt"];
 
 /// First two shell words of `command`, honouring single and double quotes.
 fn first_two_words(command: &str) -> (String, String) {
@@ -365,6 +368,16 @@ pub fn hook_groups(myc: &str, layers: Layers) -> Vec<(&'static str, Value)> {
         groups.push((
             "PreToolUse",
             json!({"matcher": "Bash", "hooks": bash_handlers}),
+        ));
+    }
+    if layers.prompt_hook {
+        // `|| true` for the same reason: exit code 2 rejects the prompt. The
+        // hook ends itself after 1.5 s; the `timeout` stops one that hangs.
+        // The event has no matcher.
+        let prompt = format!("{myc} hook-prompt 2>/dev/null || true");
+        groups.push((
+            "UserPromptSubmit",
+            json!({"hooks": [handler(prompt, &[("timeout", json!(5))])]}),
         ));
     }
     groups
@@ -741,14 +754,20 @@ pub fn install(
             entry.as_array_mut().expect("array").push(group);
         }
     })?;
-    let hook_names = if layers.redirect_hook {
-        "SessionStart + PostToolUse + PreToolUse grep redirect"
-    } else {
-        "SessionStart + PostToolUse"
-    };
+    let mut hooks = vec!["SessionStart", "PostToolUse"];
+    if layers.redirect_hook {
+        hooks.push("PreToolUse grep redirect");
+    }
+    if layers.prompt_hook {
+        hooks.push("UserPromptSubmit source");
+    }
     report.add(
         "Hooks",
-        format!("{hook_names}: {}", describe(change, &targets.settings)),
+        format!(
+            "{}: {}",
+            hooks.join(" + "),
+            describe(change, &targets.settings)
+        ),
     );
 
     // 3. Routing block.
@@ -1035,6 +1054,7 @@ mod tests {
             "/opt/homebrew/bin/myc format-hook 2>/dev/null",
             "'/Users/a b/bin/myc' hook-grep",
             "myc hook-grep 2>/dev/null || true",
+            "myc hook-prompt 2>/dev/null || true",
         ] {
             assert!(is_myceliums_hook_command(ours), "{ours}");
         }
@@ -1096,6 +1116,26 @@ mod tests {
         );
         assert!(without.iter().all(|(e, _)| *e != "PreToolUse"));
 
+        let prompt = |layers: Layers| {
+            hook_groups("myc", layers)
+                .into_iter()
+                .find(|(event, _)| *event == "UserPromptSubmit")
+                .map(|(_, group)| group)
+        };
+        let group = prompt(Layers::ALL).unwrap();
+        assert!(group.get("matcher").is_none(), "the event has none");
+        let h = &group["hooks"][0];
+        assert_eq!(h["command"], "myc hook-prompt 2>/dev/null || true");
+        assert_eq!(h["timeout"], 5);
+        assert!(h.get("onFailure").is_none());
+        assert_eq!(
+            prompt(Layers {
+                prompt_hook: false,
+                ..Layers::ALL
+            }),
+            None
+        );
+
         let start = groups.iter().find(|(e, _)| *e == "SessionStart").unwrap();
         let h = &start.1["hooks"][0];
         assert_eq!(
@@ -1106,13 +1146,13 @@ mod tests {
         assert!(is_myceliums_hook_command(h["command"].as_str().unwrap()));
     }
 
-    /// Exit code 2 from a PreToolUse hook blocks the tool call. Whatever the
-    /// `myc` on the machine does (old version without `hook-grep` exiting 2
-    /// on the unknown subcommand, a crash, no binary at all), the installed
-    /// command must exit 0.
+    /// Exit code 2 from a PreToolUse hook blocks the tool call, from a
+    /// UserPromptSubmit hook the prompt. Whatever the `myc` on the machine does
+    /// (old version without the subcommand exiting 2, a crash, no binary at
+    /// all), the installed command must exit 0.
     #[cfg(unix)]
     #[test]
-    fn installed_grep_hook_command_never_exits_non_zero() {
+    fn installed_hook_commands_never_exit_non_zero() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let mut fakes = Vec::new();
@@ -1140,9 +1180,9 @@ mod tests {
 
         for myc in &fakes {
             for (event, group) in hook_groups(myc, Layers::ALL) {
-                // PreToolUse exit 2 blocks the tool call; SessionStart must
-                // never put a hook error into the session (#152).
-                if event != "PreToolUse" && event != "SessionStart" {
+                // SessionStart must never put a hook error into the session
+                // (#152). A formatter that fails leaves the result as it is.
+                if event == "PostToolUse" {
                     continue;
                 }
                 for h in group["hooks"].as_array().unwrap() {
@@ -1548,6 +1588,7 @@ mod tests {
         let none = Layers {
             routing: false,
             redirect_hook: false,
+            prompt_hook: false,
             agent: false,
             tool_loading: ToolLoading::Deferred,
         };
@@ -1559,6 +1600,7 @@ mod tests {
         assert!(!t.agent.exists());
         let settings = read(&t.settings);
         assert!(settings["hooks"].get("PreToolUse").is_none());
+        assert!(settings["hooks"].get("UserPromptSubmit").is_none());
         assert!(settings["hooks"].get("SessionStart").is_some());
         assert!(read(&t.mcp_config)["mcpServers"].get("myceliums").is_some());
     }

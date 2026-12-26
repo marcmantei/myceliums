@@ -16,6 +16,8 @@
 //! - [`gate`] — the CI decision rule against the recorded baseline.
 //! - [`real_repos`] — the held-out real-repository query set (#95), its
 //!   dev/held-out split and the pinned checkouts it is scored on.
+//! - [`prompts`] — labelled prompts to a coding agent in the same repositories
+//!   (#218).
 //! - [`sweep`] — tuning hybrid search on dev and confirming on held-out.
 //! - [`demotion_sweep`] — tuning the test-code demotion weight the same way
 //!   (#146).
@@ -39,6 +41,7 @@ pub mod golden_set;
 pub mod long_symbols;
 pub mod metrics;
 pub mod models;
+pub mod prompts;
 pub mod real_repos;
 pub mod report;
 pub mod sweep;

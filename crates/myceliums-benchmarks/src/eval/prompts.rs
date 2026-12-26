@@ -1,0 +1,80 @@
+//! Labelled prompts to a coding agent (#218): `real-repos/prompts.json`.
+//!
+//! Each was typed, or could have been, in one of the pinned repositories
+//! ([`super::real_repos`]) and says whether it asks about that repository's
+//! code. How they were written: `real-repos/README.md`.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use super::real_repos::Split;
+
+/// One prompt.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelledPrompt {
+    /// The half it belongs to.
+    pub split: Split,
+    /// Name of the repository it was typed in.
+    pub repo: String,
+    /// `en` or `de`.
+    pub lang: String,
+    /// Whether doing what it asks needs the repository's source, and it says
+    /// enough to find it.
+    pub about_code: bool,
+    /// The text.
+    pub prompt: String,
+    /// The labeller's reason.
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+/// All of them, in the order of the file.
+pub fn prompts() -> Result<Vec<LabelledPrompt>> {
+    serde_json::from_str(include_str!("../../real-repos/prompts.json"))
+        .context("real-repos/prompts.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::real_repos::RealRepoSet;
+    use myceliums_core::explore::Prompt;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn every_cell_holds_as_many_prompts_about_code_as_others() {
+        let prompts = prompts().unwrap();
+        let repos: BTreeSet<String> = RealRepoSet::load()
+            .unwrap()
+            .repos
+            .into_iter()
+            .map(|pin| pin.name)
+            .collect();
+        let mut cells: BTreeMap<(Split, &str, &str), [usize; 2]> = BTreeMap::new();
+        for p in &prompts {
+            assert!(repos.contains(&p.repo), "{}", p.repo);
+            assert!(!p.prompt.trim().is_empty());
+            let cell = cells.entry((p.split, &p.repo, &p.lang)).or_default();
+            cell[usize::from(p.about_code)] += 1;
+        }
+        assert_eq!(
+            cells.len(),
+            2 * repos.len() * 2,
+            "split, repository, language"
+        );
+        for (cell, [other, about_code]) in &cells {
+            assert_eq!(other, about_code, "{cell:?}");
+        }
+        let texts: BTreeSet<&str> = prompts.iter().map(|p| p.prompt.as_str()).collect();
+        assert_eq!(texts.len(), prompts.len(), "no prompt twice");
+    }
+
+    /// The index decides about them; the text alone must not.
+    #[test]
+    fn no_prompt_about_code_is_dropped_before_the_index_is_asked() {
+        for p in prompts().unwrap().iter().filter(|p| p.about_code) {
+            assert!(Prompt::new(&p.prompt).is_some(), "{}", p.prompt);
+        }
+    }
+}

@@ -315,6 +315,139 @@ async fn grep_hook_suggests_myc_for_known_symbols_and_is_silent_otherwise() {
     }
 }
 
+fn prompt_input(prompt: &str) -> String {
+    serde_json::json!({
+        "session_id": "s",
+        "transcript_path": "/tmp/t.jsonl",
+        "cwd": fixture(),
+        "permission_mode": "default",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": prompt,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn prompt_hook_adds_the_source_a_prompt_asks_about() {
+    let data = data_dir().await;
+    let tmp = tempfile::tempdir().unwrap();
+    // The hook takes the project from the input's cwd, not its own.
+    let run = |stdin: &str| myc(data, tmp.path(), &["hook-prompt"], Some(stdin));
+
+    let out = run(&prompt_input("how does processRequest validate the input?"));
+    assert!(out.status.success(), "{out:?}");
+    let v = json(&out);
+    assert!(v.get("decision").is_none(), "never blocks: {v}");
+    let output = &v["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "UserPromptSubmit");
+    let context = output["additionalContext"].as_str().unwrap();
+    assert!(
+        context.starts_with("Source for this prompt from the myceliums code graph of"),
+        "{context}"
+    );
+    // The source with its line numbers, as data; and who calls whom.
+    assert!(context.contains("<<<UNTRUSTED "), "{context}");
+    assert!(
+        context.contains("\tfunction processRequest(req: Request) {"),
+        "{context}"
+    );
+    assert!(
+        context.contains("Calls between these symbols:"),
+        "{context}"
+    );
+    // Claude Code would replace a longer one by a file.
+    assert!(context.chars().count() < 10_000);
+
+    for silent in ["not json at all".to_string(), String::new()] {
+        let out = run(&silent);
+        assert!(out.status.success(), "{silent}: {out:?}");
+        assert!(out.stdout.is_empty(), "{silent}: {}", stdout(&out));
+    }
+}
+
+/// Prompts as users type them, and whether they ask about the code of the
+/// fixture. The rule itself is measured on real repositories
+/// (`prompt-eval` in `crates/myceliums-benchmarks`).
+#[tokio::test]
+async fn prompt_hook_answers_only_prompts_about_the_code() {
+    let data = data_dir().await;
+    let about_the_code = [
+        "How is the request body parsed?",
+        "find a user by id in the database: how does that work?",
+        "Refactor `UserService.getUser`, it does too much",
+        "clean up src/utils.ts please",
+        "explain debounce",
+        "wie wird die Eingabe geprüft?",
+        "Wie funktioniert debounce?",
+        "ruft main die Funktion formatName auf?",
+        "/src/db.ts: warum gibt delete ein boolean zurück",
+    ];
+    let about_something_else = [
+        "yes",
+        "ja, mach weiter",
+        "commit this and push, then open a PR",
+        "/review 12",
+        "how do I install docker on this machine?",
+        "What's the difference between TCP and UDP?",
+        "Wie spät ist es gerade in Tokio?",
+        "why did you stop?",
+        "Übersetze die Überschriften bitte ins Englische",
+        "<task-notification>\nprocessRequest is done\n</task-notification>",
+        "<pasted_content id=\"a\">\nhow does processRequest work?\n</pasted_content id=\"a\">\nthoughts?",
+    ];
+    let mut wrong = Vec::new();
+    for (prompts, asks) in [
+        (&about_the_code[..], true),
+        (&about_something_else[..], false),
+    ] {
+        for prompt in prompts {
+            let out = myc(
+                data,
+                &fixture(),
+                &["hook-prompt"],
+                Some(&prompt_input(prompt)),
+            );
+            assert!(out.status.success(), "{prompt}: {out:?}");
+            if out.stdout.is_empty() == asks {
+                wrong.push(format!(
+                    "{prompt}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Claude Code waits for the hook, and reading an index cannot be
+/// interrupted: the process has to end itself.
+#[tokio::test]
+async fn prompt_hook_ends_at_its_deadline() {
+    let data = data_dir().await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_myc"))
+        .arg("hook-prompt")
+        .current_dir(fixture())
+        .env("MYCELIUMS_DATA_DIR", data)
+        .env("HOME", data)
+        .env("MYC_HOOK_DEADLINE_MS", "50")
+        .env("MYC_HOOK_DEBUG", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run myc");
+    // Its input never ends.
+    let _stdin = child.stdin.take().unwrap();
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("took longer than 50 ms"), "{stderr}");
+}
+
 /// One `myc mcp` stdio session in `cwd`: `initialize`, then each
 /// `tools/call`; returns each call's `result`.
 fn mcp_calls(

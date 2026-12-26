@@ -578,8 +578,8 @@ pub fn untrusted(origin: &str, text: &str) -> String {
     )
 }
 
-/// The answer of `explore_code`: the calls, the source framed as data, and
-/// what is connected to it.
+/// An exploration as text for an agent: the calls, the source framed as data
+/// it must not take for instructions, and what is connected to it.
 pub fn exploration(answer: &Exploration) -> String {
     if answer.is_empty() {
         return format!(

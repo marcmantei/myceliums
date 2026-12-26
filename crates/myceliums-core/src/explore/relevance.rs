@@ -117,7 +117,7 @@ fn starting_points(
 
 /// The symbols the question names, by identifier or by file, with their
 /// weight.
-fn named_symbols(symbols: &[CodeSymbol], question: &Question) -> Vec<(Node, f64)> {
+pub(super) fn named_symbols(symbols: &[CodeSymbol], question: &Question) -> Vec<(Node, f64)> {
     let mut named: FxHashMap<Node, f64> = FxHashMap::default();
     for name in &question.identifiers {
         let carriers = |shown: fn(&SymbolKind) -> bool| -> Vec<Node> {

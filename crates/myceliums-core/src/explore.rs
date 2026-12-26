@@ -21,7 +21,10 @@ mod call_graph;
 mod declaration;
 mod description;
 mod entry;
+mod fit;
 mod flow;
+mod glossary;
+mod prompt;
 mod question;
 mod relevance;
 mod source;
@@ -43,6 +46,8 @@ use question::{Question, READ_CHARS};
 use relevance::Relevance;
 use source::{extractors, is_cut, Located, OpenFile, MAX_LINE_CHARS};
 
+pub use fit::Fit;
+pub use prompt::Prompt;
 pub use source::{Lines, PresentFile, SourceFiles, SourceState};
 pub use working_tree::WorkingTree;
 
@@ -217,6 +222,12 @@ impl<'a> Explorer<'a> {
             graph: CallGraph::new(symbols, relationships),
             relationships,
         }
+    }
+
+    /// How well the index fits `question`: whether an answer would be about
+    /// what was asked, or only the nearest there is.
+    pub fn fit(&self, question: &str) -> Fit {
+        Fit::new(&self.graph, &Question::new(question))
     }
 
     /// Answers `question` from the current text of `files`.

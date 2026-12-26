@@ -358,6 +358,10 @@ pub(crate) enum Commands {
     /// searches for a known symbol (reads hook JSON from stdin, never blocks)
     #[command(name = "hook-grep")]
     HookGrep,
+    /// Claude Code UserPromptSubmit hook: adds the source a prompt asks about
+    /// (reads hook JSON from stdin, never blocks)
+    #[command(name = "hook-prompt")]
+    HookPrompt,
     /// Set up Claude Code integration: MCP server, hooks, routing block and
     /// code-explorer subagent (project scope by default)
     #[command(name = "setup-claude")]
@@ -375,6 +379,10 @@ pub(crate) enum Commands {
         /// Do not install the PreToolUse grep-redirect hook (removes an existing one)
         #[arg(long)]
         no_redirect_hook: bool,
+        /// Do not install the UserPromptSubmit hook that adds the source a
+        /// prompt asks about (removes an existing one)
+        #[arg(long)]
+        no_prompt_hook: bool,
         /// Do not install the code-explorer subagent (removes an existing one)
         #[arg(long)]
         no_agent: bool,

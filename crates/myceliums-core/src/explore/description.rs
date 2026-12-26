@@ -51,6 +51,14 @@ pub(super) fn described(symbols: &[CodeSymbol], question: &Question) -> Vec<f64>
         .collect()
 }
 
+/// How many words of `question` the description of `symbol` says.
+pub(super) fn words_said(symbol: &CodeSymbol, question: &Question) -> usize {
+    mentions(symbol, question, &mut PathMentions::default())
+        .iter()
+        .filter(|said| **said > 0.0)
+        .count()
+}
+
 /// What the path of the last symbol read says: the symbols of a file follow
 /// each other.
 #[derive(Default)]

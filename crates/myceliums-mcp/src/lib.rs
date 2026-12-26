@@ -46,6 +46,7 @@ mod test_support;
 mod tools;
 mod toolsets;
 
+pub use format::exploration as framed_exploration;
 pub use http_security::McpHttpOptions;
 pub use observe::Observed;
 pub use output::*;
