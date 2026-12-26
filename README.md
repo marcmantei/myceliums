@@ -249,11 +249,13 @@ The MCP `analyze` tool does not wait for the model: it builds the graph, answers
 |---|---|
 | `myc analyze <path>` | Parse a codebase and build its knowledge graph |
 | `myc analyze <path> --force` | Force full re-analysis (bypass cache) |
+| `myc scope [path]` | Show which files an analysis would index and which directories are better left out (`--write` excludes them) |
 | `myc analyze <path> --skip-embeddings` | Fast analysis without vector embeddings |
 | `myc session [path]` | Interactive session setup (checks cache, prompts if needed) |
 | `myc serve` | Start the visualization server with interactive graph explorer |
 | `myc search <query>` | BM25 full-text search across all symbols |
 | `myc search <query> --hybrid` | Hybrid search: BM25 + vector embeddings via RRF |
+| `myc search <query> --all-repos` | Search every analyzed repository; each hit names its repository |
 | `myc semantic-search <query>` | Natural-language semantic search using vector embeddings |
 | `myc query <cypher>` | Execute a Cypher query against the knowledge graph |
 | `myc communities <repo>` | Show code communities detected by the Leiden algorithm |

@@ -91,6 +91,38 @@ index is reported explicitly:
   confidence. (The warning is read from index metadata — no per-query vector
   scan.)
 
+### `myc scope`
+
+Show which files an analysis would index, by language and role, and which directories are better left out. It applies the rules of the analysis without parsing anything, so the number of files is the one `myc analyze` ends up with, and it takes less than a second for 10,000 files. It cannot foresee that the analysis gives up on a file while parsing it, like a broken notebook. It only reads, unless `--write` is given.
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `<path>` | positional | `.` | Path to the project directory |
+| `--write` | bool | `false` | Add the directories to `[analysis] exclude` in `.myceliums.toml`. The rest of the file stays as it is, comments included |
+| `--json` | bool | `false` | Output as JSON, with every file, its language and its role |
+
+```bash
+$ myc scope
+An analysis of /path/to/shop would index 1204 files:
+
+  language         files    code   tests  fixtures  generated  third-party
+  typescript         842     511     207        96         28            -
+  javascript         349      37       -         -          -          312
+  markdown            13      13       -         -          -            -
+  all               1204     561     207        96         28          312
+
+Not indexed: 4 minified/bundled, 1 oversized file.
+
+Better left out (408 files, 34 %):
+
+      312  third_party/  (third-party code)
+       96  tests/fixtures/  (test data)
+
+`myc scope --write` adds them to `[analysis] exclude` in .myceliums.toml.
+```
+
+A directory is proposed when git ignores it (an analysis does not read `.gitignore`: build output outside the usual directories would be indexed), when it holds copies of other people's code (`vendor/` at the top or next to a `go.mod`, `composer.json`, `Gemfile` or `Cargo.toml`, `third_party/`, `Pods/`, …) or what tests read (`testdata/`, `__fixtures__/`, `__snapshots__/`, `fixtures/` at the top or below the tests). Test code stays: it answers "who tests this?", and searches rank it below the code. So does generated code that is checked in, because the code calls it. Directories with less than about 1 % of the files are not worth a line in the configuration and are not proposed.
+
 ### `myc session`
 
 Interactive session setup: checks whether the index is current, and asks before it analyzes if it is not or if there is none. Designed for editor integrations that run at session start.
@@ -132,6 +164,7 @@ Search symbols in a repository using BM25 text matching. Finds functions, classe
 |------|------|---------|-------------|
 | `<query>` | positional, required | | Search query string |
 | `-r, --repo` | string, optional | most recent | Repository ID or path |
+| `--all-repos` | bool | `false` | Search every analyzed repository by keywords. Every hit names its repository; of several checkouts of a project one is searched. The indexes are read as they are, one after the other. Not with `--repo`, `--hybrid`, `--rerank` or `--explain` |
 | `-l, --limit` | integer | `20` | Maximum results to show |
 | `--hybrid` | bool | `false` | Use hybrid search (BM25 + vector with RRF) |
 | `--rerank` | bool | `false` | Apply cross-encoder reranking to hybrid search results |
@@ -147,6 +180,9 @@ myc search "parse config" --hybrid --rerank --explain --limit 10
 
 # Search in a specific repo
 myc search "database connection" --repo my-project
+
+# Which of my projects has done this before?
+myc search "verify webhook signature" --all-repos
 ```
 
 ### `myc semantic-search`
@@ -740,13 +776,21 @@ The server listens on `127.0.0.1` only and rejects requests whose `Host` is
 not loopback (DNS rebinding) or whose `Origin` is a foreign site, so other web
 pages cannot call its API (for example `POST /api/llm/config`).
 
+`/search` searches the code (#221): every hit is shown with its source, in one
+repository or in all of them ([how they are ranked together](mcp-tools.md#all-repositories)),
+and the list beside it says for every repository whether its index is current,
+how many files changed since, or that an older version wrote it. The address
+holds the search, so it can be passed on. The page reads
+`GET /api/search?q=...&repo=<id>&limit=20` (all repositories without `repo`) and
+`GET /api/repos/{repo_id}/freshness`.
+
 Its search endpoints rank test code below product code, like `myc search`
 and `search_code` (#150): `GET /api/v1/graph/search/{repo_id}?q=...`
 (semantic search), the semantic neighbours of
 `GET /api/v1/graph/nodes/{repo_id}/{node_id}` and the keyword matches of
 `POST /api/repos/{repo_id}/knowledge` take `tests=demote` (default),
 `tests=include` or `tests=prefer` as a query parameter, and echo the
-ranking used in a `tests` field. On an index built before test code was
+ranking used in a `tests` field; `GET /api/search` takes it too. On an index built before test code was
 classified the search answers carry a `notice` saying that nothing was
 reordered.
 

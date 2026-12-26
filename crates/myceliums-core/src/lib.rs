@@ -160,7 +160,9 @@ pub mod progress;
 pub mod refresh;
 pub mod rename;
 pub mod scip;
+pub mod scope_preview;
 pub mod search;
+pub mod search_repos;
 pub mod service;
 pub mod service_map;
 pub mod snapshot;
@@ -275,8 +277,9 @@ pub use refresh::{is_index_of_project, keeps_vectors, RefreshNeed, LONGEST_WAIT}
 pub use rename::RenamePlan;
 pub use search::{
     search_symbols, search_symbols_explain, search_symbols_ranked, KeywordMatch, KeywordRanking,
-    SearchExplain, TermScore,
+    PooledRanking, SearchExplain, TermScore,
 };
+pub use search_repos::{search_repos, RepoHit, ReposSearch};
 /// Service layer: store lifecycle, repo resolution, and graph assembly for
 /// transport adapters. See the crate-level "Service Layer" section.
 pub use service::{

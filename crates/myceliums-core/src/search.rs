@@ -206,6 +206,89 @@ impl<'a> KeywordRanking<'a> {
     }
 }
 
+/// A keyword ranking over the symbols of several repositories, added one after
+/// the other, so that only one of them has to be in memory.
+///
+/// How rare a word is counts for all of them together. Ranked on its own, a
+/// repository about cookies would find the word "cookie" common, and its
+/// symbols would score lower than one that mentions a cookie once.
+#[derive(Debug, Clone)]
+pub struct PooledRanking {
+    query: QueryWords,
+    depth: usize,
+    docs: f64,
+    words: f64,
+    doc_freq: Vec<f64>,
+    candidates: Vec<(usize, CodeSymbol, TermCounts)>,
+}
+
+impl PooledRanking {
+    /// A ranking for `query` that keeps the best `depth` symbols of every
+    /// repository.
+    pub fn new(query: &str, depth: usize) -> Self {
+        let query = QueryWords::of(query);
+        Self {
+            depth,
+            docs: 0.0,
+            words: 0.0,
+            doc_freq: vec![0.0; query.terms.len()],
+            candidates: Vec::new(),
+            query,
+        }
+    }
+
+    /// Adds the `symbols` of the repository the caller knows as `repo`.
+    pub fn add(&mut self, repo: usize, symbols: &[CodeSymbol]) {
+        if self.query.words.is_empty() {
+            return;
+        }
+        let counter = TermCounter::new(&self.query.terms);
+        let counts = search_threads::map_init(symbols, String::new, |lowered, symbol| {
+            counter.count(symbol, lowered)
+        });
+        let bm25 = Bm25::new(&counts, self.query.terms.len());
+        self.docs += bm25.docs;
+        self.words += bm25.docs * bm25.avg_len;
+        for (all, here) in self.doc_freq.iter_mut().zip(&bm25.doc_freq) {
+            *all += here;
+        }
+        let mut occurrences = vec![0; self.query.terms.len()];
+        let mut best: Vec<(f64, usize)> = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, counts)| !counts.terms.is_empty())
+            .map(|(i, counts)| (bm25.score(&self.query, counts, &mut occurrences), i))
+            .collect();
+        best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.candidates.extend(
+            best.into_iter()
+                .take(self.depth)
+                .map(|(_, i)| (repo, symbols[i].clone(), counts[i].clone())),
+        );
+    }
+
+    /// The best symbols of all repositories, each with its repository and its
+    /// score, the best first.
+    pub fn ranked(self) -> Vec<(usize, CodeSymbol, f64)> {
+        let bm25 = Bm25 {
+            docs: self.docs,
+            avg_len: self.words / self.docs.max(1.0),
+            doc_freq: self.doc_freq,
+        };
+        let mut occurrences = vec![0; self.query.terms.len()];
+        let mut ranked: Vec<(usize, CodeSymbol, f64)> = self
+            .candidates
+            .into_iter()
+            .map(|(repo, symbol, counts)| {
+                let score = bm25.score(&self.query, &counts, &mut occurrences);
+                (repo, symbol, score)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+        ranked
+    }
+}
+
 /// The words of a query. A word that is repeated scores each time, but is
 /// counted once.
 #[derive(Debug, Clone)]
@@ -722,6 +805,50 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!((hits[0].score - 5_000.0 * once).abs() < 1e-6 * hits[0].score);
         assert_eq!(ranking.explain(&symbols[0]).term_scores.len(), 5_000);
+    }
+
+    #[test]
+    fn a_word_is_as_rare_as_it_is_in_all_repositories_together() {
+        // Half of the first repository is about cookies, the second mentions
+        // one in a longer text.
+        let mut cookies: Vec<CodeSymbol> = (0..20)
+            .map(|i| symbol(&format!("route{i}"), "", ""))
+            .collect();
+        cookies.extend((0..20).map(|i| symbol(&format!("parse{i} cookie"), "", "cookie")));
+        let mut shop: Vec<CodeSymbol> = (0..40)
+            .map(|i| symbol(&format!("order{i}"), "", ""))
+            .collect();
+        shop.push(symbol("checkout", "", "sends the order and one cookie"));
+
+        let alone = |symbols: &[CodeSymbol]| search_symbols(symbols, "cookie")[0].score;
+        assert!(alone(&shop) > alone(&cookies));
+        let mut pool = PooledRanking::new("cookie", 5);
+        pool.add(0, &cookies);
+        pool.add(1, &shop);
+        let ranked = pool.ranked();
+        assert_eq!(ranked.len(), 6, "at most five per repository");
+        assert_eq!(ranked[0].0, 0);
+        assert_eq!((ranked[5].0, ranked[5].1.name.as_str()), (1, "checkout"));
+    }
+
+    #[test]
+    fn one_repository_ranks_as_it_does_alone() {
+        let symbols: Vec<CodeSymbol> = ["get_user", "user_name", "delete_user_by_name", "other"]
+            .iter()
+            .map(|name| symbol(name, "", "user"))
+            .collect();
+        let mut pool = PooledRanking::new("user name", 10);
+        pool.add(0, &symbols);
+        let pooled: Vec<(String, f64)> = pool
+            .ranked()
+            .into_iter()
+            .map(|(_, symbol, score)| (symbol.name, score))
+            .collect();
+        let alone: Vec<(String, f64)> = search_symbols(&symbols, "user name")
+            .into_iter()
+            .map(|hit| (hit.symbol.name, hit.score))
+            .collect();
+        assert_eq!(pooled, alone);
     }
 
     #[test]

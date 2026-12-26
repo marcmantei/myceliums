@@ -2,6 +2,7 @@
 
 pub(crate) mod analytics;
 pub(crate) mod assets;
+pub(crate) mod code_search;
 pub(crate) mod graph;
 pub(crate) mod graph_v1;
 pub(crate) mod knowledge;

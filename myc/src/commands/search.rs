@@ -5,7 +5,7 @@ use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::{Context, Result};
 use myceliums_core::{
     attach_graph_edges, embedder_for_index, hybrid_search_explain, hybrid_search_with,
-    rerank_results, semantic_search, HybridParams, KeywordRanking, TestPolicy,
+    rerank_results, search_repos, semantic_search, HybridParams, KeywordRanking, TestPolicy,
 };
 use myceliums_storage::{RepoInfo, Store};
 
@@ -36,6 +36,41 @@ pub(crate) async fn partial_index_warning(store: &Store) -> Option<String> {
             None
         }
     }
+}
+
+/// `myc search --all-repos`.
+pub(crate) async fn cmd_search_repos(query: &str, limit: usize, tests: TestPolicy) -> Result<()> {
+    let found = search_repos(&graph_service(), query, limit, &tests).await?;
+    for repo in &found.unreadable {
+        eprintln!("⚠ The index of {repo} could not be read");
+    }
+    if found.hits.is_empty() {
+        println!(
+            "No results found for '{query}' in {} repositories",
+            found.searched
+        );
+        return Ok(());
+    }
+    println!(
+        "Search results for '{query}' in {} repositories:",
+        found.searched
+    );
+    println!();
+    for (i, hit) in found.hits.iter().enumerate() {
+        let sym = &hit.symbol;
+        println!(
+            "  {}. {}  {} ({}) — {}:{}-{}  [score: {:.2}]",
+            i + 1,
+            hit.repo.id,
+            sym.qualified_name,
+            sym.kind,
+            sym.file_path,
+            sym.start_line,
+            sym.end_line,
+            hit.score
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn cmd_search(

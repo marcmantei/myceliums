@@ -32,6 +32,7 @@ pub mod rename;
 pub mod report;
 pub mod repos;
 pub mod routing;
+pub mod scope;
 pub mod search;
 pub mod serve;
 pub mod session;

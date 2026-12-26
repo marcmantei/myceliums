@@ -482,10 +482,47 @@ impl MyceliumsMcp {
     }
 }
 
+/// The `repo_id` that stands for every indexed repository.
+const ALL_REPOS: &str = "*";
+
 impl MyceliumsMcp {
+    /// `search_code` over every indexed repository (#221).
+    async fn search_all_repos(&self, params: SearchCodeParams) -> TextResult {
+        let by_words = matches!(
+            params.mode.unwrap_or_default(),
+            SearchMode::Auto | SearchMode::Keyword
+        );
+        if !by_words || params.rerank == Some(true) || params.explain == Some(true) {
+            return Err(ToolError::invalid(
+                "repo_id \"*\" searches by keywords: leave out mode, rerank and explain, or name \
+                 one repository",
+            ));
+        }
+        let page = Page::new(params.limit, params.offset, SEARCH);
+        let tests = TestPolicy::new(params.tests.unwrap_or_default().into())
+            .demoting_docs(params.docs.unwrap_or_default() == DocsParam::Demote);
+        let found =
+            myceliums_core::search_repos(&self.service, &params.query, page.fetch(), &tests)
+                .await
+                .map_err(|e| ToolError::internal("cannot search the repositories", e))?;
+        let page = page.take_open(found.hits);
+        text(with_notice(
+            format::repo_hits(
+                &params.query,
+                &page.items,
+                found.searched,
+                &found.unreadable,
+            ),
+            page.notice.as_deref(),
+        ))
+    }
+
     /// One run of `search_code` (see [`retry_on_index_change`]).
     async fn search_code_once(&self, params: SearchCodeParams) -> TextResult {
         require_query("query", &params.query)?;
+        if params.repo_id.as_deref() == Some(ALL_REPOS) {
+            return self.search_all_repos(params).await;
+        }
         let graph = self.graph_for(params.repo_id.as_deref()).await?;
         let page = Page::new(params.limit, params.offset, SEARCH);
         let explain = params.explain.unwrap_or(false);

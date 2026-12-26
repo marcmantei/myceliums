@@ -73,7 +73,7 @@ async fn reason_to_analyze(
 }
 
 /// How current the index below `data_dir` is that `info` describes.
-async fn freshness_in(data_dir: &Path, info: &RepoInfo) -> Result<Freshness> {
+pub async fn freshness_in(data_dir: &Path, info: &RepoInfo) -> Result<Freshness> {
     let db_path = RepoRegistry::repo_db_path(data_dir, &info.id);
     let store = Store::open_existing(&db_path, &info.id).await?;
     let files = Arc::new(store.get_files().await?);

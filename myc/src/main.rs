@@ -19,7 +19,8 @@ use crate::commands::query::cmd_query;
 use crate::commands::rename::cmd_rename;
 use crate::commands::report::cmd_report;
 use crate::commands::repos::{cmd_clean, cmd_delete, cmd_list, cmd_status};
-use crate::commands::search::{cmd_search, cmd_semantic_search};
+use crate::commands::scope::cmd_scope;
+use crate::commands::search::{cmd_search, cmd_search_repos, cmd_semantic_search};
 use crate::commands::serve::cmd_serve;
 use crate::commands::session::cmd_session;
 use crate::commands::setup_editors::{
@@ -176,10 +177,19 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Init { default: _ } => cmd_init().await,
         Commands::List { json } => cmd_list(json).await,
         Commands::Delete { repo } => cmd_delete(&repo).await,
+        Commands::Scope { path, write, json } => cmd_scope(&path, write, json),
         Commands::Stats { repo } => cmd_stats(&repo).await,
         Commands::Search {
             query,
+            all_repos: true,
+            limit,
+            tests,
+            ..
+        } => cmd_search_repos(&query, limit, tests.into()).await,
+        Commands::Search {
+            query,
             repo,
+            all_repos: false,
             limit,
             hybrid,
             rerank,

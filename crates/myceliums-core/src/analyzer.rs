@@ -15,7 +15,7 @@ use crate::progress::{AnalysisPhase, AtomicProgress, ProgressReporter};
 use crate::config::ProjectConfig;
 use crate::content::parse_content;
 use crate::email::{self, ParsedEmail};
-use crate::file_guard::{should_skip_file, FileSkipReason};
+use crate::file_guard::{read_text, FileSkipReason, FileText};
 use crate::git_metadata::GitMetadataExtractor;
 use crate::index_scope::{self, IndexScope};
 use crate::mbox;
@@ -887,45 +887,22 @@ impl Analyzer {
                 continue;
             }
 
-            // Read raw bytes
-            let raw_bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    warn!("Skipping {} — failed to read: {}", rel_path_display, e);
+            let source = match read_text(path, config) {
+                Ok(FileText::Text(source)) => source,
+                Ok(FileText::Empty) => {
+                    warn!("Skipping {} — empty file", rel_path_display);
                     skipped_count += 1;
+                    self.register_empty_package_marker(&mut resolver, path);
                     continue;
                 }
-            };
-
-            // Skip empty files
-            if raw_bytes.is_empty() {
-                warn!("Skipping {} — empty file", rel_path_display);
-                skipped_count += 1;
-                self.register_empty_package_marker(&mut resolver, path);
-                continue;
-            }
-
-            // Check file-level skip rules (size, line length, pattern matching)
-            if let Some(skip_reason) = should_skip_file(path, &raw_bytes, config) {
-                warn!(
-                    "Skipping {} — {} ({}B file)",
-                    rel_path_display,
-                    skip_reason,
-                    raw_bytes.len()
-                );
-                skipped_count += 1;
-                *skip_reasons.entry(skip_reason).or_insert(0) += 1;
-                continue;
-            }
-
-            // Validate UTF-8 encoding (skip binary / non-UTF-8 files)
-            let source = match std::str::from_utf8(&raw_bytes) {
-                Ok(s) => s.to_string(),
-                Err(_) => {
-                    warn!(
-                        "Skipping {} — not valid UTF-8 (binary or non-UTF-8 encoding)",
-                        rel_path_display
-                    );
+                Ok(FileText::LeftOut(skip_reason)) => {
+                    warn!("Skipping {} — {}", rel_path_display, skip_reason);
+                    skipped_count += 1;
+                    *skip_reasons.entry(skip_reason).or_insert(0) += 1;
+                    continue;
+                }
+                Err(e) => {
+                    warn!("Skipping {} — failed to read: {}", rel_path_display, e);
                     skipped_count += 1;
                     continue;
                 }
@@ -2058,38 +2035,21 @@ impl Analyzer {
                 continue;
             }
 
-            let raw_bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    warn!("Skipping {} — failed to read: {}", rel_path_display, e);
+            let source = match read_text(path, config) {
+                Ok(FileText::Text(source)) => source,
+                Ok(FileText::Empty) => {
                     skipped_count += 1;
+                    self.register_empty_package_marker(&mut resolver, path);
                     continue;
                 }
-            };
-
-            if raw_bytes.is_empty() {
-                skipped_count += 1;
-                self.register_empty_package_marker(&mut resolver, path);
-                continue;
-            }
-
-            // The full analysis' skip rules (size, line length, minified,
-            // binary), so a file it leaves out is left out here too.
-            if let Some(skip_reason) = should_skip_file(path, &raw_bytes, config) {
-                warn!(
-                    "Skipping {} — {} ({}B file)",
-                    rel_path_display,
-                    skip_reason,
-                    raw_bytes.len()
-                );
-                skipped_count += 1;
-                *skip_reasons.entry(skip_reason).or_insert(0) += 1;
-                continue;
-            }
-
-            let source = match std::str::from_utf8(&raw_bytes) {
-                Ok(s) => s.to_string(),
-                Err(_) => {
+                Ok(FileText::LeftOut(skip_reason)) => {
+                    warn!("Skipping {} — {}", rel_path_display, skip_reason);
+                    skipped_count += 1;
+                    *skip_reasons.entry(skip_reason).or_insert(0) += 1;
+                    continue;
+                }
+                Err(e) => {
+                    warn!("Skipping {} — failed to read: {}", rel_path_display, e);
                     skipped_count += 1;
                     continue;
                 }
@@ -2740,7 +2700,7 @@ impl Analyzer {
 
     fn discover_files(&self) -> Result<Vec<(PathBuf, SourceLanguage)>> {
         let scope = IndexScope::new(self.config.as_ref())?;
-        Ok(discover_files(&self.repo_path, &scope))
+        Ok(discover_files(&self.repo_path, &scope).files)
     }
 
     /// Enrich symbols with git metadata (author, modification date, commit count, age).
@@ -3016,13 +2976,21 @@ pub fn repo_name_from_path(path: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// The files the walk finds under a directory.
+#[derive(Debug, Default)]
+pub(crate) struct Discovered {
+    pub(crate) files: Vec<(PathBuf, SourceLanguage)>,
+    /// How many files in a known language are above `max_file_size_kb`.
+    pub(crate) too_large: usize,
+}
+
 /// The files under `root` an analysis indexes, with their languages, in a
 /// fixed order (it decides which same-named symbol a call resolves to).
 /// Which files qualify is [`IndexScope`]'s decision, shared with the
 /// freshness checks; the parse phase may still skip a discovered file
 /// (minified, binary, lines too long, parse budget).
-fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLanguage)> {
-    let mut files = Vec::new();
+pub(crate) fn discover_files(root: &Path, scope: &IndexScope) -> Discovered {
+    let mut found = Discovered::default();
     for entry in IndexScope::walk(root) {
         // Handle WalkDir errors (permission denied, broken symlinks, etc.) gracefully
         let entry = match entry {
@@ -3056,6 +3024,7 @@ fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLangua
                     rel_path.display(),
                     meta.len(),
                 );
+                found.too_large += 1;
                 continue;
             }
             Ok(_) => {}
@@ -3068,9 +3037,9 @@ fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLangua
                 continue;
             }
         }
-        files.push((entry.into_path(), lang));
+        found.files.push((entry.into_path(), lang));
     }
-    files
+    found
 }
 
 /// The name uses of one file, with its path.
@@ -3973,7 +3942,7 @@ public class Uses {
         config: Option<ProjectConfig>,
     ) -> Result<Vec<(PathBuf, SourceLanguage)>> {
         let scope = IndexScope::new(config.as_ref())?;
-        Ok(discover_files(root, &scope))
+        Ok(discover_files(root, &scope).files)
     }
 
     #[test]
@@ -4125,7 +4094,7 @@ public class Uses {
     /// names from.
     fn walked(root: &Path) -> Vec<String> {
         let scope = IndexScope::default();
-        let code = discover_files(root, &scope);
+        let code = discover_files(root, &scope).files;
         let code = code
             .iter()
             .map(|(path, _)| path.strip_prefix(root).unwrap().display().to_string());

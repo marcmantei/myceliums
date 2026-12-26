@@ -79,6 +79,34 @@ pub fn should_skip_file(
     None
 }
 
+/// What the analysis reads in a file.
+#[derive(Debug)]
+pub enum FileText {
+    /// The text to parse.
+    Text(String),
+    /// Nothing: the file is empty, and is left out.
+    Empty,
+    /// A rule leaves the file out.
+    LeftOut(FileSkipReason),
+}
+
+/// Reads the file at `path` the way every analysis does, so that a full
+/// analysis, an incremental one and the preview of one
+/// ([`crate::scope_preview`]) leave out the same files.
+pub fn read_text(path: &Path, config: &AnalysisSection) -> std::io::Result<FileText> {
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Ok(FileText::Empty);
+    }
+    if let Some(reason) = should_skip_file(path, &bytes, config) {
+        return Ok(FileText::LeftOut(reason));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => FileText::Text(text),
+        Err(_) => FileText::LeftOut(FileSkipReason::BinaryFile),
+    })
+}
+
 /// Whether `path`'s file name ends with one of `patterns`
 /// (`analysis.skip_patterns`: minified or bundled files).
 pub fn matches_skip_pattern(path: &Path, patterns: &[String]) -> bool {

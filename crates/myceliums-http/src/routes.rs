@@ -4,6 +4,7 @@ use crate::handlers::analytics::{
     get_centrality, get_community_metrics, get_cycles, get_module_coupling,
 };
 use crate::handlers::assets::{favicon_handler, index_handler};
+use crate::handlers::code_search::{repo_freshness, search_code, search_page};
 use crate::handlers::graph::{get_graph, get_processes, get_stats, get_symbol, list_repos};
 use crate::handlers::graph_v1::{graph_v1_node, graph_v1_overview, graph_v1_search};
 use crate::handlers::knowledge::query_knowledge;
@@ -51,7 +52,10 @@ async fn latency_logger(request: Request<axum::body::Body>, next: Next) -> Respo
 pub(crate) fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index_handler))
+        .route("/search", get(search_page))
         .route("/favicon.ico", get(favicon_handler))
+        .route("/api/search", get(search_code))
+        .route("/api/repos/{repo_id}/freshness", get(repo_freshness))
         .route("/api/repos", get(list_repos))
         .route("/api/repos/{repo_id}/graph", get(get_graph))
         .route("/api/repos/{repo_id}/symbol/{uid}", get(get_symbol))

@@ -67,6 +67,7 @@ walkdir = { workspace = true }
 regex = { workspace = true }
 graphrs = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 globset = { workspace = true }
 chrono = { workspace = true }
 notify = { workspace = true }

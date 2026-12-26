@@ -54,6 +54,21 @@ pub(crate) enum Commands {
         ])]
         automatic: bool,
     },
+    /// Show which files an analysis would index, by language and role, and
+    /// which directories are better left out
+    ///
+    /// Only reads, unless --write is given.
+    Scope {
+        /// Path to the project directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Add the directories to `[analysis] exclude` in .myceliums.toml
+        #[arg(long)]
+        write: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List all analyzed repositories
     List {
         /// Output as JSON
@@ -77,6 +92,10 @@ pub(crate) enum Commands {
         /// Repository ID or path (uses most recent if omitted)
         #[arg(short, long)]
         repo: Option<String>,
+        /// Search every analyzed repository by keywords, their indexes as
+        /// they are
+        #[arg(long, conflicts_with_all = ["repo", "hybrid", "rerank", "explain"])]
+        all_repos: bool,
         /// Maximum results to show
         #[arg(short, long, default_value = "20")]
         limit: usize,
