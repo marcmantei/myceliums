@@ -45,6 +45,8 @@ COMPACT_FIELDS = [
     "estimated_tokens_by_category", "search_audit",
     # isolated sessions (#183)
     "isolation_audit", "api_calls", "weak_test",
+    # the hook that answers a prompt with source (#218)
+    "hook_prompt_calls", "hook_prompt_answers",
 ]
 
 METRICS = [
@@ -385,6 +387,9 @@ def write_report(label: str, check: bool = False) -> bool:
     elif meta.get("budgets"):  # outcome eval at scale (#163): one directory, several budgets
         from .report_scale import render as render_scale
         text, summary = render_scale(label)
+    elif "C-no-prompt-hook" in (meta.get("conditions") or ()):  # questions, with and without the prompt hook (#218)
+        from .report_questions import render as render_questions
+        text, summary = render_questions(label)
     elif meta.get("conditions") and set(meta["conditions"]) != {"with", "without"}:
         from .report_variants import render as render_variants
         text, summary = render_variants(label)

@@ -185,7 +185,7 @@ mod tests {
         other["hook_event_name"] = json!("PreToolUse");
         assert!(prompt_from_input(&other).is_none());
         assert!(prompt_from_input(&json!({"cwd": "/repo"})).is_none());
-        assert!(prompt_from_input(&input("ok, go on")).is_none());
+        assert!(prompt_from_input(&input("what do you mean?")).is_none());
     }
 
     #[tokio::test]

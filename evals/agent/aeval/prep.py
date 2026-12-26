@@ -303,7 +303,9 @@ TASK_TYPES = {"callers", "callees", "impact", "where", "dead_code", "flow",
               # types of the large Java set (#182): questions without a
               # symbol name, implementations reached through an interface, classes named in
               # strings and config files, documentation to update for a change
-              "concept", "dispatch", "by_name", "docs"}
+              "concept", "dispatch", "by_name", "docs",
+              # a question as a user types it, answered in prose (#218)
+              "question"}
 
 
 def check_tasks(tasks: list[dict], repos: dict[str, dict], check_evidence: bool = True) -> list[str]:
@@ -332,8 +334,8 @@ def check_tasks(tasks: list[dict], repos: dict[str, dict], check_evidence: bool 
             continue
         if t.get("type") not in TASK_TYPES:
             problems.append(f"{tid}: unknown type {t.get('type')}")
-        if t.get("answer_kind") not in ("symbols", "names", "files"):
-            problems.append(f"{tid}: answer_kind must be symbols, names or files")
+        if t.get("answer_kind") not in ("symbols", "names", "files", "explanation"):
+            problems.append(f"{tid}: answer_kind must be symbols, names, files or explanation")
         names = [g.get("name") for g in t.get("gold", [])]
         if len(names) != len(set(names)):
             problems.append(f"{tid}: duplicate gold names")

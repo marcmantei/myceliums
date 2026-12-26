@@ -49,7 +49,7 @@ impl Prompt {
     /// The user's own words in `prompt`, which may also hold pasted text, a
     /// message of another agent or what an editor adds. `None` when they are a
     /// command for the agent, too long for a question, or say nothing that an
-    /// index could know ("yes, go on").
+    /// index could know ("what do you mean?").
     pub fn new(prompt: &str) -> Option<Self> {
         let words = own_words(prompt).trim().to_string();
         if words.is_empty() || words.chars().count() > MAX_CHARS || is_command(&words) {

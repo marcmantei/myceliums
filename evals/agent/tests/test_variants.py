@@ -94,7 +94,7 @@ class Commands(unittest.TestCase):
                                            Path(tmp) / "hooks")
             text = w.read_text()
             self.assertIn("export MYCELIUMS_DATA_DIR=/d HOME=/h", text)
-            self.assertIn("hook-grep|session|format-hook", text)
+            self.assertIn("hook-grep|hook-prompt|session|format-hook", text)
             self.assertIn("exec /opt/myc", text)
             self.assertTrue(w.stat().st_mode & 0o100)
 
