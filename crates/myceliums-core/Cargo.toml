@@ -80,8 +80,8 @@ async-native-tls = { version = "0.5", default-features = false, features = ["run
 futures = "0.3"
 
 [target.'cfg(unix)'.dependencies]
-# kill(pid, 0) for lock liveness, and the atomic directory exchange
-# (renameat2 / renamex_np) of a rebuilt index.
+# kill(pid, 0) for lock liveness, the atomic directory exchange
+# (renameat2 / renamex_np) of a rebuilt index, and a thread's processor time.
 libc = "0.2"
 
 [dev-dependencies]
