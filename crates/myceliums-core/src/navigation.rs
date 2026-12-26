@@ -20,7 +20,7 @@ use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, RepoInfo, Sy
 use serde::Serialize;
 
 use crate::dispatch::{Dispatch, DispatchCut, DispatchIndex, Override, MAX_LISTED_IMPLEMENTATIONS};
-use crate::search::search_symbols;
+use crate::search::KeywordRanking;
 
 /// Approximate token count of `text`: one token per four characters.
 pub fn estimate_tokens(text: &str) -> usize {
@@ -1224,16 +1224,13 @@ pub fn build_context_pack(
     query: &str,
     options: ContextOptions,
 ) -> ContextPack {
-    let ranked: Vec<&str> = search_symbols(symbols, query)
+    let ranked: Vec<&str> = KeywordRanking::new(symbols, query)
+        .matches()
         .iter()
-        .filter(|hit| is_searchable_definition(&hit.symbol.kind))
+        .map(|hit| hit.symbol)
+        .filter(|symbol| is_searchable_definition(&symbol.kind))
         .take(options.max_symbols)
-        .filter_map(|hit| {
-            symbols
-                .iter()
-                .find(|s| s.uid == hit.symbol.uid)
-                .map(|s| s.uid.as_str())
-        })
+        .map(|symbol| symbol.uid.as_str())
         .collect();
     build_context_pack_ranked(symbols, relationships, query, &ranked, options)
 }

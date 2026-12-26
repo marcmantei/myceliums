@@ -307,22 +307,24 @@ impl MyceliumsMcp {
         tests: TestPolicy,
     ) -> Result<String, ToolError> {
         let symbols = graph.symbols().await?;
-        let results = myceliums_core::search_symbols_ranked(&symbols, query, explain, &tests);
-        let page = page.take(results);
-        let demoted = demoted_rows(explain, &tests, page.items.iter().map(|r| &r.symbol));
+        let ranking = KeywordRanking::new(&symbols, query).reordered(&tests);
+        let page = page.take(ranking.matches().to_vec());
+        let demoted = demoted_rows(explain, &tests, page.items.iter().map(|hit| hit.symbol));
         let items: Vec<SearchResultItem> = page
             .items
-            .into_iter()
-            .map(|r| SearchResultItem {
-                name: r.symbol.name,
-                qualified_name: r.symbol.qualified_name,
-                kind: r.symbol.kind.to_string(),
-                file_path: r.symbol.file_path,
-                start_line: r.symbol.start_line,
-                end_line: r.symbol.end_line,
-                signature: r.symbol.signature,
-                score: r.score,
-                explain: r.explain.and_then(|e| serde_json::to_value(e).ok()),
+            .iter()
+            .map(|hit| SearchResultItem {
+                name: hit.symbol.name.clone(),
+                qualified_name: hit.symbol.qualified_name.clone(),
+                kind: hit.symbol.kind.to_string(),
+                file_path: hit.symbol.file_path.clone(),
+                start_line: hit.symbol.start_line,
+                end_line: hit.symbol.end_line,
+                signature: hit.symbol.signature.clone(),
+                score: hit.score,
+                explain: explain
+                    .then(|| serde_json::to_value(ranking.explain(hit.symbol)).ok())
+                    .flatten(),
             })
             .collect();
         Ok(with_notice(

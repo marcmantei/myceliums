@@ -6,12 +6,16 @@
 //! boundaries (`snake_case`/`camelCase`) via [`crate::tokenize`], so term
 //! frequency and document length are token-exact: `"cat"` no longer matches
 //! `concatenate`, and `"user name"` matches `get_user_name`.
+//!
+//! [`KeywordRanking`] is the search itself. It reads the whole repository per
+//! query, so it only counts the query's terms and borrows every match;
+//! [`search_symbols`] and its variants copy the symbols it found.
 
 use crate::demotion::TestPolicy;
-use crate::tokenize::tokenize;
+use crate::tokenize::{tokenize, words};
 use myceliums_storage::CodeSymbol;
+use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashMap;
 
 /// Per-term scoring breakdown for explain mode.
 #[derive(Debug, Clone, Serialize)]
@@ -53,13 +57,15 @@ pub struct SearchResult {
 
 /// Simple BM25-inspired text search over symbols.
 /// Uses name, signature, and content fields.
+///
+/// Copies every match; use [`KeywordRanking`] to read the first few.
 pub fn search_symbols(symbols: &[CodeSymbol], query: &str) -> Vec<SearchResult> {
-    search_symbols_impl(symbols, query, false)
+    KeywordRanking::new(symbols, query).copied(false)
 }
 
 /// BM25 search with explain traces showing per-term scoring breakdown.
 pub fn search_symbols_explain(symbols: &[CodeSymbol], query: &str) -> Vec<SearchResult> {
-    search_symbols_impl(symbols, query, true)
+    KeywordRanking::new(symbols, query).copied(true)
 }
 
 /// BM25 search reordered by `tests` — test code ranked below product code
@@ -72,152 +78,290 @@ pub fn search_symbols_ranked(
     explain: bool,
     tests: &TestPolicy,
 ) -> Vec<SearchResult> {
-    tests.apply(search_symbols_impl(symbols, query, explain), |r| {
-        tests.demoted_class(&r.symbol)
-    })
+    KeywordRanking::new(symbols, query)
+        .reordered(tests)
+        .copied(explain)
 }
 
-fn search_symbols_impl(symbols: &[CodeSymbol], query: &str, explain: bool) -> Vec<SearchResult> {
-    let query_terms: Vec<String> = tokenize(query);
-    if query_terms.is_empty() {
-        return vec![];
-    }
-
-    // Tokenize each document once into a bag of token counts. Token-exact
-    // matching means "cat" no longer matches "concatenate", and identifier
-    // splitting means "user name" matches `get_user_name`.
-    let docs: Vec<DocTokens> = symbols.iter().map(DocTokens::from_symbol).collect();
-
-    let avg_len: f64 = docs.iter().map(|d| d.length).sum::<f64>() / docs.len().max(1) as f64;
-    let k1 = 1.2;
-    let b = 0.75;
-    let n = symbols.len() as f64;
-
-    // Document frequency per query term (token-exact).
-    let term_doc_freq: Vec<f64> = query_terms
-        .iter()
-        .map(|term| docs.iter().filter(|d| d.counts.contains_key(term)).count() as f64)
-        .collect();
-
-    let mut results: Vec<SearchResult> = symbols
-        .iter()
-        .zip(docs.iter())
-        .filter_map(|(sym, doc)| {
-            let dl = doc.length;
-            let mut score = 0.0;
-            let mut term_scores = Vec::new();
-
-            for (i, term) in query_terms.iter().enumerate() {
-                let tf = doc.counts.get(term).copied().unwrap_or(0) as f64;
-                if tf == 0.0 {
-                    continue;
-                }
-                let df = term_doc_freq[i];
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                let tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_len));
-                let contribution = idf * tf_norm;
-                score += contribution;
-
-                if explain {
-                    term_scores.push(TermScore {
-                        term: term.clone(),
-                        tf,
-                        idf,
-                        tf_norm,
-                        contribution,
-                        matched_in: doc.fields_for(term),
-                    });
-                }
-            }
-
-            if score > 0.0 {
-                let explain_trace = if explain {
-                    Some(SearchExplain {
-                        term_scores,
-                        doc_len: dl,
-                        avg_doc_len: avg_len,
-                    })
-                } else {
-                    None
-                };
-                Some(SearchResult {
-                    symbol: sym.clone(),
-                    score,
-                    explain: explain_trace,
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    results
+/// One match of a [`KeywordRanking`].
+#[derive(Debug, Clone, Copy)]
+pub struct KeywordMatch<'a> {
+    /// The matched symbol.
+    pub symbol: &'a CodeSymbol,
+    /// BM25 relevance score (higher is more relevant).
+    pub score: f64,
 }
 
-/// A code symbol's tokenized text: a bag of token counts, the token-based
-/// document length, and per-field token sets for explain traces.
+/// The symbols that match a query's words, best first, borrowed from the
+/// searched slice.
 ///
-/// Building this once per symbol avoids re-tokenizing the same text for every
-/// query term.
-struct DocTokens {
-    /// Token → occurrence count across all searchable fields.
-    counts: HashMap<String, u32>,
-    /// Document length in tokens (BM25 length normalization input).
-    length: f64,
-    /// Distinct tokens per field, for explain-mode `matched_in`.
-    name_tokens: HashMap<String, ()>,
-    signature_tokens: HashMap<String, ()>,
-    content_tokens: HashMap<String, ()>,
-    metadata_tokens: HashMap<String, ()>,
+/// ```
+/// use myceliums_core::{KeywordRanking, TestPolicy};
+/// # let symbols: Vec<myceliums_storage::CodeSymbol> = Vec::new();
+/// let ranking = KeywordRanking::new(&symbols, "parse user").reordered(&TestPolicy::default());
+/// for hit in ranking.matches().iter().take(10) {
+///     println!("{} {:.2}", hit.symbol.qualified_name, hit.score);
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct KeywordRanking<'a> {
+    terms: Vec<String>,
+    bm25: Bm25,
+    matches: Vec<KeywordMatch<'a>>,
 }
 
-impl DocTokens {
-    fn from_symbol(sym: &CodeSymbol) -> Self {
-        let name = tokenize(&sym.name);
-        let signature = tokenize(&sym.signature);
-        let content = tokenize(&sym.content);
-        let metadata = tokenize(&metadata_text(sym));
-
-        let mut counts: HashMap<String, u32> = HashMap::new();
-        let mut length = 0u32;
-        for field in [&name, &signature, &content, &metadata] {
-            for tok in field {
-                *counts.entry(tok.clone()).or_insert(0) += 1;
-                length += 1;
-            }
+impl<'a> KeywordRanking<'a> {
+    /// Ranks `symbols` by the words of `query`; empty for a query without any.
+    pub fn new(symbols: &'a [CodeSymbol], query: &str) -> Self {
+        let terms = tokenize(query);
+        if terms.is_empty() {
+            return Self {
+                terms,
+                bm25: Bm25::default(),
+                matches: Vec::new(),
+            };
         }
+        let counter = TermCounter::new(&terms);
+        let counts: Vec<TermCounts> = symbols
+            .par_iter()
+            .map_init(
+                || vec![0; terms.len()],
+                |scratch, symbol| counter.count(symbol, scratch),
+            )
+            .collect();
+        let bm25 = Bm25::new(&counts, terms.len());
 
-        DocTokens {
-            counts,
-            length: length as f64,
-            name_tokens: name.into_iter().map(|t| (t, ())).collect(),
-            signature_tokens: signature.into_iter().map(|t| (t, ())).collect(),
-            content_tokens: content.into_iter().map(|t| (t, ())).collect(),
-            metadata_tokens: metadata.into_iter().map(|t| (t, ())).collect(),
+        let mut matches: Vec<KeywordMatch> = symbols
+            .iter()
+            .zip(&counts)
+            .filter(|(_, counts)| counts.any())
+            .map(|(symbol, counts)| KeywordMatch {
+                symbol,
+                score: bm25.score(counts),
+            })
+            .filter(|hit| hit.score > 0.0)
+            .collect();
+        // Stable: equal scores keep the order of `symbols`.
+        matches.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Self {
+            terms,
+            bm25,
+            matches,
         }
     }
 
-    /// Which fields contain `term` (already tokenized/lowercased).
-    fn fields_for(&self, term: &str) -> Vec<String> {
-        let mut matched = Vec::new();
-        if self.name_tokens.contains_key(term) {
-            matched.push("name".to_string());
+    /// The same matches with test code placed by `tests` (#146).
+    pub fn reordered(mut self, tests: &TestPolicy) -> Self {
+        self.matches = tests.apply(self.matches, |hit| tests.demoted_class(hit.symbol));
+        self
+    }
+
+    /// The matches, best first.
+    pub fn matches(&self) -> &[KeywordMatch<'a>] {
+        &self.matches
+    }
+
+    /// How `symbol`'s score came about.
+    pub fn explain(&self, symbol: &CodeSymbol) -> SearchExplain {
+        let counts = TermCounter::new(&self.terms).count(symbol, &mut vec![0; self.terms.len()]);
+        let fields = SearchedFields::of(symbol);
+        let term_scores = self
+            .terms
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| counts.of(*i) > 0.0)
+            .map(|(i, term)| {
+                let tf = counts.of(i);
+                let idf = self.bm25.idf(i);
+                let tf_norm = self.bm25.tf_norm(tf, counts.words as f64);
+                TermScore {
+                    term: term.clone(),
+                    tf,
+                    idf,
+                    tf_norm,
+                    contribution: idf * tf_norm,
+                    matched_in: fields.containing(term),
+                }
+            })
+            .collect();
+        SearchExplain {
+            term_scores,
+            doc_len: counts.words as f64,
+            avg_doc_len: self.bm25.avg_len,
         }
-        if self.signature_tokens.contains_key(term) {
-            matched.push("signature".to_string());
+    }
+
+    /// Every match with its own copy of the symbol.
+    fn copied(&self, explain: bool) -> Vec<SearchResult> {
+        self.matches
+            .iter()
+            .map(|hit| SearchResult {
+                symbol: hit.symbol.clone(),
+                score: hit.score,
+                explain: explain.then(|| self.explain(hit.symbol)),
+            })
+            .collect()
+    }
+}
+
+/// BM25 over one corpus and one query, with the usual `k1` and `b`.
+#[derive(Debug, Clone, Default)]
+struct Bm25 {
+    /// Number of documents.
+    docs: f64,
+    /// Average document length in words.
+    avg_len: f64,
+    /// Per query term: how many documents hold it.
+    doc_freq: Vec<f64>,
+}
+
+impl Bm25 {
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+
+    fn new(counts: &[TermCounts], terms: usize) -> Self {
+        Self {
+            docs: counts.len() as f64,
+            avg_len: counts.iter().map(|c| c.words as f64).sum::<f64>()
+                / counts.len().max(1) as f64,
+            doc_freq: (0..terms)
+                .map(|i| counts.iter().filter(|c| c.of(i) > 0.0).count() as f64)
+                .collect(),
         }
-        if self.content_tokens.contains_key(term) {
-            matched.push("content".to_string());
+    }
+
+    fn idf(&self, term: usize) -> f64 {
+        let df = self.doc_freq[term];
+        ((self.docs - df + 0.5) / (df + 0.5) + 1.0).ln()
+    }
+
+    fn tf_norm(&self, tf: f64, doc_len: f64) -> f64 {
+        (tf * (Self::K1 + 1.0))
+            / (tf + Self::K1 * (1.0 - Self::B + Self::B * doc_len / self.avg_len))
+    }
+
+    fn score(&self, counts: &TermCounts) -> f64 {
+        let mut score = 0.0;
+        for term in 0..self.doc_freq.len() {
+            let tf = counts.of(term);
+            if tf > 0.0 {
+                score += self.idf(term) * self.tf_norm(tf, counts.words as f64);
+            }
         }
-        if self.metadata_tokens.contains_key(term) {
-            matched.push("metadata".to_string());
+        score
+    }
+}
+
+/// How often each query term occurs in one symbol.
+#[derive(Debug, Clone)]
+struct TermCounts {
+    /// Length of the symbol's text in words.
+    words: u32,
+    /// Occurrences per query term; empty when none occurs.
+    terms: Vec<u32>,
+}
+
+impl TermCounts {
+    fn any(&self) -> bool {
+        !self.terms.is_empty()
+    }
+
+    fn of(&self, term: usize) -> f64 {
+        self.terms.get(term).copied().unwrap_or(0) as f64
+    }
+}
+
+/// Counts a query's terms in symbols.
+struct TermCounter<'q> {
+    terms: &'q [String],
+    /// Whether some term starts with this byte: rules out most words of a
+    /// symbol before they are compared.
+    starts: [bool; 256],
+}
+
+impl<'q> TermCounter<'q> {
+    fn new(terms: &'q [String]) -> Self {
+        let mut starts = [false; 256];
+        for byte in terms.iter().filter_map(|t| t.as_bytes().first()) {
+            starts[*byte as usize] = true;
         }
-        matched
+        Self { terms, starts }
+    }
+
+    /// `scratch` holds one counter per term.
+    fn count(&self, symbol: &CodeSymbol, scratch: &mut [u32]) -> TermCounts {
+        scratch.fill(0);
+        let fields = SearchedFields::of(symbol);
+        let mut len = 0;
+        for word in fields.texts().into_iter().flat_map(words) {
+            len += 1;
+            self.count_word(word, scratch);
+        }
+        TermCounts {
+            words: len,
+            terms: if scratch.iter().any(|n| *n > 0) {
+                scratch.to_vec()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn count_word(&self, word: &str, counts: &mut [u32]) {
+        // Lowercasing can change a non-ASCII word's bytes and length; an
+        // ASCII word equals a term only byte by byte.
+        let lowered;
+        let word = if word.is_ascii() {
+            if !self.starts[word.as_bytes()[0].to_ascii_lowercase() as usize] {
+                return;
+            }
+            word
+        } else {
+            lowered = word.to_lowercase();
+            &lowered
+        };
+        for (term, count) in self.terms.iter().zip(counts) {
+            if word.eq_ignore_ascii_case(term) {
+                *count += 1;
+            }
+        }
+    }
+}
+
+/// The texts of a symbol the search reads.
+struct SearchedFields<'a> {
+    name: &'a str,
+    signature: &'a str,
+    content: &'a str,
+    metadata: String,
+}
+
+impl<'a> SearchedFields<'a> {
+    fn of(symbol: &'a CodeSymbol) -> Self {
+        Self {
+            name: &symbol.name,
+            signature: &symbol.signature,
+            content: &symbol.content,
+            metadata: metadata_text(symbol),
+        }
+    }
+
+    fn texts(&self) -> [&str; 4] {
+        [self.name, self.signature, self.content, &self.metadata]
+    }
+
+    /// The names of the fields that contain `term` (a [`tokenize`] token).
+    fn containing(&self, term: &str) -> Vec<String> {
+        ["name", "signature", "content", "metadata"]
+            .into_iter()
+            .zip(self.texts())
+            .filter(|(_, text)| words(text).any(|word| word.to_lowercase() == term))
+            .map(|(field, _)| field.to_string())
+            .collect()
     }
 }
 
@@ -352,6 +496,168 @@ mod tests {
         assert!(term.matched_in.contains(&"name".to_string()));
         assert!(term.matched_in.contains(&"signature".to_string()));
         assert!(term.matched_in.contains(&"content".to_string()));
+    }
+
+    #[test]
+    fn a_ranking_borrows_its_matches_and_places_tests() {
+        let mut test = symbol("user_test", "fn user_test()", "user user user");
+        test.metadata = Some(r#"{"test":true}"#.to_string());
+        let symbols = vec![test, symbol("user", "fn user()", "")];
+        let ranking = KeywordRanking::new(&symbols, "user");
+        let order = |r: &KeywordRanking| -> Vec<String> {
+            r.matches()
+                .iter()
+                .map(|hit| hit.symbol.name.clone())
+                .collect()
+        };
+        assert!(std::ptr::eq(
+            ranking.matches()[0].symbol,
+            symbols
+                .iter()
+                .find(|s| s.name == ranking.matches()[0].symbol.name)
+                .unwrap()
+        ));
+        let demoted = ranking.clone().reordered(&TestPolicy::default());
+        assert_eq!(demoted.matches().len(), ranking.matches().len());
+        assert_eq!(order(&demoted), ["user", "user_test"]);
+        assert!(KeywordRanking::new(&symbols, " .,; ").matches().is_empty());
+    }
+
+    /// The search before [`KeywordRanking`]: a map of token counts and a set
+    /// of tokens per field, built for every symbol on every query. Kept as
+    /// the specification of scores, order and explain traces.
+    fn search_by_token_maps(symbols: &[CodeSymbol], query: &str) -> Vec<SearchResult> {
+        use std::collections::{HashMap, HashSet};
+        struct Doc {
+            counts: HashMap<String, u32>,
+            length: f64,
+            fields: Vec<(&'static str, HashSet<String>)>,
+        }
+        let query_terms = tokenize(query);
+        if query_terms.is_empty() {
+            return vec![];
+        }
+        let docs: Vec<Doc> = symbols
+            .iter()
+            .map(|sym| {
+                let fields = [
+                    ("name", tokenize(&sym.name)),
+                    ("signature", tokenize(&sym.signature)),
+                    ("content", tokenize(&sym.content)),
+                    ("metadata", tokenize(&metadata_text(sym))),
+                ];
+                let mut counts = HashMap::new();
+                let mut length = 0u32;
+                for token in fields.iter().flat_map(|(_, tokens)| tokens) {
+                    *counts.entry(token.clone()).or_insert(0) += 1;
+                    length += 1;
+                }
+                Doc {
+                    counts,
+                    length: length as f64,
+                    fields: fields
+                        .into_iter()
+                        .map(|(field, tokens)| (field, tokens.into_iter().collect()))
+                        .collect(),
+                }
+            })
+            .collect();
+        let avg_len: f64 = docs.iter().map(|d| d.length).sum::<f64>() / docs.len().max(1) as f64;
+        let k1 = 1.2;
+        let b = 0.75;
+        let n = symbols.len() as f64;
+        let mut results: Vec<SearchResult> = symbols
+            .iter()
+            .zip(&docs)
+            .filter_map(|(sym, doc)| {
+                let dl = doc.length;
+                let mut score = 0.0;
+                let mut term_scores = Vec::new();
+                for term in &query_terms {
+                    let tf = doc.counts.get(term).copied().unwrap_or(0) as f64;
+                    if tf == 0.0 {
+                        continue;
+                    }
+                    let df = docs.iter().filter(|d| d.counts.contains_key(term)).count() as f64;
+                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+                    let tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_len));
+                    let contribution = idf * tf_norm;
+                    score += contribution;
+                    term_scores.push(TermScore {
+                        term: term.clone(),
+                        tf,
+                        idf,
+                        tf_norm,
+                        contribution,
+                        matched_in: doc
+                            .fields
+                            .iter()
+                            .filter(|(_, tokens)| tokens.contains(term))
+                            .map(|(field, _)| field.to_string())
+                            .collect(),
+                    });
+                }
+                (score > 0.0).then(|| SearchResult {
+                    symbol: sym.clone(),
+                    score,
+                    explain: Some(SearchExplain {
+                        term_scores,
+                        doc_len: dl,
+                        avg_doc_len: avg_len,
+                    }),
+                })
+            })
+            .collect();
+        results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        results
+    }
+
+    /// Everything a result says, floats by their bits.
+    fn trace(results: Vec<SearchResult>) -> Vec<String> {
+        results
+            .iter()
+            .map(|r| {
+                let explain = serde_json::to_string(&r.explain).unwrap();
+                format!("{} {:x} {explain}", r.symbol.uid, r.score.to_bits())
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        /// Same matches, same order (ties included), same scores to the last
+        /// bit, same explain traces as the search it replaced.
+        #[test]
+        fn ranks_like_the_search_by_token_maps(
+            texts in proptest::collection::vec(
+                (
+                    "(get|user|Name|HTTP|parse|É|ß|2)(_|)(User|name|K|x|)",
+                    "[a-cA-C_ (),.é2]{0,20}",
+                    "((user|getUser|name|HTTPServer|ÉTAT|Kelvin|x2)[ .(_]){0,8}",
+                    proptest::option::of("(user|Name|public)"),
+                ),
+                0..25,
+            ),
+            query in "((user|get_user|Name|http|état|K|x2|zzz)[ .]){0,5}",
+        ) {
+            let symbols: Vec<CodeSymbol> = texts
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, signature, content, decorator))| CodeSymbol {
+                    uid: format!("uid-{i}"),
+                    metadata: decorator
+                        .map(|d| format!(r#"{{"decorators":["{d}"],"return_type":"User"}}"#)),
+                    ..symbol(&name, &signature, &content)
+                })
+                .collect();
+            proptest::prop_assert_eq!(
+                trace(search_symbols_explain(&symbols, &query)),
+                trace(search_by_token_maps(&symbols, &query))
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::{Context, Result};
 use myceliums_core::{
     attach_graph_edges, embedder_for_index, hybrid_search_explain, hybrid_search_with,
-    rerank_results, search_symbols_ranked, semantic_search, HybridParams, TestPolicy,
+    rerank_results, semantic_search, HybridParams, KeywordRanking, TestPolicy,
 };
 use myceliums_storage::{RepoInfo, Store};
 
@@ -136,7 +136,8 @@ pub(crate) async fn cmd_search(
             }
         }
     } else {
-        let results = search_symbols_ranked(&symbols, query, use_explain, &tests);
+        let ranking = KeywordRanking::new(&symbols, query).reordered(&tests);
+        let results = ranking.matches();
 
         if results.is_empty() {
             println!("No results found for '{}'", query);
@@ -147,7 +148,7 @@ pub(crate) async fn cmd_search(
         println!();
 
         for (i, result) in results.iter().take(limit).enumerate() {
-            let sym = &result.symbol;
+            let sym = result.symbol;
             println!(
                 "  {}. {} ({}) — {}:{}-{}  [score: {:.2}]",
                 i + 1,
@@ -168,23 +169,22 @@ pub(crate) async fn cmd_search(
             }
             if use_explain {
                 print_demoted(&tests, sym);
-                if let Some(ref explain) = result.explain {
-                    println!("     --- explain ---");
+                let explain = ranking.explain(sym);
+                println!("     --- explain ---");
+                println!(
+                    "     doc_len: {:.0}  avg_doc_len: {:.0}",
+                    explain.doc_len, explain.avg_doc_len
+                );
+                for ts in &explain.term_scores {
                     println!(
-                        "     doc_len: {:.0}  avg_doc_len: {:.0}",
-                        explain.doc_len, explain.avg_doc_len
+                        "     term '{}': tf={:.0} idf={:.4} tf_norm={:.4} -> {:.4} (in: {})",
+                        ts.term,
+                        ts.tf,
+                        ts.idf,
+                        ts.tf_norm,
+                        ts.contribution,
+                        ts.matched_in.join(", ")
                     );
-                    for ts in &explain.term_scores {
-                        println!(
-                            "     term '{}': tf={:.0} idf={:.4} tf_norm={:.4} -> {:.4} (in: {})",
-                            ts.term,
-                            ts.tf,
-                            ts.idf,
-                            ts.tf_norm,
-                            ts.contribution,
-                            ts.matched_in.join(", ")
-                        );
-                    }
                 }
             }
         }

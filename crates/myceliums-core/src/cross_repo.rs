@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 #[cfg(feature = "embeddings")]
 use crate::embeddings::Embedder;
-use crate::search::search_symbols;
+use crate::search::KeywordRanking;
 
 // ── Data model ──────────────────────────────────────────────────────────
 
@@ -215,13 +215,13 @@ pub fn isolate_intent(
     config: &IsolateConfig,
 ) -> IntentSlice {
     // Stage 1: Seed discovery via BM25
-    let search_results = search_symbols(symbols, intent);
     let seed_limit = config.max_symbols.min(10);
-    let seed_symbols: Vec<&CodeSymbol> = search_results
+    let seed_symbols: Vec<&CodeSymbol> = KeywordRanking::new(symbols, intent)
+        .matches()
         .iter()
         .take(seed_limit)
-        .filter(|r| is_code_symbol(&r.symbol.kind))
-        .map(|r| &r.symbol)
+        .map(|hit| hit.symbol)
+        .filter(|symbol| is_code_symbol(&symbol.kind))
         .collect();
 
     let seed_uids: HashSet<String> = seed_symbols.iter().map(|s| s.uid.clone()).collect();
