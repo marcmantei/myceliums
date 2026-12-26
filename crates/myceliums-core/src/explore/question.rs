@@ -355,6 +355,36 @@ pub(super) const READ_CHARS: usize = 1_000;
 /// Words of a question that count.
 const MAX_TERMS: usize = 64;
 
+/// Names of products and languages that are written like identifiers. They
+/// name one only in backticks.
+const PRODUCTS: &[&str] = &[
+    "BigQuery",
+    "ChatGPT",
+    "CloudFront",
+    "DevOps",
+    "DynamoDB",
+    "GitHub",
+    "GitLab",
+    "GraphQL",
+    "JavaScript",
+    "LinkedIn",
+    "MacBook",
+    "MongoDB",
+    "MySQL",
+    "OpenAI",
+    "PayPal",
+    "PostgreSQL",
+    "PowerShell",
+    "SQLite",
+    "TypeScript",
+    "WhatsApp",
+    "WordPress",
+    "YouTube",
+    "iOS",
+    "iPhone",
+    "macOS",
+];
+
 /// A question about the code, taken apart.
 #[derive(Debug, Clone)]
 pub(super) struct Question {
@@ -400,6 +430,9 @@ impl Question {
         let identifiers = named_identifiers(text)
             .into_iter()
             .filter(|name| !files.iter().any(|file| file.ends_with(name.as_str())))
+            .filter(|name| {
+                !PRODUCTS.contains(&name.as_str()) || text.contains(&format!("`{name}`"))
+            })
             .collect();
         let content = content(text);
         let only_asks = words(&content).next().is_none();
@@ -494,8 +527,9 @@ fn beginning_and_end(text: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{beginning}\n{end}"))
 }
 
-/// `text` without the words that only ask, and a file without its directories
-/// and extension, which half the repository shares.
+/// `text` without the words that only ask and those that are only numbers,
+/// and a file without its directories and extension, which half the repository
+/// shares.
 fn content(text: &str) -> String {
     let content: Vec<&str> = text
         .split_whitespace()
@@ -505,7 +539,7 @@ fn content(text: &str) -> String {
                 .to_lowercase();
             // `what's`, `don't`.
             let bare = bare.split(['\'', '\u{2019}']).next().unwrap_or(&bare);
-            !QUESTION_WORDS.contains(&bare)
+            !is_small_number(bare) && !QUESTION_WORDS.contains(&bare)
         })
         .map(|word| match file_in(word) {
             Some(file) => stem(file),
@@ -513,6 +547,15 @@ fn content(text: &str) -> String {
         })
         .collect();
     content.join(" ")
+}
+
+/// Whether `word` counts something (`2`) or is a version or a time (`v3.2.0`,
+/// `10:30`). Longer numbers (`404`) can be what the code is about.
+fn is_small_number(word: &str) -> bool {
+    word.strip_prefix('v')
+        .unwrap_or(word)
+        .split(['.', ':', '/', '-'])
+        .all(|part| (1..3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether two lowercase words are inflections of one: one is the other plus
@@ -628,6 +671,29 @@ mod tests {
         // Without any blank, and with characters of several bytes.
         assert!(Question::new(&"ü".repeat(5_000)).is_cut);
         assert!(!Question::new(&"ü ".repeat(READ_CHARS)).is_cut);
+    }
+
+    #[test]
+    fn a_small_number_is_no_content() {
+        assert_eq!(
+            terms("why are 2 of the 14 tests red since v3.2.0, #7 and #142"),
+            ["142", "red", "since", "tests"]
+        );
+        assert_eq!(
+            terms("does oauth2 return 401"),
+            ["2", "401", "oauth", "return"]
+        );
+    }
+
+    #[test]
+    fn a_product_is_an_identifier_only_in_backticks() {
+        let names = |text: &str| Question::new(text).identifiers;
+        assert!(names("open an issue on GitHub about TypeScript").is_empty());
+        assert_eq!(names("who calls `GitHub`, not GitLab"), ["GitHub"]);
+        assert_eq!(
+            names("GitHubClient and GitHub.fetch"),
+            ["GitHubClient", "GitHub.fetch"]
+        );
     }
 
     #[test]

@@ -35,6 +35,26 @@ pub struct Fit {
 }
 
 impl Fit {
+    /// How well the best imaginable index fits `question`.
+    pub(super) fn best(question: &Question) -> Self {
+        let named = !question.identifiers.is_empty() || !question.files.is_empty();
+        if question.only_asks {
+            return Self {
+                named,
+                ..Self::default()
+            };
+        }
+        let words = question.terms.len();
+        Self {
+            named,
+            share: 1.0,
+            words,
+            // One word is as rare as the only symbol that says it.
+            evidence: if words > 1 { f64::INFINITY } else { 0.0 },
+            in_one_file: 1.0,
+        }
+    }
+
     pub(super) fn new(graph: &CallGraph, question: &Question) -> Self {
         let nothing_but_names = Self {
             named: !named_symbols(graph.symbols, question).is_empty(),
@@ -172,10 +192,9 @@ mod tests {
 
     #[test]
     fn tests_count_only_when_the_question_is_about_tests() {
-        let symbols = [
-            symbol("test_session_expires", "tests/test_session.py", ""),
-            symbol("render", "ui/page.py", ""),
-        ];
+        let mut test = symbol("test_session_expires", "tests/test_session.py", "");
+        test.metadata = Some(r#"{"test":true}"#.to_string());
+        let symbols = [test, symbol("render", "ui/page.py", "")];
         assert_eq!(fit_in(&symbols, "how does a session expire").words, 0);
         assert!(fit_in(&symbols, "which test covers an expired session").words > 1);
     }

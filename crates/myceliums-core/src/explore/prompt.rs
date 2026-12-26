@@ -8,17 +8,28 @@
 //! when the index says its words ([`Fit`]): what is not in the index cannot
 //! be meant, however much the prompt sounds like a question about code.
 //!
+//! A large index says two words of nearly every sentence somewhere. Two
+//! things tell what it says by chance from what the project has: the words
+//! are so rare together that chance does not explain it, or the symbols that
+//! say most of them are in one file.
+//!
 //! The thresholds were chosen with `prompt-eval` on the development half of
-//! the labelled prompts (`crates/myceliums-benchmarks/real-repos/prompts.json`).
+//! the labelled prompts (`crates/myceliums-benchmarks/real-repos/prompts.json`),
+//! in indexes of 700 to 40,000 functions and types.
 
 use super::fit::Fit;
 use super::question::Question;
 
-/// One symbol must say this share of the prompt's words.
+/// Words that meet in one symbol of an index are no chance from here on
+/// ([`Fit::evidence`]).
+const MIN_EVIDENCE: f64 = 4.5;
+/// With less evidence one symbol must say this share of the prompt's words,
 const MIN_SHARE: f64 = 0.4;
-/// And at least so many of them: one word in common is chance, unless the
-/// prompt asks for little more than that word.
+/// at least so many of them, as one word in common says nothing unless the
+/// prompt asks for little more than that word,
 const MIN_WORDS: usize = 2;
+/// and more than this part of the symbols that fit best must be in one file.
+const MIN_IN_ONE_FILE: f64 = 0.5;
 /// A longer text is a task description or was pasted, not a question.
 const MAX_CHARS: usize = 2_000;
 /// Words of a prompt that asks how something works.
@@ -56,12 +67,7 @@ impl Prompt {
             return None;
         }
         let prompt = Self { words };
-        let question = Question::new(&prompt.words);
-        let best = Fit {
-            named: !question.identifiers.is_empty() || !question.files.is_empty(),
-            share: if question.only_asks { 0.0 } else { 1.0 },
-            words: question.terms.len(),
-        };
+        let best = Fit::best(&Question::new(&prompt.words));
         prompt.is_about(best).then_some(prompt)
     }
 
@@ -72,7 +78,10 @@ impl Prompt {
 
     /// Whether it asks about the code of an index that fits it like this.
     pub fn is_about(&self, fit: Fit) -> bool {
-        fit.named || fit.share >= MIN_SHARE && (fit.words >= MIN_WORDS || self.asks_how())
+        let says_enough = fit.share >= MIN_SHARE && (fit.words >= MIN_WORDS || self.asks_how());
+        fit.named
+            || fit.evidence >= MIN_EVIDENCE
+            || says_enough && fit.in_one_file > MIN_IN_ONE_FILE
     }
 
     fn asks_how(&self) -> bool {
@@ -192,21 +201,39 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_is_about_what_the_index_says() {
-        let fit = |named, share, words| Fit {
-            named,
+    fn a_prompt_is_about_what_the_index_says_in_one_place() {
+        let fit = |share, words, in_one_file| Fit {
             share,
             words,
+            in_one_file,
+            ..Fit::default()
         };
         let prompt = Prompt::new("why did the session stop").unwrap();
-        assert!(prompt.is_about(fit(false, 0.6, 2)));
-        assert!(prompt.is_about(fit(true, 0.0, 0)));
-        assert!(!prompt.is_about(fit(false, 0.3, 2)));
-        // One word in common is chance, or all that was asked.
-        assert!(!prompt.is_about(fit(false, 0.7, 1)));
+        assert!(prompt.is_about(fit(0.6, 2, 0.6)));
+        assert!(!prompt.is_about(fit(0.3, 2, 0.6)));
+        // Scattered over the project, the words meet by chance.
+        assert!(!prompt.is_about(fit(0.6, 2, 0.4)));
+        // So does one word, unless it is all that was asked.
+        assert!(!prompt.is_about(fit(0.7, 1, 0.6)));
         for asks_how in ["how does caching work?", "Erkläre das Caching"] {
             let prompt = Prompt::new(asks_how).unwrap();
-            assert!(prompt.is_about(fit(false, 0.7, 1)), "{asks_how}");
+            assert!(prompt.is_about(fit(0.7, 1, 0.6)), "{asks_how}");
         }
+    }
+
+    #[test]
+    fn a_name_or_rare_words_are_enough_wherever_they_are() {
+        let prompt = Prompt::new("why did the session stop").unwrap();
+        let named = Fit {
+            named: true,
+            ..Fit::default()
+        };
+        assert!(prompt.is_about(named));
+        let evidence = |evidence| Fit {
+            evidence,
+            ..Fit::default()
+        };
+        assert!(prompt.is_about(evidence(5.0)));
+        assert!(!prompt.is_about(evidence(4.0)));
     }
 }

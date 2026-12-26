@@ -88,9 +88,9 @@ mod tests {
             .filter(|prompt| gets_source(prompt))
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+        // Most fixtures are one program in several languages, which is in no
+        // one place. The server is there once.
         for prompt in [
-            "where is user input validated?",
-            "how does the HTTP request handling work",
             "why does createUser throw without a name?",
             "warum wirft createUser einen Fehler ohne Namen?",
             "welche Datei startet den Server?",
