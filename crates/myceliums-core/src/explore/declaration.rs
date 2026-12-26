@@ -9,7 +9,7 @@
 /// The line of `definition`, counted from 0, that declares `name`: the first
 /// after its annotations and comments that says it. When none does, the first
 /// that says it at all, or else the first after them.
-pub(super) fn declaring_line(definition: &str, name: &str) -> usize {
+pub(crate) fn declaring_line(definition: &str, name: &str) -> usize {
     let start = after_annotations(definition, name);
     let declared = position_of_word(&definition[start..], name).map(|at| start + at);
     let at = declared.or_else(|| position_of_word(definition, name));

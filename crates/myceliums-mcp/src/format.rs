@@ -46,6 +46,9 @@ pub fn format_analyze(o: &AnalyzeOutput) -> String {
     if let Some(calls) = &o.calls {
         out.push_str(&format!("\nCalls:       {calls}"));
     }
+    if let Some(scip) = &o.scip {
+        out.push_str(&format!("\nSCIP:        {scip}"));
+    }
     if let Some(phases) = &o.phases {
         out.push_str(&format!("\nPhases:      {phases}"));
     }
@@ -2218,6 +2221,7 @@ mod tests {
             embedding_model: None,
             calls: None,
             skipped: None,
+            scip: Some("names of 2 files".into()),
             cached: false,
         };
         let text = format_analyze(&output);
@@ -2255,6 +2259,7 @@ mod tests {
             embedding_model: None,
             calls: None,
             skipped: Some("3 files: 2 oversized file, 1 parse timeout".into()),
+            scip: None,
             cached: false,
         };
         let text = format_analyze(&output);

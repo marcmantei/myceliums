@@ -144,14 +144,23 @@ async fn run(cli: Cli) -> Result<()> {
             skip_embeddings,
             strict_embeddings,
             skip_communities,
+            scip,
             watch,
             no_git_check,
         } => {
             check_session_safeguards(&path, no_git_check)?;
             let embedding_policy = EmbeddingPolicy::from_flags(skip_embeddings, strict_embeddings);
-            cmd_analyze(&path, force, max_age, embedding_policy, skip_communities).await?;
+            cmd_analyze(
+                &path,
+                force,
+                max_age,
+                embedding_policy,
+                skip_communities,
+                &scip,
+            )
+            .await?;
             if watch {
-                cmd_watch(&path, skip_embeddings, skip_communities).await?;
+                cmd_watch(&path, skip_embeddings, skip_communities, &scip).await?;
             }
             Ok(())
         }

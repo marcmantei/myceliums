@@ -1,6 +1,7 @@
 //! TypeScript, TSX and JavaScript extraction, plus the Vue/Svelte
 //! `<script>` block that is parsed as TypeScript.
 
+use super::common::name_position;
 use super::{
     siblings_before, BindingValue, CallForm, CallReference, ExpressionStep, ImportInfo,
     ParsedSymbol, SourceParser, TypeBinding, FILE_SCOPE,
@@ -271,6 +272,7 @@ impl SourceParser {
                 };
                 if let Some(caller) = scope {
                     calls.push(CallReference {
+                        name_at: name_position(func_node, &callee, source),
                         caller_name: caller.to_string(),
                         callee_name: callee,
                         line: node.start_position().row as u32 + 1,

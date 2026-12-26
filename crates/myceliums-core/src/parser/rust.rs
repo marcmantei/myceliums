@@ -1,5 +1,6 @@
 //! Rust extraction.
 
+use super::common::name_position;
 use super::{
     classify, siblings_before, BindingValue, CallForm, CallReference, DeclaredTypes,
     ExpressionStep, ImportInfo, ParsedSymbol, SourceParser, TypeBinding, FILE_SCOPE,
@@ -354,6 +355,7 @@ impl SourceParser {
                         ),
                     };
                     calls.push(CallReference {
+                        name_at: name_position(func_node, &callee, source),
                         caller_name: caller.to_string(),
                         callee_name: callee,
                         line: node.start_position().row as u32 + 1,
@@ -375,6 +377,7 @@ impl SourceParser {
                         None => self.node_text(macro_node, source),
                     };
                     calls.push(CallReference {
+                        name_at: name_position(macro_node, macro_name, source),
                         caller_name: caller.to_string(),
                         callee_name: macro_name.to_string(),
                         line: node.start_position().row as u32 + 1,
@@ -601,6 +604,7 @@ impl SourceParser {
             if called {
                 let name = tokens[i - 1];
                 calls.push(CallReference {
+                    name_at: name_position(name, self.node_text(name, source), source),
                     caller_name: caller.to_string(),
                     callee_name: self.node_text(name, source).to_string(),
                     line: name.start_position().row as u32 + 1,
@@ -619,6 +623,7 @@ impl SourceParser {
             if on_self {
                 let name = self.node_text(tokens[i - 1], source).to_string();
                 calls.push(CallReference {
+                    name_at: name_position(tokens[i - 1], &name, source),
                     caller_name: caller.to_string(),
                     callee_name: name.clone(),
                     line: tokens[i - 1].start_position().row as u32 + 1,

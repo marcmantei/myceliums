@@ -577,6 +577,11 @@ omit the un-embedded symbols (see [Partial indexes](#partial-indexes)). The MCP
 tool has no strictness knob; use the `myc analyze --strict-embeddings` CLI flag to
 fail CI on a partial index.
 
+With `[analysis] scip` in `.myceliums.toml`, a [SCIP index](../guides/scip-indexes.md)
+decides which symbol a call means. The response then says what became of it, in
+`scip` and as a line of the text: `SCIP: names of 83 files; 2 changed since they
+were indexed, resolved without it: src/a.py, src/b.py`.
+
 **A re-index keeps existing embeddings.** A vector depends only on the model
 and the symbol's embedding text, so symbols the previous index embedded with
 the same model, and whose text is unchanged, take their vectors over instead of

@@ -22,7 +22,7 @@ use crate::parser::SourceLanguage;
 use anyhow::Context as _;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::borrow::Cow;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Default maximum file size in bytes (512 KB) applied when no config is present.
 pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 512 * 1024;
@@ -60,6 +60,7 @@ pub struct IndexScope {
     /// Config files the resolver read under names that are not config
     /// names (see [`RESOLUTION_CONFIGS_META_KEY`]), forward-slashed.
     resolution_configs: std::collections::BTreeSet<String>,
+    scip_indexes: Vec<PathBuf>,
 }
 
 impl Default for IndexScope {
@@ -73,13 +74,15 @@ impl Default for IndexScope {
             skip_patterns: AnalysisSection::default().skip_patterns,
             max_size: Some(DEFAULT_MAX_FILE_SIZE_BYTES),
             resolution_configs: Default::default(),
+            scip_indexes: Vec::new(),
         }
     }
 }
 
 impl IndexScope {
     /// The scope of an analysis run with `config` (`None`: no
-    /// `.myceliums.toml`). Fails on an invalid glob, as the analysis does.
+    /// `.myceliums.toml`). Fails on an invalid glob or a SCIP index outside
+    /// the project, as the analysis does.
     pub fn new(config: Option<&ProjectConfig>) -> Result<Self> {
         let Some(cfg) = config else {
             return Ok(Self::default());
@@ -94,7 +97,28 @@ impl IndexScope {
                 kb => Some(kb * 1024),
             },
             resolution_configs: Default::default(),
+            scip_indexes: analysis
+                .scip
+                .iter()
+                .map(|path| scip_index_path(path))
+                .collect::<Result<_>>()?,
         })
+    }
+
+    /// The SCIP indexes `[analysis] scip` names, relative to the analyzed
+    /// directory (#219).
+    pub fn scip_indexes(&self) -> &[PathBuf] {
+        &self.scip_indexes
+    }
+
+    /// Whether a change to `rel` can change every call edge, not only those of
+    /// one file, so that only a full analysis brings the index up to date:
+    /// `.myceliums.toml`, a resolution config
+    /// ([`is_resolution_config`](Self::is_resolution_config)) or a SCIP index.
+    pub fn needs_full_analysis(&self, rel: &Path) -> bool {
+        rel == Path::new(CONFIG_FILENAME)
+            || self.is_resolution_config(rel)
+            || self.scip_indexes.iter().any(|index| index == rel)
     }
 
     /// The same scope, also counting `paths` (repository-relative) as
@@ -198,12 +222,10 @@ impl IndexScope {
 
     /// Whether a change to `rel` (relative to `root`, the analyzed
     /// directory) can change the index: the analyzer would index the file —
-    /// or indexed it before it was deleted — or it is `.myceliums.toml`,
-    /// which decides what is indexed, or a resolution config
-    /// ([`is_resolution_config`](Self::is_resolution_config)), which decides
-    /// what imports bind.
+    /// or indexed it before it was deleted — or it decides what is indexed or
+    /// what names refer to ([`needs_full_analysis`](Self::needs_full_analysis)).
     pub fn affects_index(&self, root: &Path, rel: &Path) -> bool {
-        if rel == Path::new(CONFIG_FILENAME) || self.is_resolution_config(rel) {
+        if self.needs_full_analysis(rel) {
             return true;
         }
         if self.language(rel).is_none() {
@@ -215,6 +237,22 @@ impl IndexScope {
             Err(_) => true,
         }
     }
+}
+
+/// The entry `path` of `[analysis] scip`. The configuration is part of the
+/// project, so it cannot name a file outside of it.
+fn scip_index_path(path: &str) -> Result<PathBuf> {
+    let mut below = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(name) => below.push(name),
+            Component::CurDir => {}
+            _ => crate::error::bail!(
+                "[analysis] scip = [\"{path}\"] in {CONFIG_FILENAME}: the path must be below the project"
+            ),
+        }
+    }
+    Ok(below)
 }
 
 /// Whether the analysis reads files of `lang` as text through the
@@ -390,6 +428,27 @@ mod tests {
         assert!(!scope.affects_index(dir.path(), Path::new(".mcp.json")));
         std::fs::write(dir.path().join("big.ts"), vec![b'a'; 600 * 1024]).unwrap();
         assert!(!scope.affects_index(dir.path(), Path::new("big.ts")));
+    }
+
+    /// #219: a configured SCIP index counts wherever it lies in the project,
+    /// and lies nowhere else.
+    #[test]
+    fn a_configured_scip_index_affects_the_index() {
+        let scope = |path: &str| {
+            let mut config = ProjectConfig::default();
+            config.analysis.scip = vec![path.to_string()];
+            IndexScope::new(Some(&config))
+        };
+        let configured = scope("./build/index.scip").unwrap();
+        let index = Path::new("build/index.scip");
+        assert_eq!(configured.scip_indexes(), [index]);
+        assert!(configured.needs_full_analysis(index));
+        assert!(configured.affects_index(Path::new("/repo"), index));
+        assert!(!configured.needs_full_analysis(Path::new("other.scip")));
+        for outside in ["../index.scip", "/tmp/index.scip", "a/../../index.scip"] {
+            let error = scope(outside).unwrap_err().to_string();
+            assert!(error.contains(outside), "{error}");
+        }
     }
 
     /// The files that decide what a bare JS/TS import binds count (#169):

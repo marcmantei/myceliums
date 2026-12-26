@@ -199,7 +199,7 @@ pub(crate) async fn freshness(
     };
     let repo = PathBuf::from(&info.path);
     let Ok((git, scope)) = tokio::task::spawn_blocking(move || {
-        let git = if recheck {
+        let mut git = if recheck {
             let state = read_git_state(&repo);
             remember_git_state(&repo, state.clone());
             state
@@ -213,6 +213,15 @@ pub(crate) async fn freshness(
             tracing::debug!("freshness: cannot read the project config: {e}");
             IndexScope::default()
         });
+        if let Some(changed) = git.as_mut().and_then(|git| git.changed.as_mut()) {
+            // Written by a tool and seldom committed: git does not list it when
+            // it is ignored. Whether it is newer than the index is asked below.
+            for index in scope.scip_indexes() {
+                if !changed.contains(index) {
+                    changed.push(index.clone());
+                }
+            }
+        }
         (git, scope)
     })
     .await
@@ -760,6 +769,41 @@ mod tests {
         assert!(!edited(&["data.json", "cfg/base.json"], &plain).is_stale());
         let recorded = IndexScope::default().with_resolution_configs(["cfg/base.json".to_string()]);
         assert!(edited(&["cfg/base.json"], &recorded).is_stale());
+    }
+
+    /// #219: git does not list a SCIP index it ignores.
+    #[tokio::test]
+    async fn a_newer_scip_index_makes_the_index_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        sh_git(repo, &["init", "-q"]);
+        std::fs::write(repo.join(".gitignore"), "*.scip\n").unwrap();
+        std::fs::write(
+            repo.join(".myceliums.toml"),
+            "[analysis]\nscip = [\"index.scip\"]\n",
+        )
+        .unwrap();
+        sh_git(repo, &["add", "."]);
+        sh_git(repo, &["commit", "-q", "-m", "init"]);
+        let head = read_git_state(repo).expect("a git checkout").head;
+        let built = chrono::Utc::now() + chrono::Duration::seconds(5);
+        let info = |built: chrono::DateTime<chrono::Utc>| {
+            info(Some(&head), &built.to_rfc3339(), &repo.to_string_lossy())
+        };
+        let db = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(db.path(), "r").await.unwrap());
+        let is_stale = |info: RepoInfo| {
+            let store = store.clone();
+            async move {
+                freshness(&info, Arc::default(), store, true)
+                    .await
+                    .is_stale()
+            }
+        };
+        assert!(!is_stale(info(built)).await, "there is no index yet");
+        std::fs::write(repo.join("index.scip"), "").unwrap();
+        assert!(!is_stale(info(built)).await, "it is older");
+        assert!(is_stale(info(built - chrono::Duration::seconds(60))).await);
     }
 
     /// Runs git in `dir` for test setup; panics on failure.

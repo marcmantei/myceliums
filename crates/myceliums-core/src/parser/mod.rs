@@ -22,6 +22,7 @@ use uuid::Uuid;
 mod c;
 pub mod classify;
 mod common;
+pub(crate) use common::name_position;
 mod cpp;
 mod dart;
 mod docs;
@@ -445,6 +446,18 @@ pub struct CallReference {
     /// Number of arguments, where the extractor counts them (selects among
     /// overloads).
     pub arg_count: Option<u32>,
+    /// Where the called name starts, in the languages that have SCIP
+    /// indexers ([`crate::scip`]).
+    pub name_at: Option<NamePosition>,
+}
+
+/// Where a name starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NamePosition {
+    /// The line, from 1.
+    pub line: u32,
+    /// Bytes from the start of the line.
+    pub column: u32,
 }
 
 /// What a name in the code is bound to, for typing call receivers (#139): a
@@ -720,6 +733,7 @@ impl SourceParser {
                 callee_name: c.callee_name,
                 line: c.line,
                 chain: c.chain,
+                name_at: c.name_at,
                 file: None,
                 ..Default::default()
             })

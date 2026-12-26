@@ -42,6 +42,9 @@ These are explicitly out of scope; pursuing them would dilute the tool's focus.
   receiver whose type the code does not declare is matched by method name.
   Full type-aware resolution per language is not a goal; see
   [call-resolution-limitations](docs/guides/call-resolution-limitations.md).
+  Where it matters, `myc analyze` takes the answer of a compiler that has
+  looked already, from a [SCIP index](docs/guides/scip-indexes.md) (#219);
+  running compilers or indexers stays out of scope.
 - **Runtime or dynamic analysis.** Myceliums models code as written (static
   structure). Profiling, tracing, and other runtime behaviour are out of scope.
 - **A hosted, multi-tenant SaaS.** Myceliums is a local-first tool. Team features

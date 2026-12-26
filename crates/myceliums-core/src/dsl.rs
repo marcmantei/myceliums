@@ -10,7 +10,7 @@
 //! Inspired by Orbit's declarative parsing architecture. All adaptations are
 //! semantic/conceptual — no code was copied.
 
-use crate::parser::{CallReference, ImportInfo, ParsedSymbol};
+use crate::parser::{name_position, CallReference, ImportInfo, ParsedSymbol};
 use myceliums_storage::SymbolKind;
 use tree_sitter::Node;
 
@@ -231,6 +231,7 @@ impl<'a> DslEngine<'a> {
 
                 if let Some(caller) = active_fn {
                     calls.push(CallReference {
+                        name_at: name_position(func_node, &callee, self.source),
                         caller_name: caller.to_string(),
                         callee_name: callee,
                         line: node.start_position().row as u32 + 1,

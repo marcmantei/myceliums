@@ -314,6 +314,11 @@ pub struct AnalyzeOutput {
     /// first. Only for a fresh analysis: the reasons are not stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// What became of the project's SCIP indexes: files whose calls they
+    /// decided, files that have changed since and indexes that could not be
+    /// used. Only for a fresh analysis with such an index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scip: Option<String>,
     /// Whether this result came from cache (true) or a fresh analysis (false)
     pub cached: bool,
 }

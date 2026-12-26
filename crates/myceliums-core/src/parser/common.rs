@@ -1,8 +1,57 @@
 //! Language-agnostic helpers shared by every extractor: node text,
 //! signatures, rationale comments, and child lookup.
 
-use super::{ParsedRationale, RationalePrefix, SourceParser};
+use super::{NamePosition, ParsedRationale, RationalePrefix, SourceParser};
 use tree_sitter::Node;
+
+/// Where the last word of the called `name` starts in `node`, the expression
+/// that names it: `get` of `store.get`, `make` of `ns::make<T>`, `save` of
+/// `save!`. `None` when `node` does not name it.
+pub(crate) fn name_position(node: Node, name: &str, source: &[u8]) -> Option<NamePosition> {
+    let text = node.utf8_text(source).ok()?;
+    let (start, word) = last_word(name)?;
+    let offset = match text.strip_suffix(name) {
+        Some(before) => before.len() + start,
+        None => last_word(text).filter(|(_, last)| *last == word)?.0,
+    };
+    let start = node.start_byte() + offset;
+    let is_newline = |byte: &u8| *byte == b'\n';
+    let line_start = source[..start]
+        .iter()
+        .rposition(is_newline)
+        .map_or(0, |at| at + 1);
+    let lines_after = source[start..node.end_byte()]
+        .iter()
+        .filter(|byte| is_newline(byte))
+        .count();
+    Some(NamePosition {
+        line: (node.end_position().row - lines_after) as u32 + 1,
+        column: (start - line_start) as u32,
+    })
+}
+
+/// The last word of `text` that is not in brackets, and where it starts:
+/// `Inner` of `Outer<int>.Inner`, `make` of `ns::make<T>`.
+fn last_word(text: &str) -> Option<(usize, &str)> {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut depth = 0_u32;
+    let mut start = None;
+    let mut in_word = false;
+    for (at, c) in text.char_indices() {
+        match c {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let was_in_word = std::mem::replace(&mut in_word, depth == 0 && is_word(c));
+        if in_word && !was_in_word {
+            start = Some(at);
+        }
+    }
+    let rest = &text[start?..];
+    let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+    Some((start?, &rest[..end]))
+}
 
 impl SourceParser {
     pub(super) fn node_text<'a>(&self, node: Node<'a>, source: &'a [u8]) -> &'a str {
@@ -191,5 +240,99 @@ function foo() {}
             )
             .unwrap();
         assert_eq!(result.rationales.len(), 0);
+    }
+
+    /// Every call says where the name it calls stands: a compiler's index
+    /// ([`crate::scip`]) is asked about that place.
+    #[test]
+    fn a_call_knows_the_place_of_the_called_name() {
+        use SourceLanguage::*;
+        for (language, source, called) in [
+            (
+                TypeScript,
+                "function f(é: Db) {\n  g(); é.find(1); new Db<T>(); a\n    .find(2); h<T>();\n}\n",
+                &["g", "find", "Db", "find", "h"][..],
+            ),
+            (
+                Tsx,
+                "function F() {\n  return g(a.b.map(h));\n}\n",
+                &["g", "map"],
+            ),
+            (JavaScript, "function f() { g(); a?.b(); }\n", &["g", "b"]),
+            (
+                Python,
+                "def f():\n    g(\"é\"); a.b.find(1)\n    (a\n      .find(2))\n",
+                &["g", "find", "find"],
+            ),
+            (
+                Go,
+                "package p\n\nfunc f() {\n\tg(); db.Find(1); store.Open[int]()\n}\n",
+                &["g", "Find", "Open"],
+            ),
+            (
+                Rust,
+                "fn f() {\n    g(); db.find(1); Db::open(); make::<u8>();\n}\n",
+                &["g", "find", "open", "make"],
+            ),
+            (C, "void f() {\n  g(1);\n}\n", &["g"]),
+            (
+                Cpp,
+                "void f() {\n  g(1); db->find(2); ns::open<int>(3);\n}\n",
+                &["g", "find", "open"],
+            ),
+            (
+                CSharp,
+                "class A {\n  void F() {\n    G(); db.Find(1); new Db(); new Box<int>.Lid();\n  }\n}\n",
+                &["G", "Find", "Db", "Lid"],
+            ),
+            (
+                Java,
+                "class A {\n  void f() {\n    g(); db.find(1); new Db();\n  }\n}\n",
+                &["g", "find", "Db"],
+            ),
+            (Kotlin, "fun f() {\n  g(); db.find(1)\n}\n", &["g", "find"]),
+            (
+                Scala,
+                "object A {\n  def f() = {\n    g(); db.find(1)\n  }\n}\n",
+                &["g", "find"],
+            ),
+            (Ruby, "def f\n  g(1); db.find(2)\nend\n", &["g", "find"]),
+            (
+                Php,
+                "<?php\nfunction f() {\n  g(); $db->find(1); Db::open();\n}\n",
+                &["g", "find", "open"],
+            ),
+        ] {
+            for with_dsl in [false, true] {
+                let mut parser = SourceParser::new(language).unwrap();
+                let parsed = if with_dsl {
+                    parser.parse_with_dsl(source)
+                } else {
+                    parser.parse(source)
+                };
+                let calls = parsed.unwrap().calls;
+                let lines: Vec<&str> = source.split('\n').collect();
+                let mut found: Vec<_> = calls
+                    .iter()
+                    .map(|call| {
+                        let at = call.name_at.unwrap_or_else(|| {
+                            panic!("{language:?}: {} has no place", call.callee_name)
+                        });
+                        let rest = &lines[at.line as usize - 1][at.column as usize..];
+                        let is_part = |c: char| c.is_alphanumeric() || c == '_';
+                        (at, rest.split(|c| !is_part(c)).next().unwrap())
+                    })
+                    .collect();
+                found.sort();
+                let names: Vec<&str> = found.iter().map(|(_, name)| *name).collect();
+                if with_dsl {
+                    // The rules leave out some calls.
+                    let known = |name: &&str| called.contains(name);
+                    assert!(names.iter().all(known), "{language:?}: {names:?}");
+                } else {
+                    assert_eq!(names, called, "{language:?}");
+                }
+            }
+        }
     }
 }

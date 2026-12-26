@@ -1,5 +1,6 @@
 //! JVM-family extraction: Java, Kotlin and Scala.
 
+use super::common::name_position;
 use super::{
     BindingValue, CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo, ParsedSymbol,
     SourceParser, TypeBinding, FILE_SCOPE,
@@ -342,19 +343,21 @@ impl SourceParser {
         let arg_count = node
             .child_by_field_name("arguments")
             .map(|args| args.named_child_count() as u32);
-        let mut push = |callee: String, chain: Option<Vec<ExpressionStep>>, form: CallForm| {
-            if let Some(caller) = scope {
-                calls.push(CallReference {
-                    caller_name: caller.to_string(),
-                    callee_name: callee,
-                    line: node.start_position().row as u32 + 1,
-                    chain,
-                    file: None,
-                    form,
-                    arg_count,
-                });
-            }
-        };
+        let mut push =
+            |named_by: Node, callee: String, chain: Option<Vec<ExpressionStep>>, form: CallForm| {
+                if let Some(caller) = scope {
+                    calls.push(CallReference {
+                        name_at: name_position(named_by, &callee, source),
+                        caller_name: caller.to_string(),
+                        callee_name: callee,
+                        line: node.start_position().row as u32 + 1,
+                        chain,
+                        file: None,
+                        form,
+                        arg_count,
+                    });
+                }
+            };
 
         match kind {
             "method_invocation" => {
@@ -367,11 +370,11 @@ impl SourceParser {
                             self.collect_java_chain_steps(object, source, &mut steps);
                             steps.push(ExpressionStep::Field(callee.clone()));
                             steps.push(ExpressionStep::Call);
-                            push(callee, Some(steps), CallForm::Member);
+                            push(name_node, callee, Some(steps), CallForm::Member);
                         }
                         // `m()`: a method of this class, an outer class, a
                         // base class, or a static import.
-                        None => push(callee, None, CallForm::Bare),
+                        None => push(name_node, callee, None, CallForm::Bare),
                     }
                 }
             }
@@ -379,18 +382,25 @@ impl SourceParser {
                 // new ClassName(args) — extract the type name as callee
                 if let Some(type_node) = node.child_by_field_name("type") {
                     let clean_name = java_type_name(self.node_text(type_node, source));
-                    push(clean_name, None, CallForm::New);
+                    push(type_node, clean_name, None, CallForm::New);
                 }
             }
             "explicit_constructor_invocation" => {
                 // super(...) or this(...) calls
-                match node
-                    .child_by_field_name("constructor")
-                    .map(|c| self.node_text(c, source))
-                {
-                    Some("super") => push("super".to_string(), None, CallForm::SuperConstructor),
-                    Some("this") => push("this".to_string(), None, CallForm::Unknown),
-                    _ => {}
+                if let Some(keyword) = node.child_by_field_name("constructor") {
+                    let form = match self.node_text(keyword, source) {
+                        "super" => Some(CallForm::SuperConstructor),
+                        "this" => Some(CallForm::Unknown),
+                        _ => None,
+                    };
+                    if let Some(form) = form {
+                        push(
+                            keyword,
+                            self.node_text(keyword, source).to_string(),
+                            None,
+                            form,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -979,6 +989,7 @@ impl SourceParser {
                 };
                 if let Some(caller) = scope {
                     calls.push(CallReference {
+                        name_at: name_position(first_child, &callee, source),
                         caller_name: caller.to_string(),
                         callee_name: callee,
                         line: node.start_position().row as u32 + 1,
@@ -1225,6 +1236,7 @@ impl SourceParser {
                     .to_string();
                 if let Some(caller) = scope {
                     calls.push(CallReference {
+                        name_at: name_position(func_node, &callee, source),
                         caller_name: caller.to_string(),
                         callee_name: callee,
                         line: node.start_position().row as u32 + 1,

@@ -1,6 +1,6 @@
 # Call Resolution: How It Works, How Far to Trust It
 
-Myceliums builds a call graph from what the code declares: every call site is linked to the function, method or class it calls, by the language's own scoping rules and the types the code spells out. It does no type inference. This guide says what the resolver does, what each edge's resolution label means, how accurate it measured, and where it is blind.
+Myceliums builds a call graph from what the code declares: every call site is linked to the function, method or class it calls, by the language's own scoping rules and the types the code spells out. It does no type inference; where that matters, a compiler's [SCIP index](scip-indexes.md) can decide instead. This guide says what the resolver does, what each edge's resolution label means, how accurate it measured, and where it is blind.
 
 ## How call resolution works
 
@@ -193,6 +193,19 @@ Per case on the dev set (all strata; development numbers). "Targets reached" cou
 
 **Cost on spring-framework** (release build, embeddings off, one run on a shared machine): 9,688 files, 144,051 symbols, 158,733 CALLS edges (433,905 relationships), 181,592 call sites linked and 342,129 not (311,711 into libraries); discover 0.5 s, parse 5.0 s, resolve and store 18.4 s, communities 3.1 s, processes 0.9 s; 30.4 s wall, 3.06 GB peak RSS (sampled once a second: 0.94 GB after parsing, 1.34 GB while resolving, 1.87 GB for communities).
 
+### Against a compiler (#219)
+
+A [SCIP index](scip-indexes.md) says for every name which definition the compiler sees, so the edges found without it can be checked without labelling them by hand. In four repositories (gin, hono, flask, requests) the resolver finds 5,641 call edges in the files the index covers. The index says nothing about at least 493 of them; of the others it confirms 5,066 of 5,148, 98.4 %:
+
+| label | edges | removed by the index |
+|---|---:|---:|
+| `exact` | 1,973 | 1 |
+| `import` | 1,482 | 0 |
+| `name-match` | 1,939 | 37 |
+| `ambiguous` | 247 | 44 |
+
+It has 237 more, 173 of them in gin, where many calls go through an interface. `graph-eval --held-out real-repos --scip <directory>` measures this again; `<directory>` holds one `<repository>.scip` per checkout.
+
 ### Dispatch (#190)
 
 A call through an interface, abstract or overridden method keeps its CALLS edge to the declaration the receiver's static type binds. The analysis also records an **OVERRIDES** edge from every method to each base-class, interface or trait method it overrides, up the whole hierarchy. Go embedding does not override. Which methods may override which follows the language:
@@ -334,7 +347,8 @@ A missing edge is now the more likely error, especially in untyped code: a metho
 1. **Check the resolution label.** `exact` and `import` are almost always right; `ambiguous` needs a look at the code.
 2. **Type annotations pay off.** In Python and TypeScript, an annotated parameter or return type turns a name guess into an `exact` edge.
 3. **Verify impact analysis on edits to methods with common names** in untyped code: the fallback links by name.
-4. **Trust the call graph for exploration, verify for decisions**: for "is it safe to refactor this?", combine it with your IDE's references and the tests.
+4. **Give the analysis a [SCIP index](scip-indexes.md)** when a wrong or missing edge is expensive, or in Go code with many interfaces.
+5. **Trust the call graph for exploration, verify for decisions**: for "is it safe to refactor this?", combine it with your IDE's references and the tests.
 
 ## Future work
 
@@ -343,4 +357,3 @@ A missing edge is now the more likely error, especially in untyped code: a metho
 - Return types without annotations: a function whose body returns a constructor call (`return cls(...)`) could type its result.
 - Call forms and bindings for C/C++, C#, Kotlin, Swift and the other extractors.
 - A human review of the gold labels (the Java held-out set of #177 has none yet).
-- Optional LSP enrichment for compiler-grade resolution.

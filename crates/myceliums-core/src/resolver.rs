@@ -28,14 +28,18 @@
 //!   labelled `ambiguous`, as long as there are at most
 //!   [`MAX_AMBIGUOUS_TARGETS`]; beyond that it gets no edge.
 //!
+//! Where a SCIP index says what a name refers to, none of this is asked: a
+//! compiler has looked already ([`crate::scip`]).
+//!
 //! Every edge records how its target was found ([`CallResolution`]).
 
+mod compiled;
 mod imports;
 mod js_project;
 mod overrides;
 mod types;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use myceliums_storage::{
     CodeSymbol, Relationship, RelationshipKind, Store, SymbolKind, SymbolMetadata,
@@ -43,9 +47,11 @@ use myceliums_storage::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::explore::declaring_line;
 use crate::parser::{
     CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo, TypeBinding,
 };
+use crate::scip::ScipNames;
 use imports::Bound;
 pub(crate) use js_project::is_config_file as is_resolution_config_name;
 pub use js_project::JsProject;
@@ -70,7 +76,7 @@ pub enum CallResolution {
     Import,
     /// Determined by the call's syntax and the declarations in view: a
     /// constructor call, a method of the enclosing class, a qualified name
-    /// exactly one symbol has.
+    /// exactly one symbol has. Or by a compiler, whose SCIP index names it.
     Exact,
 }
 
@@ -447,6 +453,10 @@ struct Def {
     params: Option<Params>,
     /// What decides whether a method overrides or is overridden (#190).
     traits: overrides::MethodTraits,
+    /// The line of its name, in a file that a SCIP index explains.
+    name_line: Option<u32>,
+    /// One of the `@overload` signatures of a Python function.
+    is_signature: bool,
 }
 
 impl Def {
@@ -537,6 +547,8 @@ pub struct CallResolver {
     index: imports::PathIndex,
     /// Workspace packages and tsconfig path aliases (#169).
     js: JsProject,
+    /// What a compiler says the names refer to (#219).
+    scip: ScipNames,
     prepared: bool,
     base_memo: types::BaseMemo,
     stats: CallResolutionStats,
@@ -572,6 +584,7 @@ impl CallResolver {
         let arity = param_count(&symbol.signature, &symbol.name);
         let params = arity.filter(|_| family == "jvm");
         let traits = overrides::MethodTraits::of(symbol, &metadata.decorators, arity);
+        let is_signature = metadata.decorators.iter().any(|d| d.ends_with("overload"));
         self.defs.push(Def {
             uid: symbol.uid.clone(),
             name: symbol.name.clone(),
@@ -592,6 +605,11 @@ impl CallResolver {
                 .collect(),
             params,
             traits,
+            name_line: self
+                .scip
+                .explains(&symbol.file_path)
+                .then(|| symbol.start_line + declaring_line(&symbol.content, &symbol.name) as u32),
+            is_signature,
         });
         self.by_name
             .entry(symbol.name.clone())
@@ -632,6 +650,13 @@ impl CallResolver {
         self.js = project;
     }
 
+    /// Before pass 1: what a compiler says the names in the project refer to
+    /// (#219). It is asked about a call before the scopes and imports are.
+    pub fn set_scip(&mut self, names: ScipNames) {
+        debug_assert!(self.defs.is_empty(), "symbols need it when they come");
+        self.scip = names;
+    }
+
     /// Mark definitions nested in function bodies and index file paths.
     fn prepare(&mut self) {
         if self.prepared {
@@ -658,6 +683,7 @@ impl CallResolver {
                 }
             }
         }
+        self.leave_out_signatures();
         for def in &mut self.defs {
             def.bases = def.own_bases.clone();
         }
@@ -698,6 +724,24 @@ impl CallResolver {
         self.prepared = true;
     }
 
+    /// Takes the `@overload` signatures of a Python function out of the names:
+    /// a call means the function that follows them.
+    fn leave_out_signatures(&mut self) {
+        let defs = &self.defs;
+        for ids in self.by_name.values_mut() {
+            if !ids.iter().any(|&id| defs[id].is_signature) {
+                continue;
+            }
+            let place = |id: DefId| (&defs[id].file, &defs[id].qualified);
+            let functions: HashSet<_> = ids
+                .iter()
+                .filter(|&&id| !defs[id].is_signature)
+                .map(|&id| place(id))
+                .collect();
+            ids.retain(|&id| !defs[id].is_signature || !functions.contains(&place(id)));
+        }
+    }
+
     /// The type a declaration in `file` names (`impl Trait for Type`): the
     /// class-like definition named `name` in that file, else its directory,
     /// else the only one in its language family.
@@ -726,6 +770,7 @@ impl CallResolver {
     pub fn resolve_calls(&mut self, calls: &[CallReference], repo_id: &str) -> Vec<Relationship> {
         self.prepare();
         self.override_pairs();
+        self.find_own_packages(calls);
         let mut stats = CallResolutionStats::default();
         let mut edges: Vec<(DefId, DefId, CallResolution, u32)> = Vec::new();
         let mut seen: HashMap<(DefId, DefId), usize> = HashMap::new();
@@ -734,7 +779,10 @@ impl CallResolver {
                 stats.no_caller += 1;
                 continue;
             };
-            let targets = match self.targets(&site, call) {
+            let targets = self
+                .compiled_targets(&site, call)
+                .unwrap_or_else(|| self.targets(&site, call));
+            let targets = match targets {
                 Ok(targets) => targets,
                 Err(reason) => {
                     let namesake = self.named(&call.callee_name).any(|id| {
@@ -1415,6 +1463,7 @@ mod tests {
             file: Some(file.to_string()),
             form,
             arg_count: None,
+            name_at: None,
         }
     }
 

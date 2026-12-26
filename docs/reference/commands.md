@@ -16,6 +16,7 @@ Analyze a codebase and build its knowledge graph. Parses source files, extracts 
 | `--skip-embeddings` | bool | `false` | Skip embedding generation (much faster, BM25 and Cypher still work). Symbols the previous index embedded keep their vectors; new and changed ones have none |
 | `--strict-embeddings` | bool | `false` | Exit non-zero unless the index is fully embedded (for CI — see [Embedding accounting](#embedding-accounting)). Conflicts with `--skip-embeddings` |
 | `--skip-communities` | bool | `false` | Skip community detection (as `[community] enabled = false` does). Search, callers/callees, impact and flows do not need it; the community tools have nothing to list and say why |
+| `--scip` | file, repeatable | | [SCIP index](../guides/scip-indexes.md) of the project: a compiler then decides which symbol the calls in the files it covers mean. Analyzes even if the cache is fresh. To use it every time, set `[analysis] scip` in `.myceliums.toml` |
 | `--watch` | bool | `false` | Watch for file changes and re-index incrementally |
 | `--no-git-check` | bool | `false` | Allow analyzing directories without a `.git` repository |
 
@@ -25,6 +26,9 @@ myc analyze /path/to/project
 
 # Force fresh analysis, skipping embeddings for speed
 myc analyze /path/to/project --force --skip-embeddings
+
+# Let the compiler's index decide the calls
+myc analyze /path/to/project --scip /path/to/project/index.scip
 
 # Watch mode for continuous re-indexing
 myc analyze /path/to/project --watch
