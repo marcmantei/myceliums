@@ -2,12 +2,13 @@
 //! statistics. The analysis itself lives in [`crate::analysis`].
 
 use super::prelude::*;
+use myceliums_core::BuildOptions;
 
 #[tool_router(router = admin_router, vis = "pub(crate)")]
 impl MyceliumsMcp {
     #[tool(
         name = "analyze",
-        description = "Index a project (20+ languages, Markdown, PDF, email) into the graph. Run it when there is no index or the Index line says stale. Reuses a fresh index unless force=true; embeddings for search by meaning follow in the background. Writes only to the myceliums data directory.",
+        description = "Index a project (20+ languages, Markdown, PDF, email) into the graph. Run it when there is no index or the Index line asks for it. Reuses a fresh index unless force=true; embeddings for search by meaning follow in the background. Writes only to the myceliums data directory.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -101,11 +102,7 @@ impl MyceliumsMcp {
         )
     )]
     pub(crate) async fn delete(&self, Parameters(params): Parameters<DeleteParams>) -> TextResult {
-        let mut registry = registry()?;
-
-        let db_path = registry
-            .registered_db_path(&data_dir(), &params.repo_id)
-            .map_err(repo_id_error)?;
+        let info = repo_info(&params.repo_id)?;
         if !params.confirm {
             return Err(ToolError::recoverable(
                 format!(
@@ -116,19 +113,12 @@ impl MyceliumsMcp {
             ));
         }
         // Not while an analysis of it runs: its swap would bring it back.
+        crate::refresh::wait_until_done(&params.repo_id).await;
         let _guard = crate::analysis::RunningGuard::acquire(&data_dir(), &params.repo_id)
             .map_err(|busy| busy.for_delete(&params.repo_id))?;
-        let info = registry
-            .remove(&params.repo_id)
-            .expect("registered_db_path accepted the id, so it is registered");
-        registry
-            .save()
-            .map_err(|e| ToolError::internal("cannot save the repository registry", e))?;
         self.service.invalidate(&params.repo_id);
-        // The index directory, or the link to its generation with the
-        // generation (#175).
-        myceliums_core::remove_index(&db_path)
-            .map_err(|e| ToolError::internal("cannot remove the index directory", e))?;
+        myceliums_core::delete_index(&data_dir(), &params.repo_id)
+            .map_err(|e| ToolError::internal("cannot remove the index", e))?;
         text(format!("Deleted: {} ({})", info.name, params.repo_id))
     }
 }
@@ -157,25 +147,21 @@ impl MyceliumsMcp {
         let repo_id = analyzer::repo_id_from_path(&abs_path);
         // Derived ids are sanitized; checking keeps the write path honest too.
         RepoRegistry::validate_repo_id(&repo_id).map_err(repo_id_error)?;
-        let repo_name = analyzer::repo_name_from_path(&abs_path);
+        // Nobody asked for a refresh, so nobody is told that it is in the way.
+        crate::refresh::wait_until_done(&repo_id).await;
         let force = params.force.unwrap_or(false);
         let skip_embeddings = params.skip_embeddings.unwrap_or(false);
         let skip_communities = params.skip_communities.unwrap_or(false);
 
         // Honor the project's .myceliums.toml (analysis filters, embedding
         // model) the same way the CLI does.
-        let config_path = abs_path.join(myceliums_core::config::CONFIG_FILENAME);
-        let config = if config_path.exists() {
-            let cfg = myceliums_core::config::ProjectConfig::load(&config_path).map_err(|e| {
-                ToolError::recoverable(
-                    format!("Invalid {}: {e}", config_path.display()),
-                    "fix or remove that config file, then call analyze again",
-                )
-            })?;
-            Some(cfg)
-        } else {
-            None
-        };
+        let config = myceliums_core::config::ProjectConfig::of_project(&abs_path).map_err(|e| {
+            let file = abs_path.join(myceliums_core::config::CONFIG_FILENAME);
+            ToolError::recoverable(
+                format!("Invalid {}: {e}", file.display()),
+                "fix or remove that config file, then call analyze again",
+            )
+        })?;
 
         // Cache check: return cached results if fresh enough
         if !force {
@@ -184,25 +170,13 @@ impl MyceliumsMcp {
             // cached: analyze rebuilds it (#118).
             let indexed = RepoRegistry::repo_db_path(&data_dir(), &repo_id).is_dir();
             if let Some(repo_info) = registry.get(&repo_id).filter(|_| indexed) {
-                let cache_config = CacheCheckConfig {
-                    max_age_minutes: params.max_age_minutes.unwrap_or(60),
-                    ..Default::default()
-                };
-                // The core cache tolerates a few changed files; the freshness
-                // line does not. Re-index whenever that line would call the
-                // index stale, so "run analyze to refresh" always refreshes.
-                let cached = match cache::check_cache(repo_info, &abs_path, &cache_config) {
-                    CacheDecision::UseCached { repo_id, reason } => {
-                        let graph = self.graph(&repo_id).await?;
-                        let indexed = graph.files().await?.shared();
-                        let freshness =
-                            crate::index_status::freshness(repo_info, indexed, graph.store(), true)
-                                .await;
-                        (!freshness.is_stale()).then_some((repo_id, reason, graph))
-                    }
-                    CacheDecision::ReanalyzeNeeded { .. } => None,
-                };
-                if let Some((repo_id, reason, graph)) = cached {
+                let max_age = params
+                    .max_age_minutes
+                    .unwrap_or(cache::DEFAULT_MAX_AGE_MINUTES);
+                if let CacheDecision::UseCached { freshness, .. } =
+                    cache::check_cache(repo_info, &data_dir(), max_age).await
+                {
+                    let graph = self.graph_as_it_is(Some(&repo_id)).await?;
                     let store = graph.store();
                     let symbols = graph.symbols().await?;
                     // The vectors must come from the embedder the project
@@ -213,7 +187,7 @@ impl MyceliumsMcp {
                     if let EmbeddingPlan::Rebuild(why) = &plan {
                         info!("Re-analyzing {repo_id}: {why}");
                     } else {
-                        info!("Using cached analysis: {}", reason);
+                        info!("Using cached analysis: {}", freshness.line("stale"));
                         let files = graph.files().await?;
                         let relationships = graph.relationships().await?;
                         let communities = graph.communities().await?;
@@ -275,7 +249,9 @@ impl MyceliumsMcp {
                                                 ),
                                                 model,
                                                 pending,
-                                                options: embed_options(config.as_ref()),
+                                                options: crate::analysis::embed_options(
+                                                    config.as_ref(),
+                                                ),
                                                 service: self.service.clone(),
                                                 guard,
                                             },
@@ -296,11 +272,6 @@ impl MyceliumsMcp {
                 }
             }
         }
-
-        // Recorded as the index time and commit: files edited (or commits
-        // made) while the analysis runs then count as changes since indexing.
-        let started_at = chrono::Utc::now().to_rfc3339();
-        let analyzed_commit = cache::get_head_commit(&abs_path).ok();
 
         // Write path: `repo_id` was derived from the canonical project path
         // above, not supplied by the caller, and this run registers it.
@@ -324,16 +295,15 @@ impl MyceliumsMcp {
         let guard = crate::analysis::RunningGuard::acquire(&data_dir, &repo_id)
             .map_err(|busy| busy.for_analyze(&repo_id))?;
         let output = crate::analysis::Rebuild {
-            repo_id,
-            repo_name,
             project: abs_path,
             config,
-            skip_embeddings,
-            skip_communities,
+            options: BuildOptions {
+                skip_embeddings,
+                skip_communities,
+                scip: Vec::new(),
+            },
             data_dir,
             service: self.service.clone(),
-            started_at,
-            analyzed_commit,
             guard,
         }
         .run(control)
@@ -409,18 +379,4 @@ async fn embedding_plan(
     } else {
         EmbeddingPlan::Current
     })
-}
-
-/// Embedding batch limits from `[analysis]`.
-fn embed_options(
-    config: Option<&myceliums_core::config::ProjectConfig>,
-) -> myceliums_core::EmbedOptions {
-    config
-        .map(|c| {
-            myceliums_core::EmbedOptions::new(
-                c.analysis.embedding_batch_size,
-                c.analysis.embedding_batch_tokens,
-            )
-        })
-        .unwrap_or_default()
 }

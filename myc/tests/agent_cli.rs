@@ -612,7 +612,8 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// An agent working in a linked git worktree inside the indexed checkout,
-/// where Claude Code puts them, is shown the files it is editing (#217).
+/// where Claude Code puts them, is shown the files it is editing (#217), also
+/// when the worktree gets no index of its own.
 #[tokio::test]
 async fn explore_shows_the_files_of_the_worktree_it_runs_in() {
     let checkout = tempfile::Builder::new().prefix("app").tempdir().unwrap();
@@ -620,6 +621,11 @@ async fn explore_shows_the_files_of_the_worktree_it_runs_in() {
     let source = "export function expireSession() {\n  return 'main';\n}\n";
     std::fs::write(main.join("session.ts"), source).unwrap();
     std::fs::write(main.join(".gitignore"), ".claude\n").unwrap();
+    std::fs::write(
+        main.join(".myceliums.toml"),
+        "[analysis]\nauto_refresh = false\n",
+    )
+    .unwrap();
     git(&main, &["init", "-q"]);
     git(&main, &["add", "."]);
     git(&main, &["commit", "-q", "-m", "first"]);

@@ -37,6 +37,7 @@ mod navigation;
 mod observe;
 mod output;
 mod params;
+mod refresh;
 mod repo;
 mod resources;
 mod server;
@@ -51,7 +52,7 @@ pub use http_security::McpHttpOptions;
 pub use observe::Observed;
 pub use output::*;
 pub use params::*;
-pub use server::{run_mcp_http_server, run_mcp_server, ServeOptions};
+pub use server::{run_mcp_http_server, run_mcp_server, AnalyzeApart, ServeOptions};
 pub use stats::{StatsSnapshot, ToolSnapshot};
 pub use toolsets::{Toolset, Toolsets};
 

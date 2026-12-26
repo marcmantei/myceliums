@@ -28,6 +28,7 @@ All Myceliums data is stored in `~/.myceliums/`. This directory is created autom
   service-maps/        # Community-to-service name mappings
     <repo-id>.json
   models/              # Downloaded model files (embedding models and reranker)
+  logs/                # What the analyses in the background printed
 ```
 
 ### Registry (`repos.json`)
@@ -37,10 +38,10 @@ The registry is a JSON file that tracks all analyzed repositories. Each entry co
 - **id**: Unique repository identifier (derived from the absolute path)
 - **name**: Human-readable repository name (derived from directory name)
 - **path**: Absolute path to the repository on disk
-- **analyzed_at**: ISO 8601 timestamp of the last analysis
+- **analyzed_at**: When the last analysis began (ISO 8601): a file changed after that is not in the index yet
 - **symbol_count**: Number of symbols extracted
 - **file_count**: Number of files analyzed
-- **analyzed_commit**: Git commit hash at the time of analysis (used for cache invalidation)
+- **analyzed_commit**: The commit that was checked out then. Answers name it
 
 ### Data Directory (`data/<repo-id>/`)
 
@@ -48,7 +49,7 @@ Each repository's analysis data is stored in LanceDB format. This is a columnar 
 
 The MCP `analyze` tool builds a new index in `data/.staging/build-<pid>-…/` and, once it is complete, swaps it with the live directory: in one system call where the platform supports it (Linux `renameat2(RENAME_EXCHANGE)`, macOS `renamex_np(RENAME_SWAP)`), otherwise by renaming the live directory to `data/.staging/old-<pid>-…/` and the new one into place (a failed second rename is undone). A journal file `data/.staging/swap-<pid>-…` names the directory being replaced; it stays as long as an `old-` directory exists. A failed or cancelled analysis deletes its `build-` directory.
 
-**Index generations (#175).** On Linux and macOS a full analysis — the MCP `analyze` tool and `myc analyze` alike, including the session hook and the full runs of `--watch` — builds the new index in `data/.staging/build-…/`, then moves it to `data/.generations/<pid>-…/` (an index *generation*) and makes `data/<repo-id>` a symbolic link to it (target `.generations/<pid>-…`, relative, so the data directory can be moved); the swap replaces the link. Every reader opens the link's target, not the link, so it reads one generation from start to end. A generation is never rebuilt or truncated in place: dropping, recreating or emptying a table of a published generation is refused (`Store::is_published_generation`), and only appends — incremental updates of `myc analyze --watch`, background embeddings, compaction — add new Lance versions, under new file names. So a file below a generation keeps its content while the generation exists. The previous generation is deleted right after the swap (renamed to `<name>.deleted` first, so a reader still on it finds it whole or not at all); a read still on it fails and, the index having changed, is retried on the new one (`IndexChanged`). Before, readers resolved every file through `data/<repo-id>`, and a swap between Lance listing a manifest and reading it gave Lance one generation's manifest size and the next one's bytes (a panic in debug builds, garbage in release builds). **Limits:** an index built before this change is a plain directory; it is read as before and becomes a link at its next full analysis — a reader that opened it before that analysis can still meet the old race once. On Windows (no directory links without privileges), or where the file system refuses a link, the build directory is swapped in itself, as before, and the race remains. `delete` and `myc delete` remove the link and its generation; recovery deletes generations no link points at.
+**Index generations (#175).** On Linux and macOS every analysis — the MCP `analyze` tool, `myc analyze`, the session hook, `--watch` and the refresh before an answer alike — builds the new index in `data/.staging/build-…/`, then moves it to `data/.generations/<pid>-…/` (an index *generation*) and makes `data/<repo-id>` a symbolic link to it (target `.generations/<pid>-…`, relative, so the data directory can be moved); the swap replaces the link. Every reader opens the link's target, not the link, so it reads one generation from start to end. A generation is never rebuilt or truncated in place: dropping, recreating or emptying a table of a published generation is refused (`Store::is_published_generation`), and only appends — background embeddings, e-mail synchronization, compaction — add new Lance versions, under new file names. So a file below a generation keeps its content while the generation exists. The previous generation is deleted right after the swap (renamed to `<name>.deleted` first, so a reader still on it finds it whole or not at all); a read still on it fails and, the index having changed, is retried on the new one (`IndexChanged`). Before, readers resolved every file through `data/<repo-id>`, and a swap between Lance listing a manifest and reading it gave Lance one generation's manifest size and the next one's bytes (a panic in debug builds, garbage in release builds). **Limits:** an index built before this change is a plain directory; it is read as before and becomes a link at its next full analysis — a reader that opened it before that analysis can still meet the old race once. On Windows (no directory links without privileges), or where the file system refuses a link, the build directory is swapped in itself, as before, and the race remains. `delete` and `myc delete` remove the link and its generation; recovery deletes generations no link points at.
 
 `data/.staging/`, `data/.generations/` and `data/.locks/` are Myceliums' own; repository ids never start with `.` (a project folder named `.foo` gets the id `_foo-<hash>`), so no repository can be confused with them. Ids registered before this rule stay readable; re-analyzing such a project registers it under the new id and replaces the old entry, whose directory then shows up as orphaned.
 
@@ -153,13 +154,9 @@ myc delete my-project
 
 ## Branch Checkout Behavior
 
-Analysis is keyed by repository path, not by branch. The same data directory is used regardless of which branch is checked out. When you switch branches:
+Analysis is keyed by repository path, not by branch: a checkout has one index, whichever branch is checked out. After a switch, the files that differ count as changed, and the next question brings the index up to date before it is answered (see [An index that follows the code](../guides/current-index.md)). That is a full analysis. It takes seconds, because the symbols whose text did not change keep their vectors. The index of the branch you left is not kept: switching back analyzes again.
 
-1. The next `myc session` or `myc analyze` call compares the current git HEAD against the `analyzed_commit` stored in the registry.
-2. If the commits differ, a cache miss is triggered and re-analysis runs automatically (or prompts in interactive mode).
-3. Incremental re-indexing uses `git diff` between the analyzed commit and the current HEAD to identify changed files, avoiding a full re-parse.
-
-This means switching between branches is efficient: only changed files are re-analyzed, not the entire codebase.
+To work on several branches at the same time, use git worktrees. Each has an index of its own.
 
 ---
 
@@ -185,7 +182,7 @@ Myceliums uses lock files to prevent concurrent analysis of the same repository.
 - `myc doctor` (reports stale locks)
 - `myc analyze`, `myc session` and the MCP `analyze` tool (auto-clean stale locks before starting)
 
-The MCP `analyze` tool takes the same lock, so `myc analyze` and the MCP server never index the same repository at once; a refused MCP call is an `isError` result saying `Analysis already running`. The MCP `delete` tool refuses a repository that is being analyzed the same way.
+The MCP `analyze` tool takes the same lock, so `myc analyze` and the MCP server never index the same repository at once; a refused MCP call is an `isError` result saying `Analysis already running`. A refresh before an answer takes the lock too, and waits for whoever has it. The MCP `delete` tool refuses a repository that is being analyzed the same way.
 
 A lock is considered stale if the process that created it is no longer running.
 

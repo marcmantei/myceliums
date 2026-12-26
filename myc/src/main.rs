@@ -1,5 +1,7 @@
 use crate::cli::{Cli, Commands, EmailCommands, HookAction, LogFormat};
-use crate::commands::analyze::{check_session_safeguards, cmd_analyze, cmd_watch, EmbeddingPolicy};
+use crate::commands::analyze::{
+    check_session_safeguards, cmd_analyze, cmd_analyze_unasked, cmd_watch, EmbeddingPolicy,
+};
 use crate::commands::communities::cmd_communities;
 use crate::commands::configure::cmd_configure;
 use crate::commands::diff::cmd_diff;
@@ -36,6 +38,7 @@ use tracing_subscriber::EnvFilter;
 mod cli;
 mod commands;
 mod progress;
+mod refresh;
 mod repo;
 mod setup;
 mod ui;
@@ -147,8 +150,14 @@ async fn run(cli: Cli) -> Result<()> {
             scip,
             watch,
             no_git_check,
+            automatic,
         } => {
             check_session_safeguards(&path, no_git_check)?;
+            if automatic {
+                // On one line, for whoever reads the log.
+                let result = cmd_analyze_unasked(&path).await;
+                return result.map_err(|e| anyhow::anyhow!("{e:#}"));
+            }
             let embedding_policy = EmbeddingPolicy::from_flags(skip_embeddings, strict_embeddings);
             cmd_analyze(
                 &path,
@@ -160,7 +169,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
             if watch {
-                cmd_watch(&path, skip_embeddings, skip_communities, &scip).await?;
+                cmd_watch(&path, skip_embeddings).await?;
             }
             Ok(())
         }
@@ -293,6 +302,7 @@ async fn run(cli: Cli) -> Result<()> {
             let opts = myceliums_mcp::ServeOptions {
                 toolsets: mcp_toolsets(toolsets.as_deref())?,
                 stats_file,
+                analyze_apart: Some(commands::detached_analysis::run),
             };
             if let Some(addr) = http {
                 myceliums_mcp::run_mcp_http_server(

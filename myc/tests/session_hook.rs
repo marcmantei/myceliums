@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use myceliums_core::config::EmbeddingSection;
+use myceliums_core::embeddings::IndexEmbeddingMeta;
+use myceliums_storage::{RepoRegistry, Store};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -224,6 +227,14 @@ fn a_slow_reindex_returns_at_once_and_leaves_no_zombie() {
         ),
     );
 
+    // macOS checks a freshly linked program before its first start, which takes
+    // seconds for a debug build: not what is measured here.
+    let version = Command::new(env!("CARGO_BIN_EXE_myc"))
+        .arg("--version")
+        .output()
+        .expect("myc runs");
+    assert!(version.status.success());
+
     let started = Instant::now();
     let out = session_hook(&data, &project, &[("MYC_SESSION_REINDEX_EXE", &fake)]);
     let elapsed = started.elapsed();
@@ -281,6 +292,57 @@ fn a_held_analysis_lock_means_already_running() {
     assert!(context(&v).contains("already running"), "{v}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!marker.exists(), "a second analysis was started");
+}
+
+/// An analysis that would have to make every vector again waits for a request:
+/// it can take hours, or cost money.
+#[cfg(unix)]
+#[test]
+fn another_embedder_waits_for_a_request() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let project = git_project(tmp.path());
+    let analyzed = Command::new(env!("CARGO_BIN_EXE_myc"))
+        .args(["analyze", ".", "--skip-embeddings"])
+        .current_dir(&project)
+        .env("MYCELIUMS_DATA_DIR", &data)
+        .env("HOME", &data)
+        .output()
+        .expect("run myc");
+    assert!(analyzed.status.success(), "{analyzed:?}");
+    has_vectors_of(&data, &project, "multilingual-e5-small");
+    std::fs::write(project.join("new.ts"), "export function added() {}\n").unwrap();
+    let marker = tmp.path().join("spawned");
+    let fake = script(tmp.path(), &format!("touch '{}'", marker.display()));
+
+    let env = [("MYC_SESSION_REINDEX_EXE", fake.as_path())];
+    let v = hook_output(&session_hook(&data, &project, &env));
+    let status = v["systemMessage"].as_str().unwrap();
+    assert!(status.contains("run `myc analyze`"), "{v}");
+    assert!(
+        context(&v).contains("stale until `myc analyze` runs"),
+        "{v}"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!marker.exists(), "an analysis was started");
+}
+
+/// Makes the index of `project` say that its vectors come from `model`.
+fn has_vectors_of(data: &Path, project: &Path, model: &str) {
+    let section = EmbeddingSection {
+        model: model.into(),
+        ..Default::default()
+    };
+    let meta = IndexEmbeddingMeta::from_config(&section).unwrap();
+    let id = repo_id(project);
+    let db_path = RepoRegistry::repo_db_path(data, &id);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let store = Store::open_existing(&db_path, &id).await.unwrap();
+        let json = serde_json::to_string(&meta).unwrap();
+        let key = IndexEmbeddingMeta::META_KEY;
+        store.set_index_meta(key, &json).await.unwrap();
+    });
 }
 
 #[test]

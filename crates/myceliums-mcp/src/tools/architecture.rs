@@ -18,78 +18,7 @@ impl MyceliumsMcp {
         &self,
         Parameters(params): Parameters<FindDeadCodeParams>,
     ) -> Result<Json<DeadCodeOutput>, ToolError> {
-        let graph = self.graph_for(params.repo_id.as_deref()).await?;
-        let repo_id = graph.repo_id().to_string();
-        let symbols = graph.symbols().await?;
-
-        let relationships = graph.relationships().await?;
-        let path = match params.path.as_deref() {
-            Some(raw) => {
-                let files = graph.files().await?;
-                let root = repo_info(&repo_id)?.path;
-                path_scope(raw, &root, &files)?
-            }
-            None => PathScope::All,
-        };
-
-        use myceliums_storage::RelationshipKind;
-
-        // Pre-build set of UIDs that are call targets — O(R) instead of O(S*R)
-        let mut called_uids: std::collections::HashSet<&str> = relationships
-            .iter()
-            .filter(|r| r.kind == RelationshipKind::Calls)
-            .map(|r| r.target_uid.as_str())
-            .collect();
-        // An implementation of a called interface or base method is called
-        // through dispatch (#190).
-        let dispatch = myceliums_core::dispatch::DispatchIndex::new(&relationships);
-        let dispatched: Vec<&str> = called_uids
-            .iter()
-            .flat_map(|uid| dispatch.implementations(uid).iter().map(|o| o.other))
-            .collect();
-        called_uids.extend(dispatched);
-
-        let dead_code: Vec<DeadCodeItem> = symbols
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    myceliums_storage::SymbolKind::Function | myceliums_storage::SymbolKind::Method
-                )
-            })
-            .filter(|s| !called_uids.contains(s.uid.as_str()))
-            .filter(|s| path.contains(&s.file_path))
-            .filter(|s| {
-                // Filter by exclude_patterns if provided
-                if let Some(ref patterns) = params.exclude_patterns {
-                    let exclude = patterns.split(',').collect::<Vec<_>>();
-                    !exclude
-                        .iter()
-                        .any(|pattern| s.name.contains(pattern.trim()))
-                } else {
-                    true
-                }
-            })
-            .map(|s| DeadCodeItem {
-                name: s.name.clone(),
-                qualified_name: s.qualified_name.clone(),
-                kind: s.kind.to_string(),
-                file_path: s.file_path.clone(),
-                start_line: s.start_line,
-                end_line: s.end_line,
-                signature: s.signature.clone(),
-            })
-            .collect();
-
-        let total = dead_code.len() as u32;
-        let page = Page::new(params.limit, params.offset, Budget::LIST).take(dead_code);
-
-        Ok(Json(DeadCodeOutput {
-            index_status: self.index_status(&graph).await?,
-            symbols: page.items,
-            total_count: total,
-            notice: page.notice,
-        }))
+        retry_on_index_change(|| self.find_dead_code_once(&params)).await
     }
 
     #[tool(
@@ -930,6 +859,85 @@ fn change_lines(diff: &myceliums_core::snapshot::GraphDiff) -> Vec<String> {
 }
 
 impl MyceliumsMcp {
+    /// One run of `find_dead_code` (see [`retry_on_index_change`]).
+    async fn find_dead_code_once(
+        &self,
+        params: &FindDeadCodeParams,
+    ) -> Result<Json<DeadCodeOutput>, ToolError> {
+        let graph = self.graph_for(params.repo_id.as_deref()).await?;
+        let repo_id = graph.repo_id().to_string();
+        let symbols = graph.symbols().await?;
+
+        let relationships = graph.relationships().await?;
+        let path = match params.path.as_deref() {
+            Some(raw) => {
+                let files = graph.files().await?;
+                let root = repo_info(&repo_id)?.path;
+                path_scope(raw, &root, &files)?
+            }
+            None => PathScope::All,
+        };
+
+        use myceliums_storage::RelationshipKind;
+
+        // Pre-build set of UIDs that are call targets — O(R) instead of O(S*R)
+        let mut called_uids: std::collections::HashSet<&str> = relationships
+            .iter()
+            .filter(|r| r.kind == RelationshipKind::Calls)
+            .map(|r| r.target_uid.as_str())
+            .collect();
+        // An implementation of a called interface or base method is called
+        // through dispatch (#190).
+        let dispatch = myceliums_core::dispatch::DispatchIndex::new(&relationships);
+        let dispatched: Vec<&str> = called_uids
+            .iter()
+            .flat_map(|uid| dispatch.implementations(uid).iter().map(|o| o.other))
+            .collect();
+        called_uids.extend(dispatched);
+
+        let dead_code: Vec<DeadCodeItem> = symbols
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    myceliums_storage::SymbolKind::Function | myceliums_storage::SymbolKind::Method
+                )
+            })
+            .filter(|s| !called_uids.contains(s.uid.as_str()))
+            .filter(|s| path.contains(&s.file_path))
+            .filter(|s| {
+                // Filter by exclude_patterns if provided
+                if let Some(ref patterns) = params.exclude_patterns {
+                    let exclude = patterns.split(',').collect::<Vec<_>>();
+                    !exclude
+                        .iter()
+                        .any(|pattern| s.name.contains(pattern.trim()))
+                } else {
+                    true
+                }
+            })
+            .map(|s| DeadCodeItem {
+                name: s.name.clone(),
+                qualified_name: s.qualified_name.clone(),
+                kind: s.kind.to_string(),
+                file_path: s.file_path.clone(),
+                start_line: s.start_line,
+                end_line: s.end_line,
+                signature: s.signature.clone(),
+            })
+            .collect();
+
+        let total = dead_code.len() as u32;
+        let page = Page::new(params.limit, params.offset, Budget::LIST).take(dead_code);
+
+        Ok(Json(DeadCodeOutput {
+            index_status: self.index_status(&graph).await?,
+            symbols: page.items,
+            total_count: total,
+            notice: page.notice,
+        }))
+    }
+
     /// Drift between two recorded states of `repo_id`'s graph (see
     /// `detect_architecture_drift`), one page of changes.
     async fn drift_text(

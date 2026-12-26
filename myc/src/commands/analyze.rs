@@ -1,14 +1,19 @@
 //! `myc analyze`.
 
-use crate::progress::IndicatifReporter;
+use crate::progress::{IndicatifReporter, PlainReporter};
 use crate::repo::{data_dir, registry_path};
 use anyhow::{Context, Result};
-use myceliums_core::analyzer::{self, Analyzer};
-use myceliums_core::cache::{self, CacheCheckConfig, CacheDecision};
+use myceliums_core::analyzer;
+use myceliums_core::cache::{self, CacheDecision};
 use myceliums_core::config::{self, ProjectConfig};
-use myceliums_core::{CheckoutIndex, CommunityPlan, ProcessTracer};
+use myceliums_core::progress::ProgressReporter;
+use myceliums_core::{
+    AnalysisLock, BuildOptions, BuiltIndex, CheckoutIndex, IndexBuild, LockOutcome, NewWorktree,
+};
 use myceliums_storage::{RepoInfo, RepoRegistry, Store};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Check if a path is a dangerous ancestor (/, /Users, /home, drive roots).
 fn is_dangerous_ancestor(path: &Path) -> bool {
@@ -212,26 +217,17 @@ fn first_index_notice(
     Some(notice)
 }
 
-/// Why the index at `db_path` must be re-embedded for the embedding
-/// configuration of the project at `root`, or `None` when its vectors already
-/// match (or embeddings are skipped, or the index records no embedder: a run
-/// without vectors has nothing to redo). Best effort: anything unreadable is
-/// `None`, and the usual freshness check decides.
-async fn embedder_change(
-    root: &Path,
-    db_path: &Path,
-    repo_id: &str,
-    skip_embeddings: bool,
-) -> Option<String> {
-    use myceliums_core::IndexEmbeddingMeta;
-    if skip_embeddings {
-        return None;
-    }
-    let config_path = root.join(config::CONFIG_FILENAME);
-    let section = if config_path.exists() {
-        ProjectConfig::load(&config_path).ok()?.embedding
-    } else {
-        Default::default()
+/// Why the vectors of the index at `db_path` are not those a run that embeds
+/// would leave: the project at `root` configures another embedder than the
+/// index records, or symbols still lack a vector, as after a refresh that did
+/// not wait for the model (#184). `None` when they are, or when the index is
+/// one without vectors. Best effort: anything unreadable is `None`, and the
+/// usual freshness check decides.
+async fn outdated_vectors(root: &Path, db_path: &Path, repo_id: &str) -> Option<String> {
+    use myceliums_core::{EmbeddingStats, IndexEmbeddingMeta};
+    let section = match ProjectConfig::of_project(root).ok()? {
+        Some(config) => config.embedding,
+        None => Default::default(),
     };
     let configured = IndexEmbeddingMeta::from_config(&section).ok()?;
     let store = Store::open_existing(db_path, repo_id).await.ok()?;
@@ -240,15 +236,43 @@ async fn embedder_change(
         .await
         .ok()??;
     let recorded: IndexEmbeddingMeta = serde_json::from_str(&json).ok()?;
-    (recorded.fingerprint() != configured.fingerprint()).then(|| {
-        format!(
+    if recorded.fingerprint() != configured.fingerprint() {
+        return Some(format!(
             "the index was embedded with {} (template {}), the configuration asks for {} (template {})",
             recorded.identity(),
             recorded.text_version,
             configured.identity(),
             configured.text_version
-        )
-    })
+        ));
+    }
+    let stats = EmbeddingStats::load(&store).await.ok()??;
+    // What the model failed to embed is left to `--force`.
+    let pending = stats.symbols_total.saturating_sub(stats.symbols_embedded);
+    (pending > stats.embedding_failures).then(|| format!("{pending} symbols have no vector yet"))
+}
+
+/// Why the index `info` describes cannot be used as it is, or how current it
+/// is when it can.
+async fn reusable(
+    info: &RepoInfo,
+    max_age_minutes: u64,
+    embedding_policy: EmbeddingPolicy,
+) -> Result<myceliums_core::Freshness, String> {
+    let db_path = RepoRegistry::repo_db_path(&data_dir(), &info.id);
+    // Registered, but the index directory is gone: nothing to reuse.
+    if !db_path.is_dir() {
+        return Err(format!("the index {} is missing", db_path.display()));
+    }
+    if !embedding_policy.skips_embeddings() {
+        let root = Path::new(&info.path);
+        if let Some(reason) = outdated_vectors(root, &db_path, &info.id).await {
+            return Err(reason);
+        }
+    }
+    match cache::check_cache(info, &data_dir(), max_age_minutes).await {
+        CacheDecision::UseCached { freshness, .. } => Ok(freshness),
+        CacheDecision::ReanalyzeNeeded { reason } => Err(reason),
+    }
 }
 
 pub(crate) async fn cmd_analyze(
@@ -259,10 +283,6 @@ pub(crate) async fn cmd_analyze(
     skip_communities: bool,
     scip: &[PathBuf],
 ) -> Result<()> {
-    use myceliums_core::lock::{AnalysisLock, LockOutcome};
-
-    let skip_embeddings = embedding_policy.skips_embeddings();
-
     let abs_path = std::fs::canonicalize(path)
         .with_context(|| format!("Path does not exist: {}", path.display()))?;
     let scip: Vec<PathBuf> = scip
@@ -276,58 +296,37 @@ pub(crate) async fn cmd_analyze(
     let repo_id = analyzer::repo_id_from_path(&abs_path);
     RepoRegistry::validate_repo_id(&repo_id)?;
     let repo_name = analyzer::repo_name_from_path(&abs_path);
-    let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
 
     // Cache check: skip re-analysis if cache is fresh (unless --force, or an
     // index is given that the cached analysis may not have read)
-    if !force && scip.is_empty() {
-        let registry = RepoRegistry::load(&registry_path())?;
-        // Registered, but the index directory is gone: nothing to reuse.
-        if registry.get(&repo_id).is_some() && !db_path.is_dir() {
-            println!(
-                "Re-analysis needed: the index {} is missing",
-                db_path.display()
-            );
-        } else if let Some(change) =
-            embedder_change(&abs_path, &db_path, &repo_id, skip_embeddings).await
-        {
-            // The index's vectors come from another embedder than the one
-            // configured now (a model edit, or a release with a new default
-            // model, template or chunking, #157): only a full run re-embeds.
-            println!("Re-analysis needed: {change}");
-        } else if let Some(repo_info) = registry.get(&repo_id) {
-            let cache_config = CacheCheckConfig {
-                max_age_minutes,
-                ..Default::default()
-            };
-            match cache::check_cache(repo_info, &abs_path, &cache_config) {
-                CacheDecision::UseCached { repo_id, reason } => {
-                    println!("Using cached analysis for {} ({})", repo_name, repo_id);
-                    println!("  Reason: {}", reason);
-                    println!("  Analyzed at: {}", repo_info.analyzed_at);
-                    println!(
-                        "  Symbols: {}, Files: {}",
-                        repo_info.symbol_count, repo_info.file_count
-                    );
-                    println!();
-                    println!("Use --force to re-analyze.");
-                    // Reusing a cached index must not weaken the strict
-                    // contract: verify the *stored* accounting instead of
-                    // returning success without ever checking coverage.
-                    if embedding_policy.is_strict() {
-                        enforce_strict_embeddings(&db_path, &repo_id).await?;
-                    }
-                    return Ok(());
+    let registry = RepoRegistry::load(&registry_path())?;
+    if let Some(info) = registry.get(&repo_id).filter(|_| !force && scip.is_empty()) {
+        match reusable(info, max_age_minutes, embedding_policy).await {
+            Ok(freshness) => {
+                println!("Using cached analysis for {} ({})", repo_name, repo_id);
+                println!("  Reason: {}", freshness.line(REFRESH_ADVICE));
+                println!("  Analyzed at: {}", info.analyzed_at);
+                println!(
+                    "  Symbols: {}, Files: {}",
+                    info.symbol_count, info.file_count
+                );
+                println!();
+                println!("Use --force to re-analyze.");
+                // Reusing a cached index must not weaken the strict
+                // contract: verify the *stored* accounting instead of
+                // returning success without ever checking coverage.
+                if embedding_policy.is_strict() {
+                    let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
+                    enforce_strict_embeddings(&db_path, &repo_id).await?;
                 }
-                CacheDecision::ReanalyzeNeeded { reason } => {
-                    println!("Re-analysis needed: {}", reason);
-                }
+                return Ok(());
             }
+            Err(reason) => println!("Re-analysis needed: {reason}"),
         }
     }
 
     // Acquire analysis lock — prevents concurrent indexing of the same repo
-    let _lock = match AnalysisLock::acquire(&data_dir(), &repo_id)? {
+    let lock = match AnalysisLock::acquire(&data_dir(), &repo_id)? {
         LockOutcome::Acquired(lock) => lock,
         LockOutcome::AlreadyRunning { pid } => {
             println!(
@@ -338,87 +337,100 @@ pub(crate) async fn cmd_analyze(
         }
     };
 
-    // Check for project-level config
-    let config_path = abs_path.join(config::CONFIG_FILENAME);
-    let project_config = if config_path.exists() {
-        let cfg = ProjectConfig::load(&config_path)?;
+    let config = ProjectConfig::of_project(&abs_path)?;
+    if config.is_some() {
+        let config_path = abs_path.join(config::CONFIG_FILENAME);
         println!("Using config from {}", config_path.display());
-        Some(cfg)
-    } else {
-        None
+    }
+    let embedding = config.as_ref().map(|config| config.embedding.clone());
+    let options = BuildOptions {
+        skip_embeddings: embedding_policy.skips_embeddings(),
+        skip_communities,
+        scip,
     };
-
-    // Set up progress display (on stderr so stdout stays clean for hooks)
-    let is_terminal = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let progress_reporter: std::sync::Arc<dyn myceliums_core::progress::ProgressReporter> =
-        if is_terminal {
-            std::sync::Arc::new(IndicatifReporter::new())
-        } else {
-            std::sync::Arc::new(myceliums_core::SilentReporter)
-        };
-
-    if is_terminal {
-        // Don't print "Analyzing..." when progress bar is active
-    } else {
+    let build = IndexBuild::prepare(&data_dir(), &abs_path, config, options).await?;
+    let progress = progress_reporter();
+    if !is_terminal() {
         println!("Analyzing {} ...", abs_path.display());
     }
-
-    // Unchanged symbols keep their vectors: a run that does not embed
-    // (--skip-embeddings, the session default, or a model that fails) must
-    // not drop the embeddings of the index it replaces (#151).
-    // Only at the current vector geometry, as the registry records it, and
-    // only from an index that exists (read, never created here).
-    let registry = RepoRegistry::load(&registry_path())?;
-    let geometry = registry
-        .get(&repo_id)
-        .map(|info| info.vector_geometry_version);
-    let previous = match (geometry, Store::open_existing(&db_path, &repo_id).await) {
-        (Some(geometry), Ok(live)) => myceliums_core::PreviousVectors::load(&live, geometry)
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!("Warning: cannot read the previous index's vectors: {e}");
-                None
-            }),
-        _ => None,
-    };
-    let section = project_config
-        .as_ref()
-        .map(|c| c.embedding.clone())
-        .unwrap_or_default();
-    // What the index being replaced has no vector for, another worktree or
-    // clone may have (#184).
-    let other_checkouts =
-        CheckoutIndex::of_project(&registry, &data_dir(), &abs_path, &section).await;
-    if !skip_embeddings {
-        if let Some(notice) = first_index_notice(&section, previous.as_ref(), &other_checkouts) {
+    if !embedding_policy.skips_embeddings() {
+        let embedding = embedding.unwrap_or_default();
+        let (previous, others) = (build.previous_vectors(), build.other_checkouts());
+        if let Some(notice) = first_index_notice(&embedding, previous, others) {
             println!("{notice}");
         }
     }
-    // The new index is built next to the live one and swapped in once it is
-    // complete (#175), as the MCP `analyze` tool does: readers keep the
-    // previous index, whole, until the swap, and a failed run leaves it as
-    // it was. It used to be emptied and rebuilt in place.
-    let staged = myceliums_core::StagedIndex::create(&db_path)?;
-    let store = Store::open(staged.path(), &repo_id).await?;
-    let community_plan = CommunityPlan::new(
-        project_config.as_ref().map(|c| &c.community),
-        skip_communities,
-        "`--skip-communities`",
-    );
+    let built = build.with_progress(progress).run(&lock).await?;
+    print_built(&built, embedding_policy.skips_embeddings());
 
-    let analyzer = if let Some(cfg) = project_config {
-        Analyzer::with_config(store, abs_path.clone(), cfg)
-    } else {
-        Analyzer::new(store, abs_path.clone())
+    // Strict mode (CI): a partial index is a build failure, not a warning.
+    if embedding_policy.is_strict() && built.analysis.has_embedding_failures() {
+        anyhow::bail!(
+            "strict-embeddings: {} of {} symbols failed to embed; the index is \
+             partial and would silently degrade search",
+            built.analysis.embedding_failures,
+            built.analysis.symbols_total
+        );
     }
-    .set_skip_embeddings(skip_embeddings)
-    .with_previous_vectors(previous)
-    .with_other_checkouts(other_checkouts)
-    .with_scip(scip)
-    .with_progress(progress_reporter);
-    let result = analyzer.analyze().await?;
-    drop(analyzer);
+    Ok(())
+}
 
+/// What brings an index up to date that this program does not.
+pub(crate) const REFRESH_ADVICE: &str = "run `myc analyze` to refresh";
+
+/// `myc analyze --automatic`, which the SessionStart hook and the MCP server run
+/// ([`super::detached_analysis`]): brings the project's index up to date, or
+/// builds the first one, the way that takes the least. What the model has to
+/// embed is left to the MCP server, which does so while nobody waits (#184).
+pub(crate) async fn cmd_analyze_unasked(path: &Path) -> Result<()> {
+    let project = std::fs::canonicalize(path)
+        .with_context(|| format!("Path does not exist: {}", path.display()))?;
+    let repo_id = analyzer::repo_id_from_path(&project);
+    RepoRegistry::validate_repo_id(&repo_id)?;
+    let data_dir = data_dir();
+    let LockOutcome::Acquired(lock) = AnalysisLock::acquire(&data_dir, &repo_id)? else {
+        println!("Analysis already in progress for {repo_id}. Skipping.");
+        return Ok(());
+    };
+    let registry = RepoRegistry::load(&registry_path())?;
+    let indexed = registry.get(&repo_id);
+    let worktree = NewWorktree::around(&registry, &project).filter(|new| new.project == project);
+    let (build, skips_embeddings) = match (indexed, worktree) {
+        (Some(info), _) => (IndexBuild::again(&data_dir, info).await?, false),
+        (None, Some(new)) => (IndexBuild::of_new_worktree(&data_dir, &new).await?, false),
+        (None, None) => {
+            let config = ProjectConfig::of_project(&project)?;
+            let options = BuildOptions {
+                skip_embeddings: true,
+                ..Default::default()
+            };
+            let build = IndexBuild::prepare(&data_dir, &project, config, options);
+            (build.await?, true)
+        }
+    };
+    let build = build.embed_later().with_progress(progress_reporter());
+    print_built(&build.run(&lock).await?, skips_embeddings);
+    if let Err(e) = myceliums_core::remove_indexes_of_gone_worktrees(&data_dir).await {
+        eprintln!("Cannot remove the indexes of worktrees that are gone: {e}");
+    }
+    Ok(())
+}
+
+fn is_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// Progress on stderr, so that stdout stays clean for hooks.
+fn progress_reporter() -> Arc<dyn ProgressReporter> {
+    if is_terminal() {
+        Arc::new(IndicatifReporter::new())
+    } else {
+        Arc::new(PlainReporter)
+    }
+}
+
+fn print_built(built: &BuiltIndex, skips_embeddings: bool) {
+    let result = &built.analysis;
     println!("  Symbols:       {}", result.symbol_count);
     println!("  Files:         {}", result.file_count);
     println!("  Relationships: {}", result.relationship_count);
@@ -440,7 +452,10 @@ pub(crate) async fn cmd_analyze(
     if result.embeddings_shared > 0 {
         kept += &format!(", {} taken from other checkouts", result.embeddings_shared);
     }
-    if skip_embeddings {
+    if result.embeddings_pending > 0 {
+        kept += &format!(", {} left for later", result.embeddings_pending);
+    }
+    if skips_embeddings {
         println!(
             "  Embeddings:    {} (skipped{kept}; {}/{} symbols have a vector)",
             result.embedding_count, result.symbols_embedded, result.symbols_total
@@ -463,94 +478,22 @@ pub(crate) async fn cmd_analyze(
     if result.mentions_count > 0 {
         println!("  Mentions:      {}", result.mentions_count);
     }
-
-    // Phase 2: community detection and process tracing, timed so a stall
-    // shows which phase it is in (#172).
-    let store = Store::open(staged.path(), &repo_id).await?;
-    let symbols = store.get_symbols().await?;
-    let relationships = store.get_relationships().await?;
-
-    if let CommunityPlan::Run(options) = &community_plan {
-        eprintln!(
-            "Detecting communities (budget {})...",
-            options
-                .budget
-                .time
-                .map_or("unlimited".to_string(), |t| format!("{} s", t.as_secs()))
-        );
-    }
-    let communities_started = std::time::Instant::now();
-    let detection = community_plan
-        .execute(&store, &symbols, &relationships, &repo_id)
-        .await?;
-    let communities_ms = communities_started.elapsed().as_secs_f64() * 1000.0;
-
-    let processes_started = std::time::Instant::now();
-    let processes = ProcessTracer::trace(&symbols, &relationships, &repo_id)?;
-    let process_count = store.store_processes(&processes).await?;
-    let processes_ms = processes_started.elapsed().as_secs_f64() * 1000.0;
-    // The swap: the complete new index replaces the previous one.
-    drop(store);
-    staged.commit()?;
-
     println!(
         "  Communities:   {} ({})",
-        detection.communities.len(),
-        detection.status.state
+        built.communities, built.community_status.state
     );
-    if let Some(notice) = detection.status.notice() {
+    if let Some(notice) = built.community_status.notice() {
         eprintln!("  ⚠ {notice}");
     }
-    println!("  Processes:     {}", process_count);
-
-    if let Some(timing) = result.timing.clone() {
-        let timing = timing.with_graph_phases(communities_ms, processes_ms);
-        let embed = skip_embeddings.then_some("skipped");
+    println!("  Processes:     {}", built.processes);
+    if let Some(timing) = &result.timing {
+        let embed = skips_embeddings.then_some("skipped");
         println!("  Phases:        {}", timing.phase_line(embed));
         println!();
         println!("{}", timing.format_report());
     }
-
-    // Get current git commit for cache tracking
-    let analyzed_commit = cache::get_head_commit(&abs_path).ok();
-
-    // Record this analysis for drift comparisons (detect_architecture_drift).
-    let snapshot = myceliums_core::build_snapshot(&repo_id, &symbols, &relationships);
-    if let Err(e) =
-        myceliums_core::record_snapshot(&data_dir(), &snapshot, analyzed_commit.as_deref())
-    {
-        eprintln!("Warning: failed to save snapshot: {}", e);
-    }
-
-    // Update registry
-    let mut registry = RepoRegistry::load(&registry_path())?;
-    registry.register(RepoInfo {
-        id: repo_id.clone(),
-        name: repo_name,
-        path: abs_path.to_string_lossy().to_string(),
-        analyzed_at: chrono::Utc::now().to_rfc3339(),
-        symbol_count: result.symbol_count as u32,
-        file_count: result.file_count as u32,
-        analyzed_commit,
-        vector_geometry_version: myceliums_storage::schema::VECTOR_GEOMETRY_VERSION,
-        classification_version: myceliums_storage::schema::SYMBOL_CLASSIFICATION_VERSION,
-        call_record_version: myceliums_storage::schema::CALL_RECORD_VERSION,
-    });
-    registry.save()?;
-
     println!();
-    println!("Repository ID: {}", repo_id);
-
-    // Strict mode (CI): a partial index is a build failure, not a warning.
-    if embedding_policy.is_strict() && result.has_embedding_failures() {
-        anyhow::bail!(
-            "strict-embeddings: {} of {} symbols failed to embed; the index is \
-             partial and would silently degrade search",
-            result.embedding_failures,
-            result.symbols_total
-        );
-    }
-    Ok(())
+    println!("Repository ID: {}", built.info.id);
 }
 
 /// Fail when a cached index is not fully embedded.
@@ -609,180 +552,97 @@ pub(crate) async fn cmd_analyze_for_session(
     .await
 }
 
-/// What `--watch` does with one batch of file events.
-#[derive(Debug, PartialEq, Eq)]
-enum WatchPlan {
-    /// Re-analyze everything: a changed or removed path decides what is
-    /// indexed or what imports bind.
-    Full,
-    /// Re-index these changed files incrementally.
-    Changed(Vec<PathBuf>),
-    /// Drop these removed files' rows.
-    Removed(Vec<PathBuf>),
-}
-
-/// The plan for `event`. A change *or removal* of `.myceliums.toml`, a
-/// `package.json`, a tsconfig or another file that decides what JS/TS
-/// imports bind needs a full analysis (#169): incremental re-indexing reads
-/// source files only, and a removal only drops the file's own rows, so the
-/// edges through those imports would stay as they were.
-async fn plan_watch_event(
-    analyzer: &Analyzer,
-    event: myceliums_core::watch::WatchEvent,
-) -> WatchPlan {
-    use myceliums_core::watch::WatchEvent;
-    let (paths, removed) = match event {
-        WatchEvent::FilesChanged(paths) => (paths, false),
-        WatchEvent::FilesRemoved(paths) => (paths, true),
-    };
-    if analyzer.needs_full_analysis(&paths).await {
-        WatchPlan::Full
-    } else if removed {
-        WatchPlan::Removed(paths)
-    } else {
-        WatchPlan::Changed(paths)
-    }
-}
-
-/// The project's `.myceliums.toml`, when there is a readable one.
-fn watched_config(abs_path: &Path) -> Option<ProjectConfig> {
-    let config_path = abs_path.join(config::CONFIG_FILENAME);
-    config_path
-        .exists()
-        .then(|| ProjectConfig::load(&config_path).ok())
-        .flatten()
-}
-
-pub(crate) async fn cmd_watch(
-    path: &Path,
-    skip_embeddings: bool,
-    skip_communities: bool,
-    scip: &[PathBuf],
-) -> Result<()> {
-    use myceliums_core::watch::start_watching;
-
-    let abs_path = std::fs::canonicalize(path)
+/// `myc analyze --watch`: brings the index up to date whenever a file it is
+/// made from changes, the way it was built. For what asks no questions, like
+/// the dashboard, and for projects whose analysis takes too long to run before
+/// an answer (#184).
+pub(crate) async fn cmd_watch(path: &Path, skip_embeddings: bool) -> Result<()> {
+    let project = std::fs::canonicalize(path)
         .with_context(|| format!("Path does not exist: {}", path.display()))?;
-    let repo_id = analyzer::repo_id_from_path(&abs_path);
-    RepoRegistry::validate_repo_id(&repo_id)?;
-    let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
-
-    // Reloaded after every full analysis: `.myceliums.toml` may have changed.
-    let mut project_config = watched_config(&abs_path);
-
+    let (mut events, _debouncer) = myceliums_core::watch::start_watching(&project)?;
     println!(
         "Watching {} for changes (Ctrl+C to stop)...",
-        abs_path.display()
+        project.display()
     );
-
-    let (mut rx, _debouncer) = start_watching(&abs_path)?;
-
-    while let Some(event) = rx.recv().await {
-        let store = Store::open(&db_path, &repo_id).await?;
-        let a = if let Some(ref cfg) = project_config {
-            Analyzer::with_config(store, abs_path.clone(), cfg.clone())
-        } else {
-            Analyzer::new(store, abs_path.clone())
+    // First whatever changed while nobody watched: since the analysis began.
+    loop {
+        if let Err(e) = update_index(&project, skip_embeddings).await {
+            eprintln!("    Error during re-analysis: {e:#}");
         }
-        .set_skip_embeddings(skip_embeddings);
-        let relative = |paths: &[PathBuf]| -> String {
-            paths
-                .iter()
-                .filter_map(|p| p.strip_prefix(&abs_path).ok())
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-
-        match plan_watch_event(&a, event).await {
-            WatchPlan::Full => {
-                drop(a);
-                println!(
-                    "  A file that decides what is indexed or what names refer to changed: full re-analysis"
-                );
-                let policy = EmbeddingPolicy::from_flags(skip_embeddings, false);
-                if let Err(e) =
-                    cmd_analyze(&abs_path, true, 0, policy, skip_communities, scip).await
-                {
-                    eprintln!("    Error during full re-analysis: {e}");
-                }
-                project_config = watched_config(&abs_path);
-            }
-            WatchPlan::Changed(paths) => {
-                println!(
-                    "  Re-indexing {} changed file(s): {}",
-                    paths.len(),
-                    relative(&paths)
-                );
-                match a.analyze_files(&paths).await {
-                    Ok(result) => {
-                        println!(
-                            "    Updated: {} symbols, {} files, {} relationships",
-                            result.symbol_count, result.file_count, result.relationship_count
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("    Error during incremental analysis: {}", e);
-                    }
-                }
-            }
-            WatchPlan::Removed(paths) => {
-                println!(
-                    "  Removing {} deleted file(s): {}",
-                    paths.len(),
-                    relative(&paths)
-                );
-                for p in &paths {
-                    if let Err(e) = a.handle_file_deleted(p).await {
-                        eprintln!("    Error removing file data: {}", e);
-                    }
-                }
-            }
+        if events.recv().await.is_none() {
+            return Ok(());
         }
+        // The analysis sees whatever else has changed by now, too.
+        while events.try_recv().is_ok() {}
     }
+}
 
+/// Analyzes `project` again if a file its index is made from changed.
+async fn update_index(project: &Path, skip_embeddings: bool) -> Result<()> {
+    let repo_id = analyzer::repo_id_from_path(project);
+    let mut waited = false;
+    let (info, lock) = loop {
+        let registry = RepoRegistry::load(&registry_path())?;
+        let info = registry.require(&repo_id)?.clone();
+        let changed = changed_files(&info).await?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        match AnalysisLock::acquire(&data_dir(), &repo_id)? {
+            LockOutcome::Acquired(lock) => {
+                println!(
+                    "  {} changed file(s): {}",
+                    changed.len(),
+                    changed.join(", ")
+                );
+                break (info, lock);
+            }
+            // A question to `myc` or to the MCP server started it. It may have
+            // seen these changes, or not.
+            LockOutcome::AlreadyRunning { pid } => {
+                if !std::mem::replace(&mut waited, true) {
+                    println!("  Waiting for process {pid}, which analyzes the project already");
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    let mut build = IndexBuild::again(&data_dir(), &info).await?;
+    if skip_embeddings {
+        build = build.embed_later();
+    }
+    let started = Instant::now();
+    let built = build.run(&lock).await?;
+    println!(
+        "    Updated in {:.1} s: {} symbols, {} files, {} relationships",
+        started.elapsed().as_secs_f64(),
+        built.analysis.symbol_count,
+        built.analysis.file_count,
+        built.analysis.relationship_count
+    );
     Ok(())
+}
+
+/// The files whose change the index `info` describes has not seen.
+async fn changed_files(info: &RepoInfo) -> Result<Vec<String>> {
+    let db_path = RepoRegistry::repo_db_path(&data_dir(), &info.id);
+    let store = Store::open_existing(&db_path, &info.id).await?;
+    let files = Arc::new(store.get_files().await?);
+    let changed = myceliums_core::freshness::changed_files(info, files, &store).await;
+    Ok(changed
+        .unwrap_or_default()
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// #169: in `--watch`, changing or deleting a file that decides what is
-    /// indexed or what imports bind re-analyzes everything; other changes
-    /// and deletions stay incremental.
-    #[tokio::test]
-    async fn watch_events_on_resolution_configs_need_a_full_analysis() {
-        use myceliums_core::watch::WatchEvent;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let store = Store::open(&dir.path().join("db"), "watch-test")
-            .await
-            .unwrap();
-        let analyzer = Analyzer::new(store, root.clone());
-        let at = |rel: &str| vec![root.join(rel)];
-        for (event, full) in [
-            (WatchEvent::FilesRemoved(at("package.json")), true),
-            (WatchEvent::FilesRemoved(at("apps/web/tsconfig.json")), true),
-            (WatchEvent::FilesRemoved(at(config::CONFIG_FILENAME)), true),
-            (WatchEvent::FilesChanged(at("tsconfig.base.json")), true),
-            (WatchEvent::FilesChanged(at(config::CONFIG_FILENAME)), true),
-            (WatchEvent::FilesRemoved(at("src/a.ts")), false),
-            (WatchEvent::FilesChanged(at("src/a.ts")), false),
-        ] {
-            let label = format!("{event:?}");
-            let plan = plan_watch_event(&analyzer, event).await;
-            assert_eq!(plan == WatchPlan::Full, full, "{label}: {plan:?}");
-        }
-        assert_eq!(
-            plan_watch_event(&analyzer, WatchEvent::FilesRemoved(at("src/a.ts"))).await,
-            WatchPlan::Removed(at("src/a.ts"))
-        );
-    }
     use crate::cli::{Cli, Commands};
     use clap::Parser;
-    use myceliums_storage::Store;
+    use myceliums_core::CommunityPlan;
     use tempfile::TempDir;
 
     /// A run that embeds from scratch says so — model, longer first index,
@@ -804,12 +664,13 @@ mod tests {
     }
 
     /// An index embedded with another model or template than the project
-    /// now configures is re-analyzed instead of reused (#157); the same
-    /// embedder, a skipped embedding run and an index without an embedder
-    /// record are left to the freshness check.
+    /// now configures is re-analyzed instead of reused (#157), as is one some
+    /// of whose symbols still wait for their vector (#184); the same embedder
+    /// and an index without an embedder record are left to the freshness
+    /// check.
     #[tokio::test]
-    async fn an_embedder_change_needs_a_re_analysis() {
-        use myceliums_core::IndexEmbeddingMeta;
+    async fn outdated_vectors_need_a_re_analysis() {
+        use myceliums_core::{EmbeddingStats, IndexEmbeddingMeta};
         let root = TempDir::new().unwrap();
         let db = root.path().join("db");
         let store = Store::open(&db, "r").await.unwrap();
@@ -829,7 +690,7 @@ mod tests {
             }])
             .await
             .unwrap();
-        assert_eq!(embedder_change(root.path(), &db, "r", false).await, None);
+        assert_eq!(outdated_vectors(root.path(), &db, "r").await, None);
 
         let write_config = |model: &str| {
             std::fs::write(
@@ -850,10 +711,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(embedder_change(root.path(), &db, "r", false).await, None);
+        assert_eq!(outdated_vectors(root.path(), &db, "r").await, None);
 
         write_config("granite-embedding-small-english-r2");
-        let change = embedder_change(root.path(), &db, "r", false)
+        let change = outdated_vectors(root.path(), &db, "r")
             .await
             .expect("a model change needs a re-analysis");
         assert!(change.contains("multilingual-e5-small"), "{change}");
@@ -861,8 +722,22 @@ mod tests {
             change.contains("granite-embedding-small-english-r2"),
             "{change}"
         );
-        // A run that does not embed has nothing to redo.
-        assert_eq!(embedder_change(root.path(), &db, "r", true).await, None);
+
+        write_config("multilingual-e5-small");
+        for (embedded, failures, reason) in [
+            (7, 0, Some("3 symbols have no vector yet".to_string())),
+            // The model could not embed them: neither can the next run.
+            (7, 3, None),
+            (10, 0, None),
+        ] {
+            let stats = EmbeddingStats {
+                symbols_total: 10,
+                symbols_embedded: embedded,
+                embedding_failures: failures,
+            };
+            stats.record(&store).await.unwrap();
+            assert_eq!(outdated_vectors(root.path(), &db, "r").await, reason);
+        }
     }
 
     #[test]

@@ -32,14 +32,36 @@ impl RepoRegistry {
         }
     }
 
+    /// Applies `change` to the registry at `path` and stores the result. No
+    /// other process changes the registry meanwhile: two analyses that end at
+    /// the same time both stay registered.
+    pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Released when the file is closed, also by a process that dies.
+        let lock = std::fs::File::create(path.with_extension("lock"))?;
+        fs4::FileExt::lock_exclusive(&lock)?;
+        let mut registry = Self::load(path)?;
+        let result = change(&mut registry);
+        registry.save()?;
+        Ok(result)
+    }
+
     /// Persists the registry to its backing JSON file, creating parent
-    /// directories as needed.
+    /// directories as needed. A reader sees the file of before or this one,
+    /// never a part of it. To change a registry other processes use as well:
+    /// [`RepoRegistry::update`].
     pub fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(&self)?;
-        std::fs::write(&self.path, content)?;
+        let complete = self
+            .path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&complete, content)?;
+        std::fs::rename(&complete, &self.path)?;
         Ok(())
     }
 
@@ -282,6 +304,28 @@ mod tests {
             });
         }
         registry
+    }
+
+    /// Analyses that end at the same time all stay registered, and whoever
+    /// reads meanwhile finds a complete file.
+    #[test]
+    fn updates_at_the_same_time_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("home/repos.json");
+        let entry = |id: String| registry_with(&[&id]).remove(&id).unwrap();
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let (path, entry) = (&path, &entry);
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        let info = entry(format!("p{writer}-{i}"));
+                        RepoRegistry::update(path, |registry| registry.register(info)).unwrap();
+                        assert!(!RepoRegistry::load(path).unwrap().repos.is_empty());
+                    }
+                });
+            }
+        });
+        assert_eq!(RepoRegistry::load(&path).unwrap().repos.len(), 80);
     }
 
     #[test]

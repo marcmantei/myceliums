@@ -25,6 +25,8 @@ pub enum AnalysisPhase {
     DetectingCommunities,
     /// Tracing execution flows / processes.
     TracingProcesses,
+    /// The new index is complete and takes the place of the previous one.
+    ReplacingIndex,
     /// Generating vector embeddings for semantic search.
     GeneratingEmbeddings {
         /// Texts embedded so far: symbols, plus the body chunks of long

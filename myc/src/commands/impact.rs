@@ -1,5 +1,6 @@
 //! `myc impact`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::{Context, Result};
 use myceliums_core::{detect_impact, run_git_diff};
@@ -10,7 +11,7 @@ pub(crate) async fn cmd_impact(
     diff: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let (_, repo_info) = resolve_repo_or_latest(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo_or_latest(repo).await?).await?;
     let service = graph_service();
     let graph = service.graph(&repo_info.id).await?;
 

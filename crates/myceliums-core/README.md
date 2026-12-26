@@ -69,7 +69,10 @@ myceliums-core = { version = "0.2", default-features = false }
 | `impact`       | Git-diff-driven impact analysis                     |
 | `process`      | Trace execution paths through the call graph        |
 | `rename`       | Plan symbol renames across the codebase             |
-| `cache`        | Incremental analysis cache via git HEAD             |
+| `index_build`  | Builds an index and puts it in place                |
+| `freshness`    | Which files changed since the analysis              |
+| `refresh`      | What an index needs before a question is answered   |
+| `cache`        | Whether an index can be used as it is               |
 | `config`       | Per-project `.mycelium.toml` configuration          |
 | `error`        | Structured error types (`MyceliumError`)            |
 

@@ -306,7 +306,7 @@ mod tests {
             version: myceliums_storage::schema::CALL_RECORD_VERSION,
             ..Default::default()
         };
-        stale.forget_files(["src/a.ts"], []);
+        stale.forget_files(["src/a.ts"]);
         let mut gaps = Gaps::default();
         gaps.unlinked_out_of(Some(&stale), [&a]);
         assert!(!gaps.record_missing);

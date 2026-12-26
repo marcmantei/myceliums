@@ -50,7 +50,7 @@ pub(crate) async fn cmd_list(json: bool) -> Result<()> {
 }
 
 pub(crate) async fn cmd_delete(repo: &str) -> Result<()> {
-    let mut registry = RepoRegistry::load(&registry_path())?;
+    let registry = RepoRegistry::load(&registry_path())?;
 
     let repo_id = lookup_repo_id(&registry, repo)?;
 
@@ -65,15 +65,9 @@ pub(crate) async fn cmd_delete(repo: &str) -> Result<()> {
         ),
     };
 
-    let info = registry.remove(&repo_id).unwrap();
-    registry.save()?;
-
-    // The index directory, or the link to its generation with the
-    // generation (#175).
-    let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
-    myceliums_core::remove_index(&db_path)?;
-
-    println!("Deleted: {} ({})", info.name, repo_id);
+    let deleted = myceliums_core::delete_index(&data_dir(), &repo_id)?;
+    let name = deleted.map_or(repo_id.clone(), |info| info.name);
+    println!("Deleted: {name} ({repo_id})");
     Ok(())
 }
 

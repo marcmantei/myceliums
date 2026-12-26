@@ -1,5 +1,6 @@
 //! `myc path`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::Result;
 
@@ -9,7 +10,9 @@ pub(crate) async fn cmd_path(
     repo: Option<&str>,
     max_depth: u32,
 ) -> Result<()> {
-    let (repo_id, _info) = resolve_repo_or_latest(repo)?;
+    let repo_id = refreshed_or_warned(resolve_repo_or_latest(repo).await?)
+        .await?
+        .id;
     let service = graph_service();
     let graph = service.graph(&repo_id).await?;
 

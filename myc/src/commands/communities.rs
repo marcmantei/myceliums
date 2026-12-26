@@ -1,10 +1,11 @@
 //! `myc communities`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo};
 use anyhow::Result;
 
 pub(crate) async fn cmd_communities(repo: &str) -> Result<()> {
-    let (_, repo_info) = resolve_repo(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo(repo)?.1).await?;
     let service = graph_service();
     let graph = service.graph(&repo_info.id).await?;
 
