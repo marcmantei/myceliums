@@ -147,7 +147,7 @@ pub fn paired_ratio_bootstrap(
     }
     let ratio = |items: &mut dyn Iterator<Item = (f64, f64)>| {
         let (num, den) = items.fold((0.0, 0.0), |(n, d), (a, b)| (n + a, d + b));
-        (den > 0.0).then(|| num / den)
+        (den > 0.0).then_some(num / den)
     };
     let (Some(t), Some(c)) = (
         ratio(&mut treatment.iter().copied()),
