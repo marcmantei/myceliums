@@ -52,6 +52,15 @@ public class Service {
 }
 "#;
 
+/// Its `open` comes after `Store.open` in the index and no document names it.
+const ZONE: &str = r#"package org.acme;
+
+public class Zone {
+    public void open() {
+    }
+}
+"#;
+
 const GUIDE: &str = "= Guide\n\n== Opening\n\nCall `Store#open` once.\n\n== Caching\n\nA `Store` reads a `Cache`.\n\n== Eviction\n\nThen `evict()` it.\n";
 
 const README: &str = "# Readme\n\n## Usage\n\nUse `Store.open()`.\n\n## Notes\n\n`Store#open(Cache)` again.\n\n## More\n\n`org.acme.Store#open`.\n\n## Evict\n\nA section titled like the methods.\n";
@@ -128,6 +137,7 @@ async fn impact_and_callers_name_the_docs_that_mention_a_symbol() {
     std::fs::write(src.join("Store.java"), STORE).unwrap();
     std::fs::write(src.join("Cache.java"), CACHE).unwrap();
     std::fs::write(src.join("Service.java"), SERVICE).unwrap();
+    std::fs::write(src.join("Zone.java"), ZONE).unwrap();
     std::fs::write(project.join("docs/guide.adoc"), GUIDE).unwrap();
     std::fs::write(project.join("README.md"), README).unwrap();
     git(&project, &["init", "-q"]);
@@ -216,6 +226,19 @@ async fn impact_and_callers_name_the_docs_that_mention_a_symbol() {
         "src/main/java/org/acme/Service.java",
     ] {
         assert!(all.contains(place), "{place} missing from {all}");
+    }
+
+    // ── words instead of a handle: the search's symbols ─────────────────
+    // `open` alone could be two methods, so it is searched for; the hits
+    // stand for the first symbol of their name, which the docs mention.
+    let searched = call(
+        &client,
+        "query_knowledge",
+        json!({"repo_id": repo, "query": "open", "limit": 50}),
+    )
+    .await;
+    for place in ["README.md", "docs/guide.adoc"] {
+        assert!(searched.contains(place), "{place} missing from {searched}");
     }
 
     // ── impact_of_change on a file ───────────────────────────────────────

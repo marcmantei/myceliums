@@ -192,13 +192,25 @@ mod tests {
         assert!(words("  .,;  ").next().is_none());
     }
 
-    /// The splitter before [`words`]: one `String` per word and per token.
+    /// The splitter before [`words`], with its own copy of the rules: one
+    /// `String` per word and per token.
     fn tokenize_by_copying(text: &str) -> Vec<String> {
+        fn splits(prev: char, cur: char, next: Option<char>) -> bool {
+            if prev.is_numeric() != cur.is_numeric() {
+                return true;
+            }
+            if cur.is_numeric() {
+                return false;
+            }
+            let (prev_upper, cur_upper) = (prev.is_uppercase(), cur.is_uppercase());
+            (!prev_upper && cur_upper)
+                || (prev_upper && cur_upper && matches!(next, Some(n) if n.is_lowercase()))
+        }
         fn split(word: &str, out: &mut Vec<String>) {
             let chars: Vec<char> = word.chars().collect();
             let mut start = 0;
             for i in 1..chars.len() {
-                if is_boundary(chars[i - 1], chars[i], || chars.get(i + 1).copied()) {
+                if splits(chars[i - 1], chars[i], chars.get(i + 1).copied()) {
                     out.push(chars[start..i].iter().collect::<String>().to_lowercase());
                     start = i;
                 }
@@ -226,7 +238,7 @@ mod tests {
         #[test]
         fn borrowed_words_are_the_copied_tokens(
             any in ".*",
-            code in "[a-zA-Z0-9_ .ßÄéΣςIiİıKⅣⓐª٣-]{0,60}",
+            code in "[a-zA-Z0-9_ .ßÄéΣςIiİı\u{212A}Ⅳⓐǅªⅳ٣-]{0,60}",
         ) {
             proptest::prop_assert_eq!(tokenize(&any), tokenize_by_copying(&any));
             proptest::prop_assert_eq!(tokenize(&code), tokenize_by_copying(&code));
