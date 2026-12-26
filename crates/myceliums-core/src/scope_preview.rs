@@ -7,6 +7,9 @@
 //! anything, sorts the files by language and [`FileRole`], and names the
 //! directories that are better left out. It only reads;
 //! [`crate::config::add_excludes`] writes the patterns.
+//!
+//! The one thing it cannot foresee is a file that the analysis gives up on
+//! while parsing it: a broken notebook or PDF, or one beyond the time budget.
 
 use crate::analyzer::discover_files;
 use crate::config::ProjectConfig;
@@ -276,8 +279,12 @@ fn is_below_tests(directory: &str) -> bool {
 fn role_of(path: &str, text: &str, vendored: &BTreeSet<String>) -> FileRole {
     if third_party_directory(path, vendored).is_some() {
         FileRole::ThirdParty
-    } else if fixture_directory(path).is_some() && !defines_fixtures(text) {
-        FileRole::Fixture
+    } else if fixture_directory(path).is_some() {
+        if defines_fixtures(text) {
+            FileRole::Test
+        } else {
+            FileRole::Fixture
+        }
     } else if is_generated(path, text) {
         FileRole::Generated
     } else if is_test_path(path) {
@@ -492,14 +499,22 @@ mod tests {
             language: SourceLanguage::Python,
             role: role_of(path, text, &vendored),
         };
-        let setup = file(
-            "tests/fixtures/users.py",
-            "import pytest\n@pytest.fixture\n",
-        );
-        assert_eq!(setup.role, FileRole::Test);
-        let data = file("tests/fixtures/broken.py", "def (");
-        assert_eq!(data.role, FileRole::Fixture);
-        assert!(exclusions(&[setup, data], &BTreeSet::new(), &vendored).is_empty());
+        for (setup, text) in [
+            (
+                "tests/fixtures/users.py",
+                "import pytest\n@pytest.fixture\n",
+            ),
+            (
+                "fixtures/index.ts",
+                "export const test = base.test.extend({});",
+            ),
+        ] {
+            let setup = file(setup, text);
+            assert_eq!(setup.role, FileRole::Test);
+            let data = file(&setup.path.replace(".", "/broken."), "def (");
+            assert_eq!(data.role, FileRole::Fixture);
+            assert!(exclusions(&[setup, data], &BTreeSet::new(), &vendored).is_empty());
+        }
     }
 
     #[test]

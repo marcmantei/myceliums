@@ -400,34 +400,49 @@ pub fn add_excludes(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
     if added.is_empty() {
         return Ok(added);
     }
-    // One pattern per line, unless the file already lists them in one line.
-    let in_one_line = exclude
-        .get(0)
-        .is_some_and(|first| !starts_a_line(first.decor()));
-    for pattern in &added {
-        let mut value = toml_edit::Value::from(pattern.as_str());
-        if in_one_line {
-            value.decor_mut().set_prefix(" ");
-        } else {
-            value.decor_mut().set_prefix("\n    ");
-        }
-        exclude.push_formatted(value);
-    }
-    if !in_one_line && known.is_empty() {
-        exclude.set_trailing_comma(true);
-        exclude.set_trailing("\n");
-    }
+    append(exclude, &added);
     std::fs::write(&path, document.to_string())
         .with_context(|| format!("Failed to write config file: {}", path.display()))?;
     Ok(added)
 }
 
-/// Whether the TOML value with `decor` is the first on its line.
-fn starts_a_line(decor: &toml_edit::Decor) -> bool {
-    decor
-        .prefix()
-        .and_then(|prefix| prefix.as_str())
-        .is_some_and(|prefix| prefix.contains('\n'))
+/// Appends `patterns` to `list`: one per line, unless the file has the list in
+/// one line. Comments stay behind the pattern they are written behind.
+fn append(list: &mut toml_edit::Array, patterns: &[String]) {
+    let text = |raw: Option<&toml_edit::RawString>| {
+        raw.and_then(|raw| raw.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let in_one_line = !list.is_empty()
+        && !text(Some(list.trailing())).contains('\n')
+        && list.iter().all(|value| {
+            !text(value.decor().prefix()).contains('\n')
+                && !text(value.decor().suffix()).contains('\n')
+        });
+    // What is written between the last pattern and the closing bracket.
+    let mut rest = String::new();
+    if let Some(last) = list.len().checked_sub(1).and_then(|i| list.get_mut(i)) {
+        rest = text(last.decor().suffix());
+        last.decor_mut().set_suffix("");
+    }
+    rest += &text(Some(list.trailing()));
+
+    for (i, pattern) in patterns.iter().enumerate() {
+        let mut value = toml_edit::Value::from(pattern.as_str());
+        value.decor_mut().set_prefix(match (in_one_line, i) {
+            (true, _) => " ".to_string(),
+            (false, 0) => format!("{}\n    ", rest.trim_end()),
+            (false, _) => "\n    ".to_string(),
+        });
+        list.push_formatted(value);
+    }
+    if in_one_line {
+        list.set_trailing(rest);
+    } else {
+        list.set_trailing_comma(true);
+        list.set_trailing("\n");
+    }
 }
 
 /// The warnings [`ProjectConfig::load`] logs for settings that do nothing any
@@ -652,9 +667,33 @@ dim = 768
         assert_eq!(
             content,
             "# our settings\n[project]\nname = \"shop\" # the shop\n\n[analysis]\n\
-             exclude = [\n    \"legacy/**\",\n    \"coverage/**\", # not ours\n]\n\
+             exclude = [\n    \"legacy/**\", # not ours\n    \"coverage/**\",\n]\n\
              max_file_size_kb = 256\n"
         );
+    }
+
+    #[test]
+    fn a_list_keeps_its_comments_however_it_ends() {
+        for (list, expected) in [
+            (
+                "[\n    \"legacy/**\"\n]",
+                "[\n    \"legacy/**\",\n    \"coverage/**\",\n]",
+            ),
+            (
+                "[\n    \"legacy/**\" # not ours\n]",
+                "[\n    \"legacy/**\", # not ours\n    \"coverage/**\",\n]",
+            ),
+            (
+                "[\n    # add here\n]",
+                "[\n    # add here\n    \"coverage/**\",\n]",
+            ),
+            ("[]", "[\n    \"coverage/**\",\n]"),
+            ("[ \"legacy/**\" ]", "[ \"legacy/**\", \"coverage/**\" ]"),
+        ] {
+            let file = |list: &str| format!("[analysis]\nexclude = {list}\nuse_dsl = false\n");
+            let (_, content) = with_excludes(Some(&file(list)), &["coverage/**"]);
+            assert_eq!(content, file(expected));
+        }
     }
 
     #[test]

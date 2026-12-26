@@ -51,12 +51,21 @@ fn repository(data: &Path, root: &Path, name: &str, source: &str) -> PathBuf {
     dir
 }
 
+/// Where the index of the repository `name` lies.
+fn index_of(data: &Path, name: &str) -> PathBuf {
+    let registry = std::fs::read_to_string(data.join("repos.json")).unwrap();
+    let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
+    let repos = registry["repos"].as_object().unwrap();
+    let (id, _) = repos.iter().find(|(_, repo)| repo["name"] == name).unwrap();
+    data.join("data").join(id)
+}
+
 /// The repository names and the symbols of the hits, in order.
 fn hits(output: &str) -> Vec<(String, String)> {
     output
         .lines()
         .filter_map(|line| {
-            let mut words = line.trim().split_whitespace().skip(1);
+            let mut words = line.split_whitespace().skip(1);
             let (id, symbol) = (words.next()?, words.next()?);
             line.contains("[score:").then(|| {
                 let name = id.rsplit_once('-').unwrap().0;
@@ -138,4 +147,14 @@ fn a_search_over_all_repositories_names_the_repository_of_every_hit() {
         .as_str()
         .unwrap()
         .contains("searches by keywords"));
+
+    // The index of the main checkout is lost: its worktree answers.
+    std::fs::remove_dir_all(index_of(data, "shop")).unwrap();
+    let output = myc(data, root, &["search", "cookie", "--all-repos"]);
+    let mut found = hits(&output);
+    found.sort();
+    assert_eq!(
+        found,
+        [hit("blog", "readCookie"), hit("shop-next", "setCookie")]
+    );
 }

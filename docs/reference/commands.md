@@ -93,7 +93,7 @@ index is reported explicitly:
 
 ### `myc scope`
 
-Show which files an analysis would index, by language and role, and which directories are better left out. It applies the rules of the analysis without parsing anything, so the number of files is the one `myc analyze` ends up with, and it takes less than a second for 10,000 files. It only reads, unless `--write` is given.
+Show which files an analysis would index, by language and role, and which directories are better left out. It applies the rules of the analysis without parsing anything, so the number of files is the one `myc analyze` ends up with, and it takes less than a second for 10,000 files. It cannot foresee that the analysis gives up on a file while parsing it, like a broken notebook. It only reads, unless `--write` is given.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|

@@ -42,15 +42,16 @@ pub struct RepoHit {
 /// test code placed by `tests`, for the best `limit` matches. Every repository
 /// takes part with its best 200 symbols, or with `limit` if that is more.
 ///
-/// Of several checkouts of a project (worktrees, clones) one is searched, and
-/// repositories whose directory is gone are left out.
+/// Of several checkouts of a project (worktrees, clones) one is searched: the
+/// main one, or the next whose index can be read. Repositories whose directory
+/// is gone are left out.
 pub async fn search_repos(
     service: &GraphService,
     query: &str,
     limit: usize,
     tests: &TestPolicy,
 ) -> Result<ReposSearch> {
-    let repos = projects(&service.load_registry()?);
+    let projects = projects(&service.load_registry()?);
     let one_at_a_time = GraphService::with_limits(
         service.data_dir(),
         GraphCacheLimits {
@@ -60,32 +61,40 @@ pub async fn search_repos(
     );
     let mut found = ReposSearch::default();
     let mut ranking = PooledRanking::new(query, tests.depth_for(limit).max(MIN_DEPTH));
-    for (i, repo) in repos.iter().enumerate() {
-        let reader = if service.is_cached(&repo.id) {
-            service
-        } else {
-            &one_at_a_time
-        };
-        let symbols = match reader.graph(&repo.id).await {
-            Ok(graph) => graph.symbols().await,
-            Err(error) => Err(error),
-        };
-        match symbols {
-            Ok(symbols) => {
-                ranking.add(i, &symbols);
-                found.searched += 1;
-            }
-            Err(error) => {
-                tracing::warn!("Cannot search {}: {error}", repo.id);
-                found.unreadable.push(repo.id.clone());
+    let mut searched: Vec<RepoInfo> = Vec::new();
+    for checkouts in projects {
+        let mut unreadable = Vec::new();
+        for repo in checkouts {
+            let reader = if service.is_cached(&repo.id) {
+                service
+            } else {
+                &one_at_a_time
+            };
+            let symbols = match reader.graph(&repo.id).await {
+                Ok(graph) => graph.symbols().await,
+                Err(error) => Err(error),
+            };
+            match symbols {
+                Ok(symbols) => {
+                    ranking.add(searched.len(), &symbols);
+                    searched.push(repo);
+                    unreadable.clear();
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!("Cannot search {}: {error}", repo.id);
+                    unreadable.push(repo.id);
+                }
             }
         }
+        found.unreadable.extend(unreadable);
     }
+    found.searched = searched.len();
     let hits = ranking
         .ranked()
         .into_iter()
         .map(|(i, symbol, score)| RepoHit {
-            repo: repos[i].clone(),
+            repo: searched[i].clone(),
             symbol,
             score,
         })
@@ -94,17 +103,17 @@ pub async fn search_repos(
     Ok(found)
 }
 
-/// The repositories of `registry` that are there, one per project: the main
-/// checkout rather than a worktree, then the one analyzed last.
-fn projects(registry: &RepoRegistry) -> Vec<RepoInfo> {
-    struct Candidate<'a> {
-        info: &'a RepoInfo,
-        is_linked: bool,
+/// The repositories of `registry` that are there, by project. The checkouts of
+/// a project are in the order in which they are worth searching: the main one
+/// before worktrees, then the one analyzed last.
+fn projects(registry: &RepoRegistry) -> Vec<Vec<RepoInfo>> {
+    struct Project {
         /// Where the project is kept, and which part of it was analyzed.
         places: Vec<Place>,
         part: PathBuf,
+        checkouts: Vec<RepoInfo>,
     }
-    let mut candidates: Vec<Candidate> = registry
+    let mut found: Vec<(bool, Project)> = registry
         .list()
         .into_iter()
         .filter_map(|info| {
@@ -114,28 +123,30 @@ fn projects(registry: &RepoRegistry) -> Vec<RepoInfo> {
                 let part = path.strip_prefix(&checkout.top).ok()?;
                 Some(part.to_path_buf())
             });
-            Some(Candidate {
-                info,
-                is_linked: checkout.as_ref().is_some_and(|c| c.is_linked),
-                places: checkout.map(|c| c.places()).unwrap_or_default(),
-                part: part.unwrap_or_default(),
-            })
+            Some((
+                checkout.as_ref().is_some_and(|c| c.is_linked),
+                Project {
+                    places: checkout.map(|c| c.places()).unwrap_or_default(),
+                    part: part.unwrap_or_default(),
+                    checkouts: vec![info.clone()],
+                },
+            ))
         })
         .collect();
-    candidates.sort_by(|a, b| {
-        a.is_linked
-            .cmp(&b.is_linked)
-            .then_with(|| b.info.analyzed_at.cmp(&a.info.analyzed_at))
+    found.sort_by(|(a_linked, a), (b_linked, b)| {
+        a_linked
+            .cmp(b_linked)
+            .then_with(|| b.checkouts[0].analyzed_at.cmp(&a.checkouts[0].analyzed_at))
     });
-    let mut chosen: Vec<Candidate> = Vec::new();
-    for candidate in candidates {
-        let is_known = chosen.iter().any(|other| {
-            other.part == candidate.part
-                && candidate.places.iter().any(|p| other.places.contains(p))
+    let mut projects: Vec<Project> = Vec::new();
+    for (_, one) in found {
+        let known = projects.iter_mut().find(|project| {
+            project.part == one.part && one.places.iter().any(|p| project.places.contains(p))
         });
-        if !is_known {
-            chosen.push(candidate);
+        match known {
+            Some(project) => project.checkouts.extend(one.checkouts),
+            None => projects.push(one),
         }
     }
-    chosen.into_iter().map(|c| c.info.clone()).collect()
+    projects.into_iter().map(|p| p.checkouts).collect()
 }
