@@ -23,7 +23,7 @@ myc setup-claude --scope user     # user scope: every project, only for you
 |---|---|---|---|
 | MCP server `myceliums`, core tools loaded up front | `.mcp.json` (no `alwaysLoad`; the tools' `_meta`) | `claude mcp add-json -s user` (fallback: `~/.claude.json`), with `alwaysLoad` | `--no-always-load` (user scope) keeps the tools deferred |
 | SessionStart hook | `.claude/settings.json` | `~/.claude/settings.json` | – |
-| UserPromptSubmit prompt hook | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
+| UserPromptSubmit prompt hook, only with `--prompt-hook` | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
 | PostToolUse hook | `.claude/settings.json` | `~/.claude/settings.json` | – |
 | PreToolUse grep-redirect hook | `.claude/settings.json` | `~/.claude/settings.json` | `--no-redirect-hook` |
 | Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` | `--no-routing` |
@@ -114,7 +114,9 @@ Claude Code asks each user once to approve a project's MCP server.
   id, index freshness, the core tools) and shows you a status line such as
   `[myceliums] my-project ready | 312 files · 1,247 symbols`. Details in the
   [guide](../guides/agent-integration.md#sessionstart-hook).
-- **UserPromptSubmit** runs `myc hook-prompt` with every prompt. If the prompt
+- **UserPromptSubmit**, only with `--prompt-hook` (it
+  [saves steps, not cost](../guides/agent-integration.md#3-prompt-hook)), runs
+  `myc hook-prompt` with every prompt. If the prompt
   asks about code the index knows, the agent gets the source together with it:
   what `myc explore` answers, in under 10,000 characters. It adds nothing to
   any other prompt and never blocks one. See the
@@ -168,8 +170,7 @@ The SessionStart hook returns at once and re-indexes in the background (`myc ana
 
 ### "I want only the MCP server"
 
-Run `myc setup-claude --no-routing --no-prompt-hook --no-redirect-hook
---no-agent`, then remove the SessionStart and PostToolUse entries from
+Run `myc setup-claude --no-routing --no-redirect-hook --no-agent`, then remove the SessionStart and PostToolUse entries from
 `.claude/settings.json` if you do not want them either.
 
 ### "Hooks run twice"

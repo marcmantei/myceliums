@@ -379,8 +379,11 @@ pub(crate) enum Commands {
         /// Do not install the PreToolUse grep-redirect hook (removes an existing one)
         #[arg(long)]
         no_redirect_hook: bool,
-        /// Do not install the UserPromptSubmit hook that adds the source a
-        /// prompt asks about (removes an existing one)
+        /// Install the UserPromptSubmit hook that adds the source a prompt asks
+        /// about. Later runs keep it until --no-prompt-hook
+        #[arg(long, conflicts_with = "no_prompt_hook")]
+        prompt_hook: bool,
+        /// Remove the UserPromptSubmit hook that --prompt-hook installed
         #[arg(long)]
         no_prompt_hook: bool,
         /// Do not install the code-explorer subagent (removes an existing one)

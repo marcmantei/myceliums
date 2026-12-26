@@ -1072,22 +1072,23 @@ hybrid search. The sizes are those of the answer alone; the MCP tool takes 400
 characters of its limit for the lines around it.
 
 **Tuning.** The weights of the explorer were chosen on the dev split. The
-held-out split was run with the finished code, and once more after the fixes
-of a code review, which changed no weight.
+held-out split was run with the finished code, and again after the fixes of a
+code review and after those of #218 (which names a question holds), which
+changed no weight.
 
 | Split, answer | At least one label | Labels | All labels | Their lines | Characters, mean |
 |---|---:|---:|---:|---:|---:|
 | dev (96), `search_code`, 10 locations | 0.667 | 0.546 | 0.448 | – | 586 |
-| dev, `explore_code`, 8,000 | 0.875 | 0.723 | 0.594 | 0.591 | 6,569 |
-| dev, `explore_code`, 12,000 (default) | 0.906 | 0.773 | 0.635 | 0.656 | 9,199 |
-| dev, `explore_code`, 16,000 | 0.906 | 0.786 | 0.656 | 0.671 | 11,322 |
+| dev, `explore_code`, 8,000 | 0.875 | 0.723 | 0.594 | 0.592 | 6,537 |
+| dev, `explore_code`, 12,000 (default) | 0.917 | 0.776 | 0.635 | 0.660 | 9,148 |
+| dev, `explore_code`, 16,000 | 0.917 | 0.789 | 0.656 | 0.675 | 11,276 |
 | **held-out (72)**, `search_code`, 10 locations | 0.764 | 0.635 | 0.528 | – | 589 |
-| held-out, `explore_code`, 8,000 | 0.833 | 0.695 | 0.583 | 0.601 | 6,627 |
-| **held-out, `explore_code`, 12,000 (default)** | 0.861 | 0.734 | 0.611 | 0.643 | 9,320 |
-| held-out, `explore_code`, 16,000 | 0.889 | 0.793 | 0.694 | 0.688 | 11,436 |
+| held-out, `explore_code`, 8,000 | 0.833 | 0.695 | 0.583 | 0.603 | 6,635 |
+| **held-out, `explore_code`, 12,000 (default)** | 0.861 | 0.734 | 0.611 | 0.643 | 9,321 |
+| held-out, `explore_code`, 16,000 | 0.889 | 0.793 | 0.694 | 0.688 | 11,437 |
 
 With embeddings, measured before those fixes, which moved no share in the table
-above by more than 0.003:
+above by more than 0.011:
 
 | Split, answer | At least one label | Labels | All labels | Their lines | Characters, mean |
 |---|---:|---:|---:|---:|---:|

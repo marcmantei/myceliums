@@ -132,7 +132,7 @@ hard, and what `myc setup-claude` installs for each.
 |---|---|---|---|---|
 | 1. Instructions | Routing rules in `.claude/rules/myceliums.md` / AGENTS.md (CLAUDE.md when measured): structural questions (callers, impact, flows) go to myceliums, grep stays for literals, config and logs | together with layer 3 (variant C): myceliums used in 100 % of sessions instead of 80 %, first call a graph query; not measured alone | +348 tokens per request | `myc setup-claude`, `myc setup-codex` |
 | 2. Tool surface | 10 task-named core tools (9 when measured, without `explore_code`), loaded up front instead of deferred; the others opt-in by group | variant A: myceliums used in 80 % of sessions (pilot with 54 deferred tools: 0 %; not a controlled comparison) | the schemas are in every request (A's first prompt: 10,162 tokens) | `myc mcp` default; `myc setup-claude` (`alwaysLoad`) |
-| 3. Hooks | A PreToolUse hook spots a grep for a known symbol and adds the matching `myc` call to the agent's context | ran on 175 Grep calls in C, hint added to 120 (69 %); the SessionStart status line was then a `systemMessage` the model did not see. Since #152 it adds a context line: in #153 it reached the model in 11 of 11 C sessions, and the grep hook added a hint to 14 of 17 Grep calls; in #163 (with Bash) the context line reached 90 of 90 C sessions and the hook added a hint to 205 of 341 Grep or Bash `grep` calls, but the agent never ran the suggested `myc` command; in the #171 re-run: 60 of 60 sessions, hints on 172 of 266 calls, again no `myc` run from Bash | a few ms per Grep (400 ms cap) | `myc setup-claude` |
+| 3. Hooks | A PreToolUse hook spots a grep for a known symbol and adds the matching `myc` call to the agent's context. On request, a UserPromptSubmit hook adds the source a prompt asks about | ran on 175 Grep calls in C, hint added to 120 (69 %); the SessionStart status line was then a `systemMessage` the model did not see. Since #152 it adds a context line: in #153 it reached the model in 11 of 11 C sessions, and the grep hook added a hint to 14 of 17 Grep calls; in #163 (with Bash) the context line reached 90 of 90 C sessions and the hook added a hint to 205 of 341 Grep or Bash `grep` calls, but the agent never ran the suggested `myc` command; in the #171 re-run: 60 of 60 sessions, hints on 172 of 266 calls, again no `myc` run from Bash. The prompt hook (#218): half the tool calls, 31 % fewer input tokens, the same cost | a few ms per Grep (400 ms cap) | `myc setup-claude` |
 | 4. Subagent | A `code-explorer` agent with only the myceliums tools, Read and ToolSearch; the main agent delegates structural questions | never called (0 of 38 sessions): with the tools in the main context the agent queries them itself | about 1,860 tokens per request more than C (Agent tool and its agent list) | `myc setup-claude` |
 | 5. Custom harness | Your own agent loop prefetches a context pack (`myc context --json`) and injects it before the model call | not measured | you maintain it | [`examples/agent-sdk-prefetch/`](../../examples/agent-sdk-prefetch/) |
 
@@ -184,11 +184,12 @@ What each layer writes:
 | PostToolUse hook: format myceliums tool results | `.claude/settings.json` | `~/.claude/settings.json` | – |
 | 1. Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` | `--no-routing` |
 | 3. Grep redirect hook (PreToolUse) | `.claude/settings.json` | `~/.claude/settings.json` | `--no-redirect-hook` |
-| 3. Prompt hook (UserPromptSubmit): the source a prompt asks about | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
+| 3. Prompt hook (UserPromptSubmit): the source a prompt asks about; **only with `--prompt-hook`** | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
 | 4. `code-explorer` subagent | `.claude/agents/code-explorer.md` | `~/.claude/agents/code-explorer.md` | `--no-agent` |
 
 - **Re-running** is safe: every file ends up as if installed once, and an
-  opt-out flag removes a layer that an earlier run installed.
+  opt-out flag removes a layer that an earlier run installed. The prompt hook
+  stays as it is until `--prompt-hook` or `--no-prompt-hook`.
 - **Uninstall** with `myc setup-claude --uninstall` (add `--scope user` for
   the user install). It removes the `myceliums` MCP entry, the hook handlers
   that run `myc session`, `myc hook-prompt`, `myc format-hook` or
@@ -434,7 +435,8 @@ follow the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
 
 ### 3. Prompt hook
 
-`myc hook-prompt` runs with every prompt (Claude Code's `UserPromptSubmit`
+`myc setup-claude --prompt-hook` installs a hook that saves the agent the first
+search. `myc hook-prompt` runs with every prompt (Claude Code's `UserPromptSubmit`
 event), before the model sees it. When the prompt asks about code that the
 project's index has, the agent gets what
 [`myc explore`](../reference/commands.md#myc-explore) answers together with it:
@@ -442,6 +444,16 @@ the source of the functions involved, as it is on disk, the calls between them
 and what else depends on them. So it starts with the code instead of a search
 for it. The text stays below 10,000 characters; Claude Code would move a longer
 one into a file.
+
+**It saves steps, not cost**, so it is installed only on request. In a
+[measurement registered beforehand](../../evals/agent/README.md#questions-about-code-and-the-prompt-hook-218),
+with Sonnet 5.6 on four small repositories, the hook answered 8 of 25 questions
+with source. On these the agent needed half the tool calls (0.52×), 31 % fewer
+input tokens and 11 % less time than without the hook, and named 100 % of the
+right places instead of 95 %. The cost stayed the same (1.03×, 95 % interval
+0.89 to 1.23): the saved steps mostly read from the prompt cache, which is
+cheap, while the added source is new to it. The rule asked for at most 1.00× to
+install the hook by default.
 
 The index decides, not the tone of the prompt. A prompt gets source when
 

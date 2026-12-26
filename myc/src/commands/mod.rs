@@ -106,6 +106,7 @@ mod tests {
             scope,
             no_routing,
             no_redirect_hook,
+            prompt_hook,
             no_prompt_hook,
             no_agent,
             uninstall,
@@ -115,7 +116,10 @@ mod tests {
             panic!("setup-claude");
         };
         assert_eq!(scope, super::setup_claude::Scope::Project);
-        assert!(!(no_routing || no_redirect_hook || no_prompt_hook || no_agent || uninstall));
+        assert!(!(no_routing || no_redirect_hook || no_agent || uninstall));
+        // Neither installed nor removed: it is there only on request (#218).
+        assert!(!(prompt_hook || no_prompt_hook));
+        assert!(parse(&["myc", "setup-claude", "--prompt-hook", "--no-prompt-hook"]).is_err());
         assert!(matches!(
             parse(&["myc", "setup-claude", "--scope", "user", "--no-agent"]).unwrap(),
             Commands::SetupClaude {

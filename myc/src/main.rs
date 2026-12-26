@@ -313,6 +313,7 @@ async fn run(cli: Cli) -> Result<()> {
             project,
             no_routing,
             no_redirect_hook,
+            prompt_hook,
             no_prompt_hook,
             no_agent,
             no_always_load,
@@ -321,7 +322,10 @@ async fn run(cli: Cli) -> Result<()> {
             let layers = commands::setup_claude::Layers {
                 routing: !no_routing,
                 redirect_hook: !no_redirect_hook,
-                prompt_hook: !no_prompt_hook,
+                prompt_hook: commands::setup_claude::PromptHook::from_flags(
+                    prompt_hook,
+                    no_prompt_hook,
+                ),
                 agent: !no_agent,
                 tool_loading: commands::setup_claude::ToolLoading::for_config(no_always_load),
             };

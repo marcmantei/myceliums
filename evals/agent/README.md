@@ -2389,6 +2389,38 @@ python3 evals/agent/agent_eval.py run --label 2026-12-26-questions --plan evals/
     --concurrency 3 --max-sessions 90 --max-cost 10 --myc $MYC      # with --mock-api first: the same sessions without a model
 ```
 
+**Result** ([report](results/2026-12-26-questions/REPORT.md)): all 74 sessions
+ended with an answer, for $3.38 by the CLI's estimate.
+
+| Mean per question | `none` | `C` | ratio or difference [95 %] | `C-no-prompt-hook` | `C`, same 8 | ratio or difference [95 %] |
+|---|---:|---:|---:|---:|---:|---:|
+| Labelled symbols named | 88 % | 96 % | +8 points [+1, +18] | 95 % | 100 % | +5 points [0, +12] |
+| Cost | $0.047 | $0.054 | 1.13× [1.01, 1.32] | $0.035 | $0.036 | 1.03× [0.89, 1.23] |
+| Input tokens | 44,278 | 55,278 | 1.25× [1.07, 1.43] | 38,974 | 26,937 | 0.69× [0.58, 0.83] |
+| Tool calls | 3.5 | 2.2 | 0.64× [0.51, 0.75] | 1.9 | 1.0 | 0.52× [0.28, 0.76] |
+| Wall time | 12.1 s | 15.4 s | 1.28× [1.09, 1.52] | 13.9 s | 12.3 s | 0.89× [0.76, 0.97] |
+
+1. *The setup* **costs more**: 13 %, for answers that name more of the right
+   places.
+2. *The hook* is installed **only on request** (`myc setup-claude
+   --prompt-hook`): its cost ratio of 1.03 is above the limit of 1.00.
+
+Where the money goes: a session with myceliums starts with 4,237 more tokens
+(tool definitions, instructions, routing block), which every model call reads
+again; `none` needs only 3.4 calls for such a question, so there is little to
+save. The hook saves 13,000 tokens that would have been read from the prompt
+cache, at a tenth of the input price (0.26 cents), and adds 900 that are written
+to it, at twice the input price (0.37 cents). Slightly shorter answers make up
+for the difference (0.12 cents).
+
+What this does not say: anything about large repositories, where a search finds
+less and reads more, about long sessions, or about other models. These four
+repositories are small and well known to the model, 25 questions are few, and
+the prompts are short questions, not work on code.
+
+Since then `C` of a newer `myc` goes without the hook, as `C-no-prompt-hook`
+does here. To repeat this run, take the `myc` of the measured commit.
+
 ## Replaying myceliums calls (#181)
 
 `agent_eval.py replay` measures a change to myceliums' answer format or tool
