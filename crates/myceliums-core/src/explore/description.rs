@@ -22,33 +22,48 @@ const IN_PATH: f64 = 0.5;
 /// A doc comment is read this far.
 const DOC_CHARS: usize = 600;
 
-/// The share of `question` that each symbol's own description says, from 0
-/// to 1: a word that few symbols mention counts more. 0 for anything but
-/// functions and types.
-pub(super) fn described(symbols: &[CodeSymbol], question: &Question) -> Vec<f64> {
+/// How much of a question the symbols of an index say.
+pub(super) struct Described {
+    /// The share of the question that each symbol's own description says,
+    /// from 0 to 1: a word that few symbols mention counts more. 0 for
+    /// anything but functions and types.
+    pub(super) shares: Vec<f64>,
+    /// What saying all of it counts: the rarity of its words, added up.
+    pub(super) whole: f64,
+    /// The functions and types of the index.
+    pub(super) candidates: usize,
+}
+
+pub(super) fn described(symbols: &[CodeSymbol], question: &Question) -> Described {
     let words = question.terms.len();
     let mentions = search_threads::map_init(symbols, PathMentions::default, |path, symbol| {
         is_navigable(&symbol.kind).then(|| mentions(symbol, question, path))
     });
     let described = mentions.iter().flatten();
-    let symbols_total = described.clone().count() as f64;
+    let candidates = described.clone().count();
+    let symbols_total = candidates as f64;
     let rarity: Vec<f64> = (0..words)
         .map(|word| {
             let mentioning = described.clone().filter(|m| m[word] > 0.0).count() as f64;
             ((symbols_total - mentioning + 0.5) / (mentioning + 0.5) + 1.0).ln()
         })
         .collect();
-    let all: f64 = rarity.iter().sum();
-    mentions
+    let whole: f64 = rarity.iter().sum();
+    let shares = mentions
         .iter()
         .map(|mentions| match mentions {
-            Some(mentions) if all > 0.0 => {
+            Some(mentions) if whole > 0.0 => {
                 let said: f64 = mentions.iter().zip(&rarity).map(|(m, r)| m * r).sum();
-                said / all
+                said / whole
             }
             _ => 0.0,
         })
-        .collect()
+        .collect();
+    Described {
+        shares,
+        whole,
+        candidates,
+    }
 }
 
 /// How many words of `question` the description of `symbol` says.
@@ -139,7 +154,7 @@ mod tests {
             symbol("run", "src/session/expire.ts", ""),
             symbol("other", "src/c.ts", "expire session"),
         ];
-        let scores = described(&symbols, &Question::new("how do sessions expire?"));
+        let scores = described(&symbols, &Question::new("how do sessions expire?")).shares;
         assert!(scores[0] > scores[1], "{scores:?}");
         assert!(scores[1] > scores[2], "{scores:?}");
         assert!(scores[2] > 0.0, "{scores:?}");
@@ -155,7 +170,7 @@ mod tests {
             symbol("callHooks", "src/a.ts", ""),
             symbol("x", "src/a.ts", ""),
         ];
-        let scores = described(&symbols, &Question::new("request hooks"));
+        let scores = described(&symbols, &Question::new("request hooks")).shares;
         assert!(scores[3] > scores[1], "{scores:?}");
     }
 

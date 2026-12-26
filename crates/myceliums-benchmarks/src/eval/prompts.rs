@@ -38,8 +38,9 @@ pub fn prompts() -> Result<Vec<LabelledPrompt>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::corpus::{fixtures_root, Corpus};
     use crate::eval::real_repos::RealRepoSet;
-    use myceliums_core::explore::Prompt;
+    use myceliums_core::explore::{Explorer, Prompt};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
@@ -68,6 +69,35 @@ mod tests {
         }
         let texts: BTreeSet<&str> = prompts.iter().map(|p| p.prompt.as_str()).collect();
         assert_eq!(texts.len(), prompts.len(), "no prompt twice");
+    }
+
+    /// `prompt-eval` measures the hook on the repositories the prompts were
+    /// typed in. The fixtures are in every checkout, and none of the prompts is
+    /// about them.
+    #[test]
+    fn only_prompts_about_the_fixtures_get_source_from_them() {
+        let corpus = Corpus::load(&fixtures_root().unwrap()).unwrap();
+        let explorer = Explorer::new(corpus.symbols(), &[]);
+        let gets_source = |prompt: &str| {
+            Prompt::new(prompt).is_some_and(|p| p.is_about(explorer.fit(p.question())))
+        };
+        let wrong: Vec<String> = prompts()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.prompt)
+            .filter(|prompt| gets_source(prompt))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        for prompt in [
+            "where is user input validated?",
+            "how does the HTTP request handling work",
+            "why does createUser throw without a name?",
+            "warum wirft createUser einen Fehler ohne Namen?",
+            "welche Datei startet den Server?",
+            "erkläre den Server",
+        ] {
+            assert!(gets_source(prompt), "{prompt}");
+        }
     }
 
     /// The index decides about them; the text alone must not.

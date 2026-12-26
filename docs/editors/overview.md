@@ -12,7 +12,7 @@ Claude Code is a special case: `myc setup-claude` installs into the project by d
 
 | Editor | Setup command | Config path | Notes |
 |--------|--------------|-------------|-------|
-| Claude Code | `myc setup-claude` | project: `.mcp.json`, `.claude/`; `--scope user`: `~/.claude.json`, `~/.claude/` | MCP server, hooks (SessionStart, PostToolUse, PreToolUse grep redirect), routing block, subagent |
+| Claude Code | `myc setup-claude` | project: `.mcp.json`, `.claude/`; `--scope user`: `~/.claude.json`, `~/.claude/` | MCP server, hooks (SessionStart, UserPromptSubmit source for a prompt, PostToolUse, PreToolUse grep redirect), routing block, subagent |
 | Cursor | `myc setup-cursor` | `~/.cursor/mcp.json` | Restart Cursor after setup |
 | VS Code | `myc setup-vscode` | Platform-specific `settings.json` | Works with Copilot Chat and other MCP extensions |
 | Windsurf | `myc setup-windsurf` | `~/.windsurf.json` | |

@@ -184,15 +184,16 @@ What each layer writes:
 | PostToolUse hook: format myceliums tool results | `.claude/settings.json` | `~/.claude/settings.json` | – |
 | 1. Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` | `--no-routing` |
 | 3. Grep redirect hook (PreToolUse) | `.claude/settings.json` | `~/.claude/settings.json` | `--no-redirect-hook` |
+| 3. Prompt hook (UserPromptSubmit): the source a prompt asks about | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
 | 4. `code-explorer` subagent | `.claude/agents/code-explorer.md` | `~/.claude/agents/code-explorer.md` | `--no-agent` |
 
 - **Re-running** is safe: every file ends up as if installed once, and an
   opt-out flag removes a layer that an earlier run installed.
 - **Uninstall** with `myc setup-claude --uninstall` (add `--scope user` for
   the user install). It removes the `myceliums` MCP entry, the hook handlers
-  that run `myc session`, `myc format-hook` or `myc hook-grep`, the routing
-  block and the subagent file, and nothing else. At project scope, files that
-  only held myceliums content are deleted.
+  that run `myc session`, `myc hook-prompt`, `myc format-hook` or
+  `myc hook-grep`, the routing block and the subagent file, and nothing else.
+  At project scope, files that only held myceliums content are deleted.
 - **Project scope** names `myc` by its name when `myc` is on `PATH`, so the
   files work on every machine that has it installed. Claude Code asks each
   user once to approve a project's MCP server; to pre-approve it for yourself,
@@ -430,6 +431,36 @@ hook that exits with code 2 blocks the tool call, and an older `myc` without
 `hook-grep` (say, on a teammate's machine) would exit 2 on the unknown
 subcommand. The hook's input and output
 follow the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+
+### 3. Prompt hook
+
+`myc hook-prompt` runs with every prompt (Claude Code's `UserPromptSubmit`
+event), before the model sees it. When the prompt asks about code that the
+project's index has, the agent gets what
+[`myc explore`](../reference/commands.md#myc-explore) answers together with it:
+the source of the functions involved, as it is on disk, the calls between them
+and what else depends on them. So it starts with the code instead of a search
+for it. The text stays below 10,000 characters; Claude Code would move a longer
+one into a file.
+
+The index decides, not the tone of the prompt. A prompt gets source when it
+names a symbol or a file of the project, or when one symbol says at least 40 %
+of its words (rare words count more) in its name, path and doc comment, and at
+least two of them; one is enough for "how does X work" and "explain X". German
+prompts are read through a glossary of programming words (`speichern` is also
+`save` and `store`). Everything else gets nothing: "go on", "commit this", slash
+commands, questions about something the project does not have, texts above 2,000
+characters. Pasted text, code fences, quotes and messages of other agents are
+not read as part of the question.
+
+@TRIGGER@
+
+The hook never blocks a prompt. It exits 0 on any failure and gives up silently
+after 1.5 s (`MYC_HOOK_DEADLINE_MS` changes the limit; `MYC_HOOK_DEBUG=1` prints
+why the hook stayed silent on stderr). The installed command is
+`myc hook-prompt 2>/dev/null || true`, because exit code 2 rejects the prompt,
+and an older `myc` exits with 2 on a subcommand it does not know. The hook reads
+the prompt from stdin; it stores nothing and sends nothing.
 
 ### 4. `code-explorer` subagent
 

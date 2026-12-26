@@ -85,7 +85,7 @@ impl Relevance {
 
 /// Whether a symbol belongs in an answer: a function or type, and test code
 /// only when the question is about tests.
-fn shows(symbol: &CodeSymbol, question: &Question) -> bool {
+pub(super) fn shows(symbol: &CodeSymbol, question: &Question) -> bool {
     is_navigable(&symbol.kind) && (question.about_tests || !symbol.is_test())
 }
 
@@ -96,8 +96,8 @@ fn starting_points(
     question: &Question,
     found: &FxHashMap<Node, f64>,
 ) -> Vec<(Node, f64)> {
-    let described = described(symbols, question);
-    let mut starts: Vec<(Node, f64)> = described
+    let mut starts: Vec<(Node, f64)> = described(symbols, question)
+        .shares
         .into_iter()
         .enumerate()
         .map(|(node, described)| {

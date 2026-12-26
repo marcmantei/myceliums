@@ -23,6 +23,7 @@ myc setup-claude --scope user     # user scope: every project, only for you
 |---|---|---|---|
 | MCP server `myceliums`, core tools loaded up front | `.mcp.json` (no `alwaysLoad`; the tools' `_meta`) | `claude mcp add-json -s user` (fallback: `~/.claude.json`), with `alwaysLoad` | `--no-always-load` (user scope) keeps the tools deferred |
 | SessionStart hook | `.claude/settings.json` | `~/.claude/settings.json` | – |
+| UserPromptSubmit prompt hook | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
 | PostToolUse hook | `.claude/settings.json` | `~/.claude/settings.json` | – |
 | PreToolUse grep-redirect hook | `.claude/settings.json` | `~/.claude/settings.json` | `--no-redirect-hook` |
 | Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` | `--no-routing` |
@@ -88,6 +89,9 @@ Claude Code asks each user once to approve a project's MCP server.
       { "matcher": "", "hooks": [{ "type": "command", "timeout": 15,
         "command": "myc session . --yes --timeout 300 2>/dev/null; exit 0" }] }
     ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "myc hook-prompt 2>/dev/null || true", "timeout": 5 }] }
+    ],
     "PostToolUse": [
       { "matcher": "mcp__myceliums__.*", "hooks": [{ "type": "command",
         "command": "myc format-hook 2>/dev/null" }] }
@@ -110,6 +114,11 @@ Claude Code asks each user once to approve a project's MCP server.
   id, index freshness, the core tools) and shows you a status line such as
   `[myceliums] my-project ready | 312 files · 1,247 symbols`. Details in the
   [guide](../guides/agent-integration.md#sessionstart-hook).
+- **UserPromptSubmit** runs `myc hook-prompt` with every prompt. If the prompt
+  asks about code the index knows, the agent gets the source together with it:
+  what `myc explore` answers, in under 10,000 characters. It adds nothing to
+  any other prompt and never blocks one. See the
+  [guide](../guides/agent-integration.md#3-prompt-hook).
 - **PostToolUse** formats myceliums tool results. Its matcher is the regex
   `mcp__myceliums__.*`: Claude Code compares a matcher made only of letters,
   digits and `_` as an exact tool name, so the bare `mcp__myceliums__` that
@@ -142,10 +151,10 @@ myc setup-claude --scope user --uninstall   # user scope
 ```
 
 This removes the `myceliums` MCP entry, the hook handlers that run
-`myc session`, `myc format-hook` or `myc hook-grep` (including ones written by
-earlier releases), the routing block, and the subagent file if it still has
-its myceliums marker line. Other servers, hooks and text are kept. At project
-scope, files that held nothing else are deleted.
+`myc session`, `myc hook-prompt`, `myc format-hook` or `myc hook-grep`
+(including ones written by earlier releases), the routing block, and the
+subagent file if it still has its myceliums marker line. Other servers, hooks
+and text are kept. At project scope, files that held nothing else are deleted.
 
 ## Token savings
 
@@ -159,9 +168,9 @@ The SessionStart hook returns at once and re-indexes in the background (`myc ana
 
 ### "I want only the MCP server"
 
-Run `myc setup-claude --no-routing --no-redirect-hook --no-agent`, then remove
-the SessionStart and PostToolUse entries from `.claude/settings.json` if you do
-not want them either.
+Run `myc setup-claude --no-routing --no-prompt-hook --no-redirect-hook
+--no-agent`, then remove the SessionStart and PostToolUse entries from
+`.claude/settings.json` if you do not want them either.
 
 ### "Hooks run twice"
 
@@ -184,6 +193,20 @@ myc session . --yes --timeout 300
 ```
 
 This will show any errors directly in your terminal.
+
+### "The prompt hook adds nothing", "it adds source I did not ask for"
+
+Run it by hand to see what it adds, or on stderr why it adds nothing:
+
+```bash
+echo '{"hook_event_name":"UserPromptSubmit","cwd":"'"$PWD"'","prompt":"how does your_function work?"}' \
+  | MYC_HOOK_DEBUG=1 myc hook-prompt
+```
+
+It adds nothing when no symbol says enough of the prompt's words, when no index
+covers `cwd` (`myc list`), or when the answer took longer than its deadline
+(1,500 ms; `MYC_HOOK_DEADLINE_MS` changes it). The agent can still call
+`explore_code`. `myc setup-claude --no-prompt-hook` removes the hook.
 
 ### "The grep hook never says anything"
 
