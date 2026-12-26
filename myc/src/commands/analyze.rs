@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use myceliums_core::analyzer::{self, Analyzer};
 use myceliums_core::cache::{self, CacheCheckConfig, CacheDecision};
 use myceliums_core::config::{self, ProjectConfig};
-use myceliums_core::{CommunityPlan, ProcessTracer};
+use myceliums_core::{CheckoutIndex, CommunityPlan, ProcessTracer};
 use myceliums_storage::{RepoInfo, RepoRegistry, Store};
 use std::path::{Path, PathBuf};
 
@@ -164,15 +164,24 @@ impl EmbeddingPolicy {
 /// previous index of this embedder to take vectors from: the model, that a
 /// first index takes the longest (and later runs reuse unchanged vectors),
 /// the one-time download when the weights are not cached, and the fast
-/// option (#157). `None` when the previous vectors carry over.
+/// option (#157). When `other_checkouts` have embedded the project already:
+/// whose vectors it takes (#184). `None` when the previous vectors carry over.
 fn first_index_notice(
     section: &myceliums_core::config::EmbeddingSection,
     previous: Option<&myceliums_core::PreviousVectors>,
+    other_checkouts: &[CheckoutIndex],
 ) -> Option<String> {
     use myceliums_core::{embedding_model_spec, local_model_cached, IndexEmbeddingMeta};
     let configured = IndexEmbeddingMeta::from_config(section).ok()?;
     if previous.is_some_and(|p| p.meta().fingerprint() == configured.fingerprint()) {
         return None;
+    }
+    if let Some(index) = other_checkouts.first() {
+        return Some(format!(
+            "Taking the vectors of unchanged symbols from the index of {}; only the others \
+             are embedded.",
+            index.checkout().display()
+        ));
     }
     let mut notice = format!(
         "Embedding every symbol with {}{}: a first index takes the longest; later runs \
@@ -359,7 +368,8 @@ pub(crate) async fn cmd_analyze(
     // not drop the embeddings of the index it replaces (#151).
     // Only at the current vector geometry, as the registry records it, and
     // only from an index that exists (read, never created here).
-    let geometry = RepoRegistry::load(&registry_path())?
+    let registry = RepoRegistry::load(&registry_path())?;
+    let geometry = registry
         .get(&repo_id)
         .map(|info| info.vector_geometry_version);
     let previous = match (geometry, Store::open_existing(&db_path, &repo_id).await) {
@@ -371,12 +381,16 @@ pub(crate) async fn cmd_analyze(
             }),
         _ => None,
     };
+    let section = project_config
+        .as_ref()
+        .map(|c| c.embedding.clone())
+        .unwrap_or_default();
+    // What the index being replaced has no vector for, another worktree or
+    // clone may have (#184).
+    let other_checkouts =
+        CheckoutIndex::of_project(&registry, &data_dir(), &abs_path, &section).await;
     if !skip_embeddings {
-        let section = project_config
-            .as_ref()
-            .map(|c| c.embedding.clone())
-            .unwrap_or_default();
-        if let Some(notice) = first_index_notice(&section, previous.as_ref()) {
+        if let Some(notice) = first_index_notice(&section, previous.as_ref(), &other_checkouts) {
             println!("{notice}");
         }
     }
@@ -399,6 +413,7 @@ pub(crate) async fn cmd_analyze(
     }
     .set_skip_embeddings(skip_embeddings)
     .with_previous_vectors(previous)
+    .with_other_checkouts(other_checkouts)
     .with_scip(scip)
     .with_progress(progress_reporter);
     let result = analyzer.analyze().await?;
@@ -415,14 +430,16 @@ pub(crate) async fn cmd_analyze(
     if let Some(skipped) = result.skip_summary() {
         println!("  Skipped:       {skipped}");
     }
-    let kept = if result.embeddings_reused > 0 {
-        format!(
+    let mut kept = String::new();
+    if result.embeddings_reused > 0 {
+        kept += &format!(
             ", {} kept from the previous index",
             result.embeddings_reused
-        )
-    } else {
-        String::new()
-    };
+        );
+    }
+    if result.embeddings_shared > 0 {
+        kept += &format!(", {} taken from other checkouts", result.embeddings_shared);
+    }
     if skip_embeddings {
         println!(
             "  Embeddings:    {} (skipped{kept}; {}/{} symbols have a vector)",
@@ -773,7 +790,7 @@ mod tests {
     #[test]
     fn the_first_index_notice_names_the_model_and_the_fast_option() {
         let section = myceliums_core::config::EmbeddingSection::default();
-        let notice = first_index_notice(&section, None).expect("nothing to reuse");
+        let notice = first_index_notice(&section, None, &[]).expect("nothing to reuse");
         assert!(notice.contains("jina-embeddings-v2-base-code"), "{notice}");
         assert!(notice.contains("reuse the vectors"), "{notice}");
         assert!(notice.contains("multilingual-e5-small"), "{notice}");
@@ -782,7 +799,7 @@ mod tests {
             chunking: Some(false),
             ..Default::default()
         };
-        let notice = first_index_notice(&fast, None).unwrap();
+        let notice = first_index_notice(&fast, None, &[]).unwrap();
         assert!(!notice.contains("faster first index"), "{notice}");
     }
 

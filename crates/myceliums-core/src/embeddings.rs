@@ -1756,6 +1756,32 @@ pub struct TakenVectors {
     pub by_hash: HashMap<String, Vec<f32>>,
 }
 
+impl TakenVectors {
+    /// The positions of the symbols without a vector.
+    pub fn missing(&self) -> Vec<usize> {
+        let without = |(at, vector): (usize, &Option<Vec<f32>>)| vector.is_none().then_some(at);
+        self.primary
+            .iter()
+            .enumerate()
+            .filter_map(without)
+            .collect()
+    }
+
+    /// Adds what another index contributes to the symbols at `positions`,
+    /// which have no vector yet.
+    pub fn add(&mut self, positions: &[usize], found: TakenVectors) {
+        for (&at, vector) in positions.iter().zip(found.primary) {
+            self.primary[at] = vector;
+        }
+        self.chunks
+            .extend(found.chunks.into_iter().map(|chunk| SymbolChunk {
+                symbol: positions[chunk.symbol],
+                ..chunk
+            }));
+        self.by_hash.extend(found.by_hash);
+    }
+}
+
 impl PreviousVectors {
     /// Reads the vectors of the index in `store`, whose registry entry
     /// records `geometry_version` ([`myceliums_storage::RepoInfo::vector_geometry_version`]).
@@ -1862,7 +1888,11 @@ impl PreviousVectors {
     /// symbol takes its own vector and all its chunks; the chunks of every
     /// other previous symbol stay available by [`text_hash`], for the parts of
     /// changed long symbols that did not change.
-    pub fn take_all(self, symbols: &[CodeSymbol], meta: &IndexEmbeddingMeta) -> TakenVectors {
+    pub fn take_all<S: std::borrow::Borrow<CodeSymbol>>(
+        self,
+        symbols: &[S],
+        meta: &IndexEmbeddingMeta,
+    ) -> TakenVectors {
         if self.meta.fingerprint() != meta.fingerprint() {
             return TakenVectors {
                 primary: vec![None; symbols.len()],
@@ -1877,7 +1907,10 @@ impl PreviousVectors {
         };
         let mut by_text = self.by_text;
         let mut chunks_by_document = self.chunks_by_document;
-        let keys: Vec<[u8; 32]> = symbols.iter().map(|s| document_key(s, template)).collect();
+        let keys: Vec<[u8; 32]> = symbols
+            .iter()
+            .map(|s| document_key(s.borrow(), template))
+            .collect();
         let mut uses: HashMap<[u8; 32], usize> = HashMap::new();
         for key in &keys {
             *uses.entry(*key).or_default() += 1;

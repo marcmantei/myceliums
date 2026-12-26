@@ -11,7 +11,6 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::progress::{AnalysisPhase, AtomicProgress, ProgressReporter};
-use walkdir::WalkDir;
 
 use crate::config::ProjectConfig;
 use crate::content::parse_content;
@@ -65,6 +64,22 @@ pub struct Analyzer {
     #[cfg(feature = "embeddings")]
     /// Taken once, by the embedding step of a full run.
     previous_vectors: std::sync::Mutex<Option<crate::embeddings::PreviousVectors>>,
+    /// Indexes of other checkouts of the project (#184).
+    #[cfg(feature = "embeddings")]
+    other_checkouts: Vec<crate::other_checkouts::CheckoutIndex>,
+}
+
+/// What became of the vectors of a full run's symbols.
+#[derive(Default)]
+struct VectorCounts {
+    /// Symbols with a vector in the new index.
+    stored: usize,
+    /// Symbols that were to be embedded and have none.
+    failures: usize,
+    /// Of `stored`, those kept from the index this run replaces.
+    kept: usize,
+    /// Of `stored`, those taken from the indexes of other checkouts.
+    shared: usize,
 }
 
 /// Asked between steps of an analysis: `true` stops it with
@@ -108,6 +123,8 @@ impl Analyzer {
             scip: Vec::new(),
             #[cfg(feature = "embeddings")]
             previous_vectors: std::sync::Mutex::new(None),
+            #[cfg(feature = "embeddings")]
+            other_checkouts: Vec::new(),
         }
     }
 
@@ -125,6 +142,8 @@ impl Analyzer {
             scip: Vec::new(),
             #[cfg(feature = "embeddings")]
             previous_vectors: std::sync::Mutex::new(None),
+            #[cfg(feature = "embeddings")]
+            other_checkouts: Vec::new(),
         }
     }
 
@@ -142,6 +161,17 @@ impl Analyzer {
         previous: Option<crate::embeddings::PreviousVectors>,
     ) -> Self {
         self.previous_vectors = std::sync::Mutex::new(previous);
+        self
+    }
+
+    /// Indexes of other checkouts of the project, whose vectors a full
+    /// analysis takes for the symbols the previous index has none for (#184).
+    #[cfg(feature = "embeddings")]
+    pub fn with_other_checkouts(
+        mut self,
+        indexes: Vec<crate::other_checkouts::CheckoutIndex>,
+    ) -> Self {
+        self.other_checkouts = indexes;
         self
     }
 
@@ -425,21 +455,21 @@ impl Analyzer {
                     .map(|previous| previous.meta().clone())
             };
             // `PreviousVectors::load` only yields vectors of this build's
-            // template and geometry.
-            let Some(meta) = previous else {
-                return Ok(None);
+            // template and geometry. Without any, those of other checkouts
+            // are what the configured model computes (#184).
+            let meta = match previous {
+                Some(meta) => meta,
+                None if !incremental && !self.other_checkouts.is_empty() => {
+                    self.configured_embedder()?
+                }
+                None => return Ok(None),
             };
             self.store.set_embedding_dim(meta.dim as i32);
             self.store.ensure_symbols_dim().await?;
             return Ok(Some(meta));
         }
 
-        let cfg = self
-            .config
-            .as_ref()
-            .map(|c| c.embedding.clone())
-            .unwrap_or_default();
-        let configured = IndexEmbeddingMeta::from_config(&cfg)?;
+        let configured = self.configured_embedder()?;
 
         let existing: Option<IndexEmbeddingMeta> = self
             .store
@@ -472,6 +502,13 @@ impl Analyzer {
             );
         }
         Ok(Some(meta))
+    }
+
+    /// The embedder the project's configuration asks for.
+    #[cfg(feature = "embeddings")]
+    fn configured_embedder(&self) -> Result<crate::embeddings::IndexEmbeddingMeta> {
+        let section = self.config.as_ref().map(|c| c.embedding.clone());
+        crate::embeddings::IndexEmbeddingMeta::from_config(&section.unwrap_or_default())
     }
 
     /// Decide which embedding model an *incremental* run must use.
@@ -636,16 +673,16 @@ impl Analyzer {
         }
     }
 
-    /// Embeds and stores the vectors of a full run's `symbols` under `meta`;
-    /// returns `(stored, failures, reused)`. With
-    /// [`Analyzer::defer_embeddings`] nothing is embedded: the symbols
+    /// Embeds and stores the vectors of a full run's `symbols` under `meta`.
+    /// With [`Analyzer::defer_embeddings`] nothing is embedded: the symbols
     /// without a vector are pending, not failures, and `meta` is recorded
     /// even when no vector was stored, so [`crate::embed_pending`] knows the
     /// embedder.
     ///
     /// Symbols whose document the previous index embedded with the same
     /// model take that vector over — with their body chunks, for a chunked
-    /// index (#157); only the others are embedded — and not at all with
+    /// index (#157) — or that of another checkout's index (#184); only the
+    /// others are embedded — and not at all with
     /// `skip_embeddings`, which leaves them without a vector without counting
     /// a failure. Body chunks of changed symbols whose text is unchanged are
     /// reused too. A model that fails to load or embed leaves only the
@@ -655,13 +692,13 @@ impl Analyzer {
         &self,
         symbols: &[CodeSymbol],
         meta: &crate::embeddings::IndexEmbeddingMeta,
-    ) -> (usize, usize, usize) {
+    ) -> VectorCounts {
         use crate::embeddings::TakenVectors;
         let total = symbols.len();
         let mut pairs: Vec<(String, Vec<f32>)> = Vec::with_capacity(total);
         let mut chunk_rows: Vec<myceliums_storage::ChunkVector> = Vec::new();
         let mut missing: Vec<&CodeSymbol> = Vec::new();
-        let taken = self
+        let mut taken = self
             .previous_vectors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -671,6 +708,8 @@ impl Analyzer {
                 primary: vec![None; total],
                 ..Default::default()
             });
+        let kept = total - taken.missing().len();
+        crate::other_checkouts::fill_gaps(&mut taken, symbols, meta, &self.other_checkouts).await;
         for chunk in taken.chunks {
             let symbol = &symbols[chunk.symbol];
             chunk_rows.push(myceliums_storage::ChunkVector {
@@ -687,11 +726,11 @@ impl Analyzer {
                 None => missing.push(symbol),
             }
         }
-        let reused = pairs.len();
-        if reused > 0 {
+        let shared = pairs.len() - kept;
+        if kept + shared > 0 {
             info!(
-                "Reusing {} vectors of the previous index; {} symbols to embed",
-                reused,
+                "Reusing {kept} vectors of the previous index and {shared} of other \
+                 checkouts; {} symbols to embed",
                 missing.len()
             );
         }
@@ -762,14 +801,18 @@ impl Analyzer {
                 warn!("Failed to create the chunks table: {e}");
             }
         }
-        let reused = reused.min(stored);
-        // Not embedding on purpose, or not yet, is no failure.
-        let failures = if self.skip_embeddings || self.defer_embeddings {
-            0
-        } else {
-            total - stored
-        };
-        (stored, failures, reused)
+        VectorCounts {
+            stored,
+            // Not embedding on purpose, or not yet, is no failure.
+            failures: if self.skip_embeddings || self.defer_embeddings {
+                0
+            } else {
+                total - stored
+            },
+            // Nothing stored, nothing reused.
+            kept: kept.min(stored),
+            shared: shared.min(stored),
+        }
     }
 
     /// Batch limits for embedding, from `[analysis]`.
@@ -1533,12 +1576,6 @@ impl Analyzer {
 
         // Generate and store embeddings (optional — skip if requested or feature disabled)
         self.check_cancelled()?;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_count: usize = 0;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_failures: usize = 0;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_generation_ms: f64 = 0.0;
 
         // Every indexed symbol is a candidate for embedding; `embed_meta` being
         // `None` means embeddings were skipped, in which case there are no
@@ -1546,28 +1583,30 @@ impl Analyzer {
         let symbols_total = all_symbols.len();
 
         #[cfg(feature = "embeddings")]
-        let (embedding_count, embedding_failures, embeddings_reused, embedding_generation_ms): (
-            usize,
-            usize,
-            usize,
-            f64,
-        ) = match &embed_meta {
-            None => (0, 0, 0, 0.0),
+        let (vectors, embedding_generation_ms) = match &embed_meta {
+            None => (VectorCounts::default(), 0.0),
             Some(meta) => {
                 let embedding_timer = Timer::start();
-                let (count, failures, reused) = self.embed_all(&all_symbols, meta).await;
-                (count, failures, reused, embedding_timer.elapsed_ms())
+                let vectors = self.embed_all(&all_symbols, meta).await;
+                (vectors, embedding_timer.elapsed_ms())
             }
         };
         #[cfg(not(feature = "embeddings"))]
-        let embeddings_reused: usize = 0;
+        let (vectors, embedding_generation_ms) = (VectorCounts::default(), 0.0);
+        let VectorCounts {
+            stored: embedding_count,
+            failures: embedding_failures,
+            kept: embeddings_reused,
+            shared: embeddings_shared,
+        } = vectors;
 
         self.record_fingerprints(&fingerprints).await;
 
         // Persist the embedding accounting inside the index so query paths can
         // warn about partial indexes without scanning vectors.
+        // An index without a vector, and none asked for, needs no account.
         #[cfg(feature = "embeddings")]
-        if embed_meta.is_some() {
+        if embed_meta.is_some() && !(self.skip_embeddings && embedding_count == 0) {
             let stats = crate::embedding_stats::EmbeddingStats {
                 symbols_total,
                 symbols_embedded: embedding_count,
@@ -1629,6 +1668,7 @@ impl Analyzer {
             symbols_embedded: embedding_count,
             embedding_failures,
             embeddings_reused,
+            embeddings_shared,
             embeddings_pending,
             mentions_count,
             timing: Some(timing),
@@ -1776,6 +1816,7 @@ impl Analyzer {
                 symbols_embedded: 0,
                 embedding_failures: 0,
                 embeddings_reused: 0,
+                embeddings_shared: 0,
                 embeddings_pending: 0,
                 mentions_count: 0,
                 timing: None,
@@ -2379,6 +2420,7 @@ impl Analyzer {
             symbols_embedded: embedding_count,
             embedding_failures,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count,
             timing: None,
@@ -2881,6 +2923,9 @@ pub struct AnalysisResult {
     /// replaced (unchanged symbols, same model) instead of being embedded
     /// again. 0 for incremental runs.
     pub embeddings_reused: usize,
+    /// Of `symbols_embedded`, the vectors taken from the indexes of other
+    /// checkouts of the project ([`Analyzer::with_other_checkouts`]).
+    pub embeddings_shared: usize,
     /// Symbols a run with [`Analyzer::defer_embeddings`] left without a
     /// vector for [`crate::embed_pending`]; 0 otherwise.
     pub embeddings_pending: usize,
@@ -2984,12 +3029,7 @@ pub fn repo_name_from_path(path: &Path) -> String {
 /// (minified, binary, lines too long, parse budget).
 fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLanguage)> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(root)
-        .sort_by_file_name()
-        .follow_links(false) // Do not follow symlinks — avoids circular symlink loops
-        .into_iter()
-        .filter_entry(|e| !IndexScope::skips_name(&e.file_name().to_string_lossy()))
-    {
+    for entry in IndexScope::walk(root) {
         // Handle WalkDir errors (permission denied, broken symlinks, etc.) gracefully
         let entry = match entry {
             Ok(e) => e,
@@ -3762,6 +3802,7 @@ public class Uses {
             symbols_embedded: 0,
             embedding_failures: 0,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -3871,6 +3912,7 @@ public class Uses {
             symbols_embedded: 6,
             embedding_failures: 4,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -3903,6 +3945,7 @@ public class Uses {
             symbols_embedded: 4,
             embedding_failures: 0,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -4099,6 +4142,44 @@ public class Uses {
 
         // Restore permissions for cleanup
         fs::set_permissions(&restricted, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// The files an analysis of `root` indexes, and the config files it reads
+    /// names from.
+    fn walked(root: &Path) -> Vec<String> {
+        let scope = IndexScope::default();
+        let code = discover_files(root, &scope);
+        let code = code
+            .iter()
+            .map(|(path, _)| path.strip_prefix(root).unwrap().display().to_string());
+        let config = crate::name_refs::scan_resources(root, &scope);
+        let config = config.into_iter().map(|file| file.path);
+        code.chain(config).collect()
+    }
+
+    /// Hidden and build directories are skipped inside a project, not when they
+    /// hold it.
+    #[test]
+    fn a_project_may_lie_in_a_directory_of_any_name() {
+        let dir = TempDir::new().unwrap();
+        for name in [".hidden", "build", "vendor", "node_modules"] {
+            let root = dir.path().join(name);
+            fs::create_dir_all(root.join("src/build")).unwrap();
+            fs::write(root.join("src/a.ts"), "").unwrap();
+            fs::write(root.join("src/build/b.ts"), "").unwrap();
+            fs::write(root.join("app.properties"), "bean=com.example.Bean\n").unwrap();
+            assert_eq!(walked(&root), ["src/a.ts", "app.properties"], "{name}");
+        }
+    }
+
+    /// `git worktree add w` inside the project: the same files once more.
+    #[test]
+    fn a_linked_worktree_in_the_project_is_not_indexed_with_it() {
+        let dir = TempDir::new().unwrap();
+        let main = crate::checkout::tests::repository(dir.path());
+        fs::write(main.join("w/app.properties"), "bean=com.example.Bean\n").unwrap();
+        assert_eq!(walked(&main), ["src/a.ts"]);
+        assert_eq!(walked(&main.join("w")), ["src/a.ts", "app.properties"]);
     }
 
     // ── Relationships derived from the symbols alone ─────────────────

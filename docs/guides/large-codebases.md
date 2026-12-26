@@ -79,7 +79,7 @@ Full analyses of four repositories without vectors (`--skip-embeddings`), on a M
 | a private repository (several languages) | 4,032 | 55,584 | 3.9 s | 1.2 GB | 127 MB |
 | spring-framework (Java) | 10,158 | 145,670 | 8.4 s | 3.2 GB | 269 MB |
 
-The first index with vectors takes far longer, because a model reads every symbol: about 8 minutes for hono with the default model. Later runs embed only the symbols whose text changed; without a change, hono takes 0.5 s.
+The first index with vectors takes far longer, because a model reads every symbol: about 8 minutes for hono with the default model. Later runs embed only the symbols whose text changed; without a change, hono takes 0.5 s. The first index of another git worktree or clone takes the vectors from the indexes the project already has: 0.4 s for hono.
 
 Memory grows with the number of symbols. To need less of it, exclude generated and vendored code (see above) or analyze parts of the repository on their own (see below).
 

@@ -48,7 +48,7 @@ Semantic search uses vector embeddings to find code by meaning rather than exact
 - Finds conceptually similar code, even when different words are used
 - Requires embeddings (run `myc analyze --force` if you previously skipped them)
 - First run downloads the embedding model (about 644 MB for the default model; sizes per model are in the README), cached in `FASTEMBED_CACHE_DIR`, else `HF_HOME`, else `~/.myceliums/models`
-- The first index of a repository embeds every symbol and takes the longest (with the default model about 4.4× as long as with `multilingual-e5-small`); later runs reuse the vectors of unchanged symbols
+- The first index of a repository embeds every symbol and takes the longest (with the default model about 4.4× as long as with `multilingual-e5-small`); later runs, and the first one in another worktree or clone, reuse the vectors of unchanged symbols
 
 **Best for:**
 - Natural language queries ("function that validates user input")

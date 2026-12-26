@@ -47,6 +47,8 @@ exclude = [
 ]
 ```
 
+Hidden directories are never indexed, and neither are other worktrees of the project's git repository that lie inside it, whatever `include` and `exclude` say.
+
 **Default `skip_patterns`:**
 
 ```toml
