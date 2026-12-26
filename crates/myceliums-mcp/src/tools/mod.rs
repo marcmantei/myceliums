@@ -45,9 +45,9 @@ mod prelude {
         hybrid_search_explain as core_hybrid_search_explain, link_decision_to_symbol,
         lint_architecture, list_snapshots, load_decisions, load_service_mappings, load_snapshot,
         load_snapshot_by_id, parse_codeowners, rerank_results, run_git_diff, save_decision,
-        save_service_mapping, save_snapshot, search_symbols, AdrStatus, ArchDecisionRecord,
-        CommunityDetector, GraphService, MermaidDiagramType, Ontology, ProcessFilter,
-        ProcessTracer, RenamePlan,
+        save_service_mapping, save_snapshot, AdrStatus, ArchDecisionRecord, CommunityDetector,
+        GraphService, KeywordRanking, MermaidDiagramType, Ontology, ProcessFilter, ProcessTracer,
+        RenamePlan,
     };
     pub(crate) use myceliums_storage::{RepoIdError, RepoInfo, RepoRegistry, Store};
     pub(crate) use rmcp::handler::server::tool::ToolRouter;

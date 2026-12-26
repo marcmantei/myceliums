@@ -13,7 +13,9 @@ use crate::demotion::TestPolicy;
 use crate::embeddings::get_reranker;
 #[cfg(feature = "embeddings")]
 use crate::embeddings::Embedder;
-use crate::search::{search_symbols, search_symbols_explain, SearchExplain};
+#[cfg(feature = "embeddings")]
+use crate::search::KeywordRanking;
+use crate::search::SearchExplain;
 
 /// Source of persisted vector-search candidates for the hybrid vector leg.
 ///
@@ -152,93 +154,104 @@ pub fn reciprocal_rank_fusion(
     k: f64,
     limit: usize,
 ) -> Vec<HybridSearchResult> {
-    // Build uid -> (rank, score, symbol, explain) maps for each result set.
-    // Ranks are 1-based.
-    let mut bm25_map: HashMap<String, (usize, f64, CodeSymbol, Option<SearchExplain>)> =
-        HashMap::new();
-    let mut bm25_order: Vec<String> = Vec::new();
-    for (rank, (sym, score, explain)) in bm25_results.into_iter().enumerate() {
-        let rank1 = rank + 1;
-        if !bm25_map.contains_key(&sym.uid) {
-            bm25_order.push(sym.uid.clone());
-        }
-        bm25_map.insert(sym.uid.clone(), (rank1, score, sym, explain));
-    }
+    fuse_ranks(
+        bm25_results.iter().map(|(sym, _, _)| sym.uid.as_str()),
+        vector_results.iter().map(|(sym, _)| sym.uid.as_str()),
+        k,
+        limit,
+    )
+    .into_iter()
+    .map(|fused| {
+        let bm25 = fused.bm25.map(|i| &bm25_results[i]);
+        let vector = fused.vector.map(|i| &vector_results[i]);
+        fused.result(
+            bm25.map(|(sym, score, _)| (sym, *score)),
+            vector.map(|(sym, score)| (sym, *score)),
+            bm25.and_then(|(_, _, explain)| explain.clone()),
+        )
+    })
+    .collect()
+}
 
-    let mut vector_map: HashMap<String, (usize, f64, CodeSymbol)> = HashMap::new();
-    let mut vector_order: Vec<String> = Vec::new();
-    for (rank, (sym, score)) in vector_results.into_iter().enumerate() {
-        let rank1 = rank + 1;
-        if !vector_map.contains_key(&sym.uid) {
-            vector_order.push(sym.uid.clone());
-        }
-        vector_map.insert(sym.uid.clone(), (rank1, score, sym));
-    }
+/// Where a symbol stands in the two rankings (0-based positions) and its
+/// fused score.
+struct FusedRank {
+    bm25: Option<usize>,
+    vector: Option<usize>,
+    score: f64,
+}
 
-    // Collect all unique uids in list order — BM25 ranking first, then the
-    // vector-only candidates in vector rank order. The sort below is stable, so
-    // this order is the tie-break for equal fused scores, which RRF produces
-    // routinely (BM25 rank 1 + vector rank 2 scores exactly the same as BM25
-    // rank 2 + vector rank 1). Collecting from the HashMaps instead left ties in
-    // per-process random order, so the same query could return a different
-    // ranking on every run (issue #92).
-    let mut all_uids: Vec<String> = bm25_order;
-    for uid in vector_order {
-        if !bm25_map.contains_key(&uid) {
-            all_uids.push(uid);
-        }
-    }
-
-    let mut results: Vec<HybridSearchResult> = all_uids
-        .into_iter()
-        .map(|uid| {
-            let bm25 = bm25_map.remove(&uid);
-            let vector = vector_map.remove(&uid);
-
-            let bm25_rank = bm25.as_ref().map(|(r, _, _, _)| *r);
-            let bm25_score = bm25.as_ref().map(|(_, s, _, _)| *s);
-            let bm25_explain = bm25.as_ref().and_then(|(_, _, _, e)| e.clone());
-            let vector_rank = vector.as_ref().map(|(r, _, _)| *r);
-            let vector_score = vector.as_ref().map(|(_, s, _)| *s);
-
-            let symbol = bm25
-                .map(|(_, _, sym, _)| sym)
-                .or_else(|| vector.clone().map(|(_, _, sym)| sym))
-                .unwrap();
-
-            let mut combined = 0.0;
-            if let Some(r) = bm25_rank {
-                combined += 1.0 / (k + r as f64);
-            }
-            if let Some(r) = vector_rank {
-                combined += 1.0 / (k + r as f64);
-            }
-
-            let explain = bm25_explain.map(|bm25| HybridExplain {
+impl FusedRank {
+    /// The search result for this rank; the symbol is copied here, from the
+    /// ranking that has it.
+    fn result(
+        &self,
+        bm25: Option<(&CodeSymbol, f64)>,
+        vector: Option<(&CodeSymbol, f64)>,
+        explain: Option<SearchExplain>,
+    ) -> HybridSearchResult {
+        let (symbol, _) = bm25.or(vector).expect("a fused symbol is in a ranking");
+        HybridSearchResult {
+            symbol: symbol.clone(),
+            bm25_score: bm25.map(|(_, score)| score),
+            vector_score: vector.map(|(_, score)| score),
+            combined_score: self.score,
+            rerank_score: None,
+            bm25_rank: self.bm25.map(|i| i + 1),
+            vector_rank: self.vector.map(|i| i + 1),
+            explain: explain.map(|bm25| HybridExplain {
                 bm25: Some(bm25),
                 graph_edges: Vec::new(),
-            });
+            }),
+        }
+    }
+}
 
-            HybridSearchResult {
-                symbol,
-                bm25_score,
-                vector_score,
-                combined_score: combined,
-                rerank_score: None,
-                bm25_rank,
-                vector_rank,
-                explain,
-            }
-        })
-        .collect();
-
-    results.sort_by(|a, b| {
-        b.combined_score
-            .partial_cmp(&a.combined_score)
+/// Fuses two rankings of symbol uids and keeps the best `limit`.
+///
+/// Equal scores, which RRF produces routinely (BM25 rank 1 + vector rank 2
+/// scores exactly the same as BM25 rank 2 + vector rank 1), keep list order —
+/// BM25 ranking first, then the vector-only candidates in vector rank order —
+/// so the same query returns the same ranking on every run (issue #92).
+fn fuse_ranks<'a>(
+    bm25: impl Iterator<Item = &'a str>,
+    vector: impl Iterator<Item = &'a str>,
+    k: f64,
+    limit: usize,
+) -> Vec<FusedRank> {
+    let mut fused: Vec<FusedRank> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let unranked = || FusedRank {
+        bm25: None,
+        vector: None,
+        score: 0.0,
+    };
+    for (rank, uid) in bm25.enumerate() {
+        let i = *at.entry(uid).or_insert_with(|| {
+            fused.push(unranked());
+            fused.len() - 1
+        });
+        fused[i].bm25 = Some(rank);
+    }
+    for (rank, uid) in vector.enumerate() {
+        let i = *at.entry(uid).or_insert_with(|| {
+            fused.push(unranked());
+            fused.len() - 1
+        });
+        fused[i].vector = Some(rank);
+    }
+    for rank in &mut fused {
+        for position in [rank.bm25, rank.vector].into_iter().flatten() {
+            rank.score += 1.0 / (k + (position + 1) as f64);
+        }
+    }
+    fused.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    results.truncate(limit);
-    results
+    fused.truncate(limit);
+    fused
 }
 
 /// Attach graph edges (callers/callees) to explain traces for search results.
@@ -360,19 +373,6 @@ async fn hybrid_search_impl(
     explain: bool,
     params: &HybridParams,
 ) -> Result<Vec<HybridSearchResult>> {
-    // BM25 search (with or without explain)
-    let bm25_results: Vec<(CodeSymbol, f64, Option<SearchExplain>)> = if explain {
-        search_symbols_explain(symbols, query)
-            .into_iter()
-            .map(|r| (r.symbol, r.score, r.explain))
-            .collect()
-    } else {
-        search_symbols(symbols, query)
-            .into_iter()
-            .map(|r| (r.symbol, r.score, None))
-            .collect()
-    };
-
     // Vector leg: embed the query once with the index's embedder, then query
     // persisted vectors. We do NOT re-embed the corpus — that is the whole
     // point of issue #28.
@@ -380,7 +380,14 @@ async fn hybrid_search_impl(
     let vector_results =
         vector_leg(vectors, &query_embedding, limit, params.vector_candidates).await?;
 
-    Ok(fuse_ranked(bm25_results, vector_results, params, limit))
+    let keywords = KeywordRanking::new(symbols, query);
+    Ok(fuse_ranked(
+        &keywords,
+        &vector_results,
+        params,
+        limit,
+        explain,
+    ))
 }
 
 /// RRF fusion followed by the test-code policy: fuse as deep as the policy
@@ -388,17 +395,32 @@ async fn hybrid_search_impl(
 /// only, never on the policy.
 #[cfg(feature = "embeddings")]
 fn fuse_ranked(
-    bm25_results: Vec<(CodeSymbol, f64, Option<SearchExplain>)>,
-    vector_results: Vec<(CodeSymbol, f64)>,
+    keywords: &KeywordRanking,
+    vector_results: &[(CodeSymbol, f64)],
     params: &HybridParams,
     limit: usize,
+    explain: bool,
 ) -> Vec<HybridSearchResult> {
-    let fused = reciprocal_rank_fusion(
-        bm25_results,
-        vector_results,
+    let hits = keywords.matches();
+    let fused: Vec<HybridSearchResult> = fuse_ranks(
+        hits.iter().map(|hit| hit.symbol.uid.as_str()),
+        vector_results.iter().map(|(sym, _)| sym.uid.as_str()),
         params.rrf_k,
         params.tests.depth_for(limit),
-    );
+    )
+    .into_iter()
+    .map(|fused| {
+        let hit = fused.bm25.map(|i| hits[i]);
+        fused.result(
+            hit.map(|hit| (hit.symbol, hit.score)),
+            fused
+                .vector
+                .map(|i| (&vector_results[i].0, vector_results[i].1)),
+            hit.filter(|_| explain)
+                .map(|hit| keywords.explain(hit.symbol)),
+        )
+    })
+    .collect();
     params
         .tests
         .top(fused, limit, |r| params.tests.demoted_class(&r.symbol))
@@ -888,33 +910,53 @@ mod persisted_vector_tests {
     /// fuses first is placed at `1 / weight`, and `include` keeps RRF order.
     #[test]
     fn hybrid_fusion_ranks_test_code_lower() {
-        let bm25 = vec![
-            (test_symbol("t1"), 9.0, None),
-            (test_symbol("t2"), 8.0, None),
-            (make_symbol("p1", "p1"), 7.0, None),
-            (test_symbol("t3"), 6.0, None),
-            (make_symbol("p2", "p2"), 5.0, None),
-        ];
+        // Keyword order t1 t2 p1 t3 p2: the same length, ever fewer "needle".
+        let symbols: Vec<CodeSymbol> = [
+            test_symbol("t1"),
+            test_symbol("t2"),
+            make_symbol("p1", "p1"),
+            test_symbol("t3"),
+            make_symbol("p2", "p2"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, symbol)| CodeSymbol {
+            content: "needle ".repeat(5 - i) + &"hay ".repeat(i),
+            ..symbol
+        })
+        .collect();
+        let keywords = KeywordRanking::new(&symbols, "needle");
         let vector = vec![(test_symbol("t1"), 0.9), (make_symbol("p3", "p3"), 0.8)];
         let uids = |results: &[HybridSearchResult]| -> Vec<String> {
             results.iter().map(|r| r.symbol.uid.clone()).collect()
         };
         let included = fuse_ranked(
-            bm25.clone(),
-            vector.clone(),
+            &keywords,
+            &vector,
             &HybridParams::with_tests(TestPolicy::include()),
             4,
+            false,
         );
         // RRF: t1 (both legs), then t2 and p3 tied at 1/62 (BM25 first), p1.
         assert_eq!(uids(&included), ["t1", "t2", "p3", "p1"]);
 
         let params = HybridParams::with_tests(TestPolicy::demote(0.25));
-        let demoted = fuse_ranked(bm25, vector, &params, 4);
+        let demoted = fuse_ranked(&keywords, &vector, &params, 4, true);
         // Fused order t1 t2 p3 p1 t3 p2; placed: t1 1 → 4 (ahead of p1 at
         // 4, which ranked lower before), t2 2 → 8, t3 5 → 20.
         assert_eq!(uids(&demoted), ["p3", "t1", "p1", "p2"]);
         // Fusion scores are kept, only the order changes.
         assert!(demoted[1].combined_score > demoted[0].combined_score);
+        // Ranks and scores of both legs; a trace only where asked for, and
+        // only for a keyword match.
+        assert_eq!(
+            (included[0].bm25_rank, included[0].vector_rank),
+            (Some(1), Some(1))
+        );
+        assert_eq!(included[0].bm25_score, Some(keywords.matches()[0].score));
+        assert!(included.iter().all(|r| r.explain.is_none()));
+        let traced: Vec<bool> = demoted.iter().map(|r| r.explain.is_some()).collect();
+        assert_eq!(traced, [false, true, true, true]);
     }
 
     /// The cross-encoder's order is reordered by the policy again, with the

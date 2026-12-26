@@ -35,10 +35,18 @@ impl MyceliumsMcp {
             Ok(symbol) if myceliums_core::navigation::is_code_definition(&symbol.kind) => {
                 myceliums_core::doc_mentions::mention_targets(&symbols, &[symbol])
             }
-            _ => search_symbols(&symbols, &params.query)
-                .into_iter()
-                .filter_map(|result| symbols.iter().find(|s| s.name == result.symbol.name))
-                .collect::<Vec<_>>(),
+            _ => {
+                // A hit stands for the first symbol of its name.
+                let mut first_of_name = HashMap::new();
+                for symbol in &symbols {
+                    first_of_name.entry(symbol.name.as_str()).or_insert(symbol);
+                }
+                KeywordRanking::new(&symbols, &params.query)
+                    .matches()
+                    .iter()
+                    .map(|hit| first_of_name[hit.symbol.name.as_str()])
+                    .collect::<Vec<_>>()
+            }
         };
 
         if matching_symbols.is_empty() {
@@ -54,51 +62,53 @@ impl MyceliumsMcp {
         }
 
         // Step 2: Find all Mentions relationships pointing to matched symbols
+        let by_uid: HashMap<&str, _> = symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
+        let mut mentions_of: HashMap<&str, Vec<_>> = HashMap::new();
+        for rel in &relationships {
+            if rel.kind == myceliums_storage::RelationshipKind::Mentions {
+                mentions_of.entry(&rel.target_uid).or_default().push(rel);
+            }
+        }
         let mut results = Vec::new();
         let mut source_uids = std::collections::HashSet::new();
 
         for matched_symbol in &matching_symbols {
-            for rel in &relationships {
-                // Look for Mentions relationships where target is our matched code symbol
-                if rel.kind == myceliums_storage::RelationshipKind::Mentions
-                    && rel.target_uid == matched_symbol.uid
+            let mentions = mentions_of.get(matched_symbol.uid.as_str());
+            for rel in mentions.into_iter().flatten() {
+                source_uids.insert(rel.source_uid.clone());
+
+                // Step 3: Find source symbol
+                let Some(source_symbol) = by_uid.get(rel.source_uid.as_str()) else {
+                    continue;
+                };
+                // Content symbols, and code symbols whose doc comment names
+                // the symbol (#180).
+                if !is_content_symbol(&source_symbol.kind)
+                    && !rel.metadata.contains(myceliums_core::doc_mentions::METHOD)
                 {
-                    source_uids.insert(rel.source_uid.clone());
+                    continue;
+                }
 
-                    // Step 3: Find source symbol
-                    if let Some(source_symbol) = symbols.iter().find(|s| s.uid == rel.source_uid) {
-                        // Content symbols, and code symbols whose doc
-                        // comment names the symbol (#180).
-                        if !is_content_symbol(&source_symbol.kind)
-                            && !rel.metadata.contains(myceliums_core::doc_mentions::METHOD)
-                        {
-                            continue;
-                        }
-
-                        // Step 4: Parse metadata and extract matches
-                        let matches_metadata = parse_mentions_metadata(&rel.metadata);
-                        for match_info in matches_metadata {
-                            let result_item = KnowledgeResultItem {
-                                source_name: source_symbol.name.clone(),
-                                source_kind: source_symbol.kind.to_string(),
-                                source_file: source_symbol.file_path.clone(),
-                                source_uid: source_symbol.uid.clone(),
-                                mentioned_symbol: matched_symbol.name.clone(),
-                                mentioned_kind: matched_symbol.kind.to_string(),
-                                mentioned_file: matched_symbol.file_path.clone(),
-                                mentioned_line: matched_symbol.start_line,
-                                mentioned_uid: matched_symbol.uid.clone(),
-                                match_context: if include_sources {
-                                    match_info.context.clone()
-                                } else {
-                                    String::new()
-                                },
-                                match_line: match_info.line,
-                                confidence: match_info.confidence,
-                            };
-                            results.push(result_item);
-                        }
-                    }
+                // Step 4: Parse metadata and extract matches
+                for match_info in parse_mentions_metadata(&rel.metadata) {
+                    results.push(KnowledgeResultItem {
+                        source_name: source_symbol.name.clone(),
+                        source_kind: source_symbol.kind.to_string(),
+                        source_file: source_symbol.file_path.clone(),
+                        source_uid: source_symbol.uid.clone(),
+                        mentioned_symbol: matched_symbol.name.clone(),
+                        mentioned_kind: matched_symbol.kind.to_string(),
+                        mentioned_file: matched_symbol.file_path.clone(),
+                        mentioned_line: matched_symbol.start_line,
+                        mentioned_uid: matched_symbol.uid.clone(),
+                        match_context: if include_sources {
+                            match_info.context.clone()
+                        } else {
+                            String::new()
+                        },
+                        match_line: match_info.line,
+                        confidence: match_info.confidence,
+                    });
                 }
             }
         }

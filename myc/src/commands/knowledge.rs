@@ -2,7 +2,7 @@
 
 use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::Result;
-use myceliums_core::search_symbols;
+use myceliums_core::KeywordRanking;
 use std::collections::HashMap;
 
 pub(crate) async fn cmd_knowledge(query: &str, repo: Option<&str>, limit: usize) -> Result<()> {
@@ -13,18 +13,16 @@ pub(crate) async fn cmd_knowledge(query: &str, repo: Option<&str>, limit: usize)
     let symbols = graph.symbols().await?;
     let relationships = graph.relationships().await?;
 
-    // Search for matching code symbols
-    let search_results = search_symbols(&symbols, query);
-
     // Build UID lookup
     let uid_to_symbol: HashMap<&str, &myceliums_storage::CodeSymbol> =
         symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
 
     // Find Mentions relationships targeting matched symbols
-    let matched_uids: std::collections::HashSet<&str> = search_results
+    let matched_uids: std::collections::HashSet<&str> = KeywordRanking::new(&symbols, query)
+        .matches()
         .iter()
         .take(50)
-        .map(|r| r.symbol.uid.as_str())
+        .map(|hit| hit.symbol.uid.as_str())
         .collect();
 
     let mention_rels: Vec<&myceliums_storage::Relationship> = relationships

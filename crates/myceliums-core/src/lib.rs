@@ -26,8 +26,8 @@
 //!
 //! // 4. Search the indexed symbols
 //! let symbols = analyzer.store().get_symbols().await?;
-//! let hits = myceliums_core::search_symbols(&symbols, "authenticate user");
-//! for hit in &hits {
+//! let ranking = myceliums_core::KeywordRanking::new(&symbols, "authenticate user");
+//! for hit in ranking.matches().iter().take(10) {
 //!     println!("{} (score {:.2})", hit.symbol.name, hit.score);
 //! }
 //! # Ok(())
@@ -252,7 +252,8 @@ pub use process::{ProcessFilter, ProcessTracer};
 pub use progress::{AnalysisPhase, ProgressReporter, SilentReporter};
 pub use rename::RenamePlan;
 pub use search::{
-    search_symbols, search_symbols_explain, search_symbols_ranked, SearchExplain, TermScore,
+    search_symbols, search_symbols_explain, search_symbols_ranked, KeywordMatch, KeywordRanking,
+    SearchExplain, TermScore,
 };
 /// Service layer: store lifecycle, repo resolution, and graph assembly for
 /// transport adapters. See the crate-level "Service Layer" section.

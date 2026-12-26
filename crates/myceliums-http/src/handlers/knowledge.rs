@@ -12,7 +12,7 @@ use axum::{
     Json,
 };
 use myceliums_core::mentions::MentionMetadata;
-use myceliums_core::search::search_symbols_ranked;
+use myceliums_core::KeywordRanking;
 use myceliums_storage::RelationshipKind;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -67,13 +67,14 @@ pub(crate) async fn query_knowledge(
     let relationships = graph.relationships().await.map_err(|e| repo.error(e))?;
 
     let limit = body.limit.unwrap_or(20);
-    let search_results = search_symbols_ranked(&symbols, &body.query, false, &tests);
 
     // Collect UIDs of matching symbols (up to limit)
-    let matched_uids: std::collections::HashSet<String> = search_results
+    let matched_uids: std::collections::HashSet<&str> = KeywordRanking::new(&symbols, &body.query)
+        .reordered(&tests)
+        .matches()
         .iter()
         .take(limit)
-        .map(|r| r.symbol.uid.clone())
+        .map(|hit| hit.symbol.uid.as_str())
         .collect();
 
     // Build symbol lookup map
@@ -88,7 +89,7 @@ pub(crate) async fn query_knowledge(
         if rel.kind != RelationshipKind::Mentions {
             continue;
         }
-        if !matched_uids.contains(&rel.target_uid) {
+        if !matched_uids.contains(rel.target_uid.as_str()) {
             continue;
         }
 
