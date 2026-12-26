@@ -48,14 +48,21 @@ pub struct Prompt {
 impl Prompt {
     /// The user's own words in `prompt`, which may also hold pasted text, a
     /// message of another agent or what an editor adds. `None` when they are a
-    /// command for the agent, too long for a question, or say nothing that an
-    /// index could know ("what do you mean?").
+    /// command for the agent, too long for a question, or say so little
+    /// ("yes", "what do you mean?") that no index can fit them.
     pub fn new(prompt: &str) -> Option<Self> {
         let words = own_words(prompt).trim().to_string();
         if words.is_empty() || words.chars().count() > MAX_CHARS || is_command(&words) {
             return None;
         }
-        (!Question::new(&words).only_asks).then_some(Self { words })
+        let prompt = Self { words };
+        let question = Question::new(&prompt.words);
+        let best = Fit {
+            named: !question.identifiers.is_empty() || !question.files.is_empty(),
+            share: if question.only_asks { 0.0 } else { 1.0 },
+            words: question.terms.len(),
+        };
+        prompt.is_about(best).then_some(prompt)
     }
 
     /// The words, as a question for [`Explorer`](super::Explorer).
@@ -142,7 +149,7 @@ mod tests {
         );
         assert_eq!(
             question("fix the session store\n```\nTypeError: login\n```\nplease").as_deref(),
-            Some("fix the session store\nplease")
+            Some("fix the session store\n\nplease")
         );
         assert_eq!(
             question("> how does login work\nno, the session store").as_deref(),
@@ -171,12 +178,17 @@ mod tests {
             "yes",
             "what do you mean?",
             "warum?",
-            "ja, mach das so",
+            "ja bitte",
+            "weiter",
         ] {
             assert_eq!(question(prompt), None, "{prompt:?}");
         }
         assert_eq!(question(&"session ".repeat(300)), None, "too long");
         assert!(question("/src/session.rs panics on logout").is_some());
+        // One word is enough when it is a name, or how it works is asked.
+        for prompt in ["SessionStore", "session.ts", "explain sessions"] {
+            assert!(question(prompt).is_some(), "{prompt:?}");
+        }
     }
 
     #[test]
