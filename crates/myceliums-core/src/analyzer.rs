@@ -396,16 +396,6 @@ impl Analyzer {
         crate::name_refs::kept_into(&refs, &targets, &changed)
     }
 
-    /// Run a full analysis of the repository.
-    ///
-    /// Walks all source files, parses them, builds the call graph, and
-    /// optionally generates embeddings for semantic search. Returns an
-    /// [`AnalysisResult`] with counts of indexed entities.
-    ///
-    /// When `batch_size > 0` (the default), symbols, files, and relationships
-    /// are flushed to the store in fixed-size batches during analysis instead
-    /// of being held until the very end. This caps peak memory usage for large
-    /// repositories while keeping the `CallResolver` fully populated.
     /// Resolve the embedding configuration for this run and prepare the
     /// store for it (vector column dimension, table rebuild on model
     /// change). Returns `None` when embeddings are skipped.
@@ -820,13 +810,6 @@ impl Analyzer {
         let mut skipped_count: usize = 0;
         let mut skip_reasons: HashMap<FileSkipReason, usize> = HashMap::new();
 
-        // Batched-write cursors — track how many symbols/files have already
-        // been flushed to the store so we can write incrementally while
-        // keeping the full Vecs around for post-processing (rationale,
-        // CONTAINED_BY, mentions, embeddings).
-        let mut symbols_written: usize = 0;
-        let mut files_written: usize = 0;
-
         // Report: discovering files
         if let Some(ref p) = self.progress {
             p.report(AnalysisPhase::Discovering);
@@ -1134,18 +1117,6 @@ impl Analyzer {
                 &file_result.parse_result.declared,
             );
             all_imports.extend(file_result.parse_result.imports);
-
-            // Flush symbols and files in batches during parsing
-            if config.batch_size > 0 && all_symbols.len() - symbols_written >= config.batch_size {
-                let batch = &all_symbols[symbols_written..];
-                self.store.store_symbols(batch).await?;
-                symbols_written = all_symbols.len();
-            }
-            if config.batch_size > 0 && all_files.len() - files_written >= config.batch_size {
-                let batch = &all_files[files_written..];
-                self.store.store_files(batch).await?;
-                files_written = all_files.len();
-            }
         }
 
         // Phase 4: Handle Jupyter notebooks sequentially
@@ -1220,18 +1191,6 @@ impl Analyzer {
                 all_rationales.push((rel_path, result.rationales));
             }
             all_imports.extend(result.imports);
-
-            // Flush notebook symbols and files in batches
-            if config.batch_size > 0 && all_symbols.len() - symbols_written >= config.batch_size {
-                let batch = &all_symbols[symbols_written..];
-                self.store.store_symbols(batch).await?;
-                symbols_written = all_symbols.len();
-            }
-            if config.batch_size > 0 && all_files.len() - files_written >= config.batch_size {
-                let batch = &all_files[files_written..];
-                self.store.store_files(batch).await?;
-                files_written = all_files.len();
-            }
         }
 
         // Phase 5: Handle special files sequentially (email, MBOX, PDF)
@@ -1364,18 +1323,6 @@ impl Analyzer {
             }
         }
 
-        // Flush any un-written symbols and files accumulated during special-file parsing
-        if config.batch_size > 0 && symbols_written < all_symbols.len() {
-            let batch = &all_symbols[symbols_written..];
-            self.store.store_symbols(batch).await?;
-            symbols_written = all_symbols.len();
-        }
-        if config.batch_size > 0 && files_written < all_files.len() {
-            let batch = &all_files[files_written..];
-            self.store.store_files(batch).await?;
-            files_written = all_files.len();
-        }
-
         let parsing_ms = parsing_timer.elapsed_ms();
         if skipped_count > 0 {
             warn!(
@@ -1450,53 +1397,9 @@ impl Analyzer {
             warn!("cannot record the call resolution statistics: {e}");
         }
 
-        // Build CONTAINED_BY relationships (symbol -> file)
-        let mut contained_by_rels: Vec<Relationship> = Vec::new();
-        for sym in &all_symbols {
-            if let Some(file) = all_files.iter().find(|f| f.path == sym.file_path) {
-                contained_by_rels.push(Relationship {
-                    uid: Uuid::new_v4().to_string(),
-                    source_uid: sym.uid.clone(),
-                    target_uid: file.uid.clone(),
-                    kind: RelationshipKind::ContainedBy,
-                    repo_id: self.store.repo_id().to_string(),
-                    metadata: String::new(),
-                });
-            }
-        }
+        let contained_by_rels = contained_by(&all_symbols, &all_files, self.store.repo_id());
 
-        // Build MEMBER_OF relationships (method/field -> parent class/struct)
-        // Derives parent from qualified_name (e.g. "MyClass::my_method" → parent "MyClass")
-        let mut member_of_rels: Vec<Relationship> = Vec::new();
-        {
-            let mut by_file_name: std::collections::HashMap<(&str, &str), &str> =
-                std::collections::HashMap::new();
-            for sym in &all_symbols {
-                by_file_name.insert(
-                    (sym.file_path.as_str(), sym.name.as_str()),
-                    sym.uid.as_str(),
-                );
-            }
-
-            for sym in &all_symbols {
-                if let Some(parent_short) = member_parent_short(&sym.qualified_name) {
-                    if let Some(&parent_uid) =
-                        by_file_name.get(&(sym.file_path.as_str(), parent_short))
-                    {
-                        if parent_uid != sym.uid {
-                            member_of_rels.push(Relationship {
-                                uid: Uuid::new_v4().to_string(),
-                                source_uid: sym.uid.clone(),
-                                target_uid: parent_uid.to_string(),
-                                kind: RelationshipKind::MemberOf,
-                                repo_id: self.store.repo_id().to_string(),
-                                metadata: String::new(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let member_of_rels = compute_member_of_relationships(&all_symbols, self.store.repo_id());
         if !member_of_rels.is_empty() {
             info!("Created {} MEMBER_OF relationships", member_of_rels.len());
         }
@@ -1607,18 +1510,8 @@ impl Analyzer {
         );
         self.store.store_files(&name_refs.config_files).await?;
 
-        // Store remaining symbols, files, and all relationships.
-        // When batch_size > 0, most symbols/files were already flushed during
-        // parsing — only post-processing additions (rationale, conversation)
-        // remain. When batch_size == 0, nothing was flushed yet.
-        if symbols_written < all_symbols.len() {
-            self.store
-                .store_symbols(&all_symbols[symbols_written..])
-                .await?;
-        }
-        if files_written < all_files.len() {
-            self.store.store_files(&all_files[files_written..]).await?;
-        }
+        self.store.store_symbols(&all_symbols).await?;
+        self.store.store_files(&all_files).await?;
 
         let mut all_rels = call_rels;
         all_rels.extend(override_rels);
@@ -1629,24 +1522,7 @@ impl Analyzer {
         all_rels.extend(mention_rels);
         all_rels.extend(name_refs.relationships);
 
-        // Write relationships in batches when configured
-        if config.batch_size > 0 {
-            let mut rels_written: usize = 0;
-            while all_rels.len() - rels_written >= config.batch_size {
-                let end = rels_written + config.batch_size;
-                self.store
-                    .store_relationships(&all_rels[rels_written..end])
-                    .await?;
-                rels_written = end;
-            }
-            if rels_written < all_rels.len() {
-                self.store
-                    .store_relationships(&all_rels[rels_written..])
-                    .await?;
-            }
-        } else {
-            self.store.store_relationships(&all_rels).await?;
-        }
+        self.store.store_relationships(&all_rels).await?;
 
         let graph_construction_ms = graph_construction_timer.elapsed_ms();
         info!(
@@ -1786,13 +1662,21 @@ impl Analyzer {
     ) -> (Vec<CodeSymbol>, Vec<Relationship>) {
         let mut rationale_symbols = Vec::new();
         let mut rationale_rels = Vec::new();
+        let mut symbols_of: HashMap<&str, Vec<&CodeSymbol>> = file_rationales
+            .iter()
+            .map(|(path, _)| (path.as_str(), Vec::new()))
+            .collect();
+        for symbol in all_symbols {
+            if symbol.kind != SymbolKind::Rationale {
+                if let Some(of_file) = symbols_of.get_mut(symbol.file_path.as_str()) {
+                    of_file.push(symbol);
+                }
+            }
+        }
 
         for (file_path, rationales) in file_rationales {
             // Collect code symbols in this file, sorted by start_line
-            let mut file_symbols: Vec<&CodeSymbol> = all_symbols
-                .iter()
-                .filter(|s| s.file_path == *file_path && s.kind != SymbolKind::Rationale)
-                .collect();
+            let mut file_symbols = symbols_of[file_path.as_str()].clone();
             file_symbols.sort_by_key(|s| s.start_line);
 
             for rat in rationales {
@@ -2305,51 +2189,9 @@ impl Analyzer {
         // Overrides among the changed files only, like their calls (#190).
         let override_rels = resolver.resolve_overrides(self.store.repo_id());
 
-        // Build CONTAINED_BY relationships
-        let mut contained_by_rels: Vec<Relationship> = Vec::new();
-        for sym in &all_symbols {
-            if let Some(file) = all_files.iter().find(|f| f.path == sym.file_path) {
-                contained_by_rels.push(Relationship {
-                    uid: Uuid::new_v4().to_string(),
-                    source_uid: sym.uid.clone(),
-                    target_uid: file.uid.clone(),
-                    kind: RelationshipKind::ContainedBy,
-                    repo_id: self.store.repo_id().to_string(),
-                    metadata: String::new(),
-                });
-            }
-        }
+        let contained_by_rels = contained_by(&all_symbols, &all_files, self.store.repo_id());
 
-        // Build MEMBER_OF relationships (method/field -> parent class/struct)
-        let mut member_of_rels_inc: Vec<Relationship> = Vec::new();
-        {
-            let mut by_file_name: std::collections::HashMap<(&str, &str), &str> =
-                std::collections::HashMap::new();
-            for sym in &all_symbols {
-                by_file_name.insert(
-                    (sym.file_path.as_str(), sym.name.as_str()),
-                    sym.uid.as_str(),
-                );
-            }
-            for sym in &all_symbols {
-                if let Some(parent_short) = member_parent_short(&sym.qualified_name) {
-                    if let Some(&parent_uid) =
-                        by_file_name.get(&(sym.file_path.as_str(), parent_short))
-                    {
-                        if parent_uid != sym.uid {
-                            member_of_rels_inc.push(Relationship {
-                                uid: Uuid::new_v4().to_string(),
-                                source_uid: sym.uid.clone(),
-                                target_uid: parent_uid.to_string(),
-                                kind: RelationshipKind::MemberOf,
-                                repo_id: self.store.repo_id().to_string(),
-                                metadata: String::new(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let member_of_rels = compute_member_of_relationships(&all_symbols, self.store.repo_id());
 
         // Extract cross-domain mentions
         let mut mention_rels =
@@ -2417,7 +2259,7 @@ impl Analyzer {
         let mut all_rels = call_rels;
         all_rels.extend(override_rels);
         all_rels.extend(contained_by_rels);
-        all_rels.extend(member_of_rels_inc);
+        all_rels.extend(member_of_rels);
         all_rels.extend(rationale_rels);
         all_rels.extend(email_rels);
         all_rels.extend(mention_rels);
@@ -3195,6 +3037,28 @@ fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLangua
         files.push((entry.into_path(), lang));
     }
     files
+}
+
+/// The CONTAINED_BY relationships of `symbols`: each symbol to the file it is in.
+fn contained_by(symbols: &[CodeSymbol], files: &[FileNode], repo_id: &str) -> Vec<Relationship> {
+    let mut file_uids: HashMap<&str, &str> = HashMap::with_capacity(files.len());
+    for file in files {
+        file_uids.entry(&file.path).or_insert(&file.uid);
+    }
+    symbols
+        .iter()
+        .filter_map(|symbol| {
+            let file_uid = file_uids.get(symbol.file_path.as_str())?;
+            Some(Relationship {
+                uid: Uuid::new_v4().to_string(),
+                source_uid: symbol.uid.clone(),
+                target_uid: file_uid.to_string(),
+                kind: RelationshipKind::ContainedBy,
+                repo_id: repo_id.to_string(),
+                metadata: String::new(),
+            })
+        })
+        .collect()
 }
 
 /// Extract the immediate parent's short name from a member `qualified_name`.
@@ -4237,7 +4101,7 @@ public class Uses {
         fs::set_permissions(&restricted, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
-    // ── MemberOf relationship tests ──────────────────────────────────
+    // ── Relationships derived from the symbols alone ─────────────────
 
     fn make_code_symbol(uid: &str, name: &str, qualified_name: &str, file: &str) -> CodeSymbol {
         CodeSymbol {
@@ -4253,6 +4117,62 @@ public class Uses {
             repo_id: "test".to_string(),
             metadata: None,
         }
+    }
+
+    /// Each symbol belongs to the file with its path: the first one, should
+    /// two have it, and none when no file has.
+    #[test]
+    fn a_symbol_is_contained_by_the_file_with_its_path() {
+        let file = |uid: &str, path: &str| FileNode {
+            uid: uid.to_string(),
+            path: path.to_string(),
+            language: "rust".to_string(),
+            repo_id: "test".to_string(),
+            num_symbols: 1,
+        };
+        let files = [
+            file("f1", "src/a.rs"),
+            file("f2", "src/b.rs"),
+            file("f3", "src/b.rs"),
+        ];
+        let symbols = [
+            make_code_symbol("s1", "one", "one", "src/b.rs"),
+            make_code_symbol("s2", "two", "two", "src/a.rs"),
+            make_code_symbol("s3", "three", "three", "src/gone.rs"),
+        ];
+        let rels = contained_by(&symbols, &files, "test");
+        let edges: Vec<(&str, &str)> = rels
+            .iter()
+            .map(|r| (r.source_uid.as_str(), r.target_uid.as_str()))
+            .collect();
+        assert_eq!(edges, [("s1", "f2"), ("s2", "f1")]);
+    }
+
+    /// A rationale comment explains the next symbol of its own file, wherever
+    /// the symbols of other files are.
+    #[test]
+    fn a_rationale_explains_the_next_symbol_of_its_file() {
+        let at = |uid: &str, file: &str, line: u32| CodeSymbol {
+            start_line: line,
+            ..make_code_symbol(uid, uid, uid, file)
+        };
+        let why = |line: u32| ParsedRationale {
+            prefix: crate::parser::RationalePrefix::Why,
+            text: "it is faster".to_string(),
+            line,
+        };
+        let symbols = [
+            at("late", "src/a.rs", 30),
+            at("elsewhere", "src/b.rs", 6),
+            at("next", "src/a.rs", 10),
+            at("before", "src/a.rs", 2),
+        ];
+        let rationales = [("src/a.rs".to_string(), vec![why(5), why(40)])];
+        let (nodes, rels) = Analyzer::build_rationale_nodes(&rationales, &symbols, "test");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(rels.len(), 1, "nothing follows the second comment");
+        assert_eq!(rels[0].source_uid, nodes[0].uid);
+        assert_eq!(rels[0].target_uid, "next");
     }
 
     #[test]

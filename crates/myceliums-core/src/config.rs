@@ -150,12 +150,16 @@ pub struct AnalysisSection {
     /// File name patterns to skip (e.g., "min.js", "bundle.js").
     #[serde(default = "AnalysisSection::default_skip_patterns")]
     pub skip_patterns: Vec<String>,
-    /// Number of items to buffer before flushing a batch to storage.
-    #[serde(default = "AnalysisSection::default_batch_size")]
-    pub batch_size: usize,
-    /// Capacity of the async channel between producers and the batch writer.
-    #[serde(default = "AnalysisSection::default_channel_buffer_size")]
-    pub channel_buffer_size: usize,
+    /// Deprecated and ignored. The index is written in as few portions as
+    /// possible: small ones saved no memory and took most of the time of an
+    /// analysis (#184). Still accepted so existing `.myceliums.toml` files
+    /// parse, and never written by `myc init`. [`ProjectConfig::load`] logs a
+    /// deprecation warning for any value but the one `myc init` used to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    /// Deprecated and ignored like `batch_size`; it never had an effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_buffer_size: Option<usize>,
     /// Use DSL-driven parsing for supported languages (Python, Go).
     /// When false (default), uses hand-coded extractors.
     #[serde(default)]
@@ -232,8 +236,8 @@ impl Default for AnalysisSection {
             parse_timeout_secs: Self::default_parse_timeout_secs(),
             max_line_length_bytes: Self::default_max_line_length_bytes(),
             skip_patterns: Self::default_skip_patterns(),
-            batch_size: Self::default_batch_size(),
-            channel_buffer_size: Self::default_channel_buffer_size(),
+            batch_size: None,
+            channel_buffer_size: None,
             use_dsl: false,
             scip: Vec::new(),
             ann_threshold: None,
@@ -276,14 +280,6 @@ impl AnalysisSection {
             "bundle.js".into(),
             "map".into(),
         ]
-    }
-
-    fn default_batch_size() -> usize {
-        500
-    }
-
-    fn default_channel_buffer_size() -> usize {
-        8
     }
 
     fn default_embedding_batch_size() -> usize {
@@ -334,8 +330,8 @@ impl ProjectConfig {
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
         let config: ProjectConfig =
             toml::from_str(&content).with_context(|| "Failed to parse .myceliums.toml")?;
-        if let Some(threshold) = config.analysis.ann_threshold {
-            tracing::warn!("{}", ann_threshold_deprecation(path, threshold));
+        for warning in deprecation_warnings(path, &config.analysis) {
+            tracing::warn!("{warning}");
         }
         Ok(config)
     }
@@ -349,14 +345,39 @@ impl ProjectConfig {
     }
 }
 
-/// The warning [`ProjectConfig::load`] logs when `analysis.ann_threshold` is set.
-fn ann_threshold_deprecation(path: &Path, threshold: usize) -> String {
-    format!(
-        "{}: `analysis.ann_threshold = {threshold}` is deprecated and ignored — vector \
-         search is exact at every repository size and no ANN index is built. \
-         Remove the line.",
-        path.display()
-    )
+/// The warnings [`ProjectConfig::load`] logs for settings that do nothing any
+/// more. `myc init` used to write `batch_size = 500` and
+/// `channel_buffer_size = 8`: nobody chose those, so they get no warning.
+fn deprecation_warnings(path: &Path, analysis: &AnalysisSection) -> Vec<String> {
+    let in_portions = "an analysis writes its index in as few portions as possible, \
+                       which needs no more memory";
+    [
+        (
+            "ann_threshold",
+            analysis.ann_threshold,
+            "vector search is exact at every repository size and no ANN index is built",
+        ),
+        (
+            "batch_size",
+            analysis.batch_size.filter(|&n| n != 500),
+            in_portions,
+        ),
+        (
+            "channel_buffer_size",
+            analysis.channel_buffer_size.filter(|&n| n != 8),
+            in_portions,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(setting, value, reason)| {
+        let value = value?;
+        Some(format!(
+            "{}: `analysis.{setting} = {value}` is deprecated and ignored — {reason}. \
+             Remove the line.",
+            path.display()
+        ))
+    })
+    .collect()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────
@@ -384,11 +405,37 @@ mod tests {
         std::fs::write(&path, "[analysis]\nann_threshold = 10000\n").unwrap();
         let cfg = ProjectConfig::load(&path).unwrap();
         assert_eq!(cfg.analysis.ann_threshold, Some(10_000));
-        let warning = ann_threshold_deprecation(&path, 10_000);
-        assert!(warning.contains("deprecated") && warning.contains(".myceliums.toml"));
+        let warnings = deprecation_warnings(&path, &cfg.analysis);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("deprecated") && warnings[0].contains(".myceliums.toml"));
 
         let template = toml::to_string_pretty(&ProjectConfig::default()).unwrap();
         assert!(!template.contains("ann_threshold"), "{template}");
+    }
+
+    /// Issue #184: the portions an index is written in are no setting any
+    /// more. A file from an older `myc init` stays silent, a value somebody
+    /// chose does not.
+    #[test]
+    fn deprecated_batch_settings_still_parse_and_warn_only_when_somebody_chose_them() {
+        let warnings_of = |lines: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(CONFIG_FILENAME);
+            std::fs::write(&path, format!("[analysis]\n{lines}\n")).unwrap();
+            let cfg = ProjectConfig::load(&path).unwrap();
+            deprecation_warnings(&path, &cfg.analysis)
+        };
+        let from_init = warnings_of("batch_size = 500\nchannel_buffer_size = 8");
+        assert!(from_init.is_empty(), "{from_init:?}");
+
+        let chosen = warnings_of("batch_size = 50\nchannel_buffer_size = 2");
+        assert_eq!(chosen.len(), 2, "{chosen:?}");
+        assert!(chosen[0].contains("`analysis.batch_size = 50` is deprecated and ignored"));
+        assert!(chosen[1].contains("`analysis.channel_buffer_size = 2`"));
+
+        let template = toml::to_string_pretty(&ProjectConfig::default()).unwrap();
+        assert!(!template.contains("\nbatch_size"), "{template}");
+        assert!(!template.contains("channel_buffer_size"), "{template}");
     }
 
     #[test]

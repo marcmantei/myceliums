@@ -86,7 +86,6 @@ pub mod adr;
 pub mod analyzer;
 pub mod arch_diagram;
 pub mod arch_lint;
-pub mod batch_writer;
 pub mod cache;
 /// Degree, betweenness, closeness and eigenvector centrality.
 pub mod centrality;
