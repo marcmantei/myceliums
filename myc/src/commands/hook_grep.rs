@@ -24,8 +24,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use myceliums_core::navigation::{is_callable, is_navigable, resolve_definition, Resolution};
-use myceliums_storage::{RelationshipKind, RepoRegistry, Store, SymbolLocation};
+use myceliums_core::navigation::{is_callable, is_navigable, resolve_definition, Resolution, FLOW};
+use myceliums_storage::{RepoRegistry, Store, SymbolLocation};
 
 use super::hook_input;
 
@@ -685,7 +685,12 @@ async fn lookup(
         }
         let callers = if definitions.len() == 1 && is_callable(&definitions[0].kind) {
             let uids = vec![definitions[0].uid.clone()];
-            Some(store.count_incoming(&uids, RelationshipKind::Calls).await?)
+            // Whatever `myc callers` lists.
+            let mut callers = 0;
+            for kind in FLOW {
+                callers += store.count_incoming(&uids, kind).await?;
+            }
+            Some(callers)
         } else {
             None
         };

@@ -264,7 +264,7 @@ myc impact src/query.rs --json
 
 ### `myc callers` / `myc callees`
 
-Compact, one-shot answers for agents and hooks: the callers (or callees) of a symbol with file:line, ending with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files that changed since the analysis are [read first](../guides/current-index.md). An ambiguous name lists its candidate definitions with file:line (exit code 2); an unknown name suggests similar ones (exit code 1). Without `--repo`, the index covering the working directory is used, never another repository.
+Compact, one-shot answers for agents and hooks: the callers (or callees) of a symbol with file:line, ending with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files that changed since the analysis are [read first](../guides/current-index.md). What runs the symbol without calling it is listed too, with how and where (`(value, line 8)`, `(component, line 12)`); code outside every function, like a test block, is listed as its file ([uses without a call](../guides/call-resolution-limitations.md#uses-without-a-call-220)). An ambiguous name lists its candidate definitions with file:line (exit code 2); an unknown name suggests similar ones (exit code 1). Without `--repo`, the index covering the working directory is used, never another repository.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|

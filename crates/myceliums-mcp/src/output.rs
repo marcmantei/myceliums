@@ -581,8 +581,12 @@ pub struct CallerItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     /// How the CALLS edge reaching this symbol was resolved:
-    /// exact | import | name-match | ambiguous | dispatch.
+    /// exact | import | name-match | ambiguous | dispatch; or how it is used
+    /// without a call: value | component | decorator | top-level.
     pub resolved: String,
+    /// The line of a use without a call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_line: Option<u32>,
     /// For `resolved: dispatch`: through which overridden method, and how
     /// likely (`via Base.m, confidence 0.8`; #190).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -623,8 +627,12 @@ pub struct CalleeItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     /// How the CALLS edge reaching this symbol was resolved:
-    /// exact | import | name-match | ambiguous | dispatch.
+    /// exact | import | name-match | ambiguous | dispatch; or how it is used
+    /// without a call: value | component | decorator | top-level.
     pub resolved: String,
+    /// The line of a use without a call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_line: Option<u32>,
     /// For `resolved: dispatch`: through which overridden method, and how
     /// likely (`via Base.m, confidence 0.8`; #190).
     #[serde(skip_serializing_if = "Option::is_none")]

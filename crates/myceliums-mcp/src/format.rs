@@ -363,7 +363,8 @@ pub fn format_processes(processes: &[ProcessItem]) -> String {
 /// each section is sorted first: pages are the same on every call.
 pub fn format_impact_report(report: &myceliums_core::ImpactReport, page: Page) -> String {
     const CHANGED: &str = "Changed:";
-    const AFFECTED: &str = "Affected via name-resolved CALLS edges (verify common names):";
+    const AFFECTED: &str =
+        "Affected via CALLS (name-resolved: verify common names), LEADS_TO and IMPORTS edges:";
     const FILES: &str = "Files:";
 
     let mut changed: Vec<_> = report.directly_changed.iter().collect();
@@ -620,19 +621,6 @@ fn symbol_line(s: &myceliums_storage::CodeSymbol) -> String {
     )
 }
 
-/// ` (resolved: name-match)` for a CALLS edge that was matched by name only;
-/// ` (dispatch via Base.m, confidence 0.8)` for a call that reaches its
-/// target through dynamic dispatch (#190).
-fn heuristic_mark(resolved: Option<&str>) -> String {
-    match resolved {
-        Some(label) if label.starts_with("dispatch") => format!(" ({label})"),
-        Some(label) if crate::repo::CallLabels::is_heuristic(label) => {
-            format!(" (resolved: {label})")
-        }
-        _ => String::new(),
-    }
-}
-
 /// `qualified_name kind :start-end`: a hit on a line under its file's
 /// heading (see [`group_by_file`]).
 fn hit_line(s: &myceliums_storage::CodeSymbol) -> String {
@@ -720,10 +708,10 @@ pub fn format_call_chains(
         Ok(chains) => chains,
         Err(none) => {
             return format!(
-                "No call chain from {} to {} within {max_depth} calls (CALLS edges, followed from \
-                 from_symbol towards to_symbol; {} symbols reached).\n\n{gaps}Calls the resolver \
-                 cannot see (callbacks, dynamic dispatch, reflection) break chains: try the symbols \
-                 swapped, a larger max_depth, or find_callers of {}.",
+                "No call chain from {} to {} within {max_depth} calls (CALLS and LEADS_TO edges, \
+                 followed from from_symbol towards to_symbol; {} symbols reached).\n\n{gaps}Calls \
+                 the resolver cannot see (of a parameter or variable, reflection) break chains: try \
+                 the symbols swapped, a larger max_depth, or find_callers of {}.",
                 symbol_line(from),
                 symbol_line(to),
                 none.reached.len(),
@@ -737,9 +725,8 @@ pub fn format_call_chains(
         to.qualified_name,
         chains.len()
     );
-    for (i, (symbol, resolved)) in chains.shortest.iter().enumerate() {
+    for (i, (symbol, mark)) in chains.shortest.iter().enumerate() {
         let arrow = if i == 0 { "   " } else { "-> " };
-        let mark = heuristic_mark(resolved.as_deref());
         out.push_str(&format!("  {arrow}{}{mark}\n", symbol_line(symbol)));
     }
 
@@ -785,59 +772,53 @@ pub fn format_call_chains(
 /// replace the separate list of files).
 pub fn format_dependents(
     subject: &str,
-    hits: &[crate::navigation::Hit],
+    found: &crate::navigation::Walked,
     depth: u32,
     page: Page,
 ) -> String {
     const DIRECT: &str =
-        "Direct dependents (call or import it; update them if its signature changes):";
+        "Direct dependents (call, use or import it; update them if its signature changes):";
     const INDIRECT: &str = "Indirect dependents (depth 2+):";
 
-    let files: std::collections::BTreeSet<&str> =
-        hits.iter().map(|h| h.symbol.file_path.as_str()).collect();
-    let mut lines: Vec<(&str, &str, String)> = Vec::new();
-    for hit in hits {
-        let kind = if hit.edge.kind == myceliums_storage::RelationshipKind::Imports {
-            " [imports]"
-        } else {
-            ""
+    let line =
+        |what: String, depth: u32, via: Option<&myceliums_storage::CodeSymbol>, mark: String| {
+            if depth == 1 {
+                return (DIRECT, format!("{what}{mark}"));
+            }
+            let via = via.map(|v| format!(" via {}", v.name)).unwrap_or_default();
+            (INDIRECT, format!("{what} [depth {depth}{via}]{mark}"))
         };
-        let mark = hit.mark();
-        let file = hit.symbol.file_path.as_str();
-        if hit.depth == 1 {
-            lines.push((
-                DIRECT,
-                file,
-                format!("{}{kind}{mark}", hit_line(hit.symbol)),
-            ));
-        } else {
-            let via = hit
-                .via
-                .map(|v| format!(" via {}", v.name))
-                .unwrap_or_default();
-            lines.push((
-                INDIRECT,
-                file,
-                format!(
-                    "{} [depth {}{via}]{kind}{mark}",
-                    hit_line(hit.symbol),
-                    hit.depth
-                ),
-            ));
-        }
-    }
+    let lines: Vec<(&str, &str, String)> = found.list(
+        |hit| {
+            let imports = hit.edge.kind == myceliums_storage::RelationshipKind::Imports;
+            let kind = if imports { " [imports]" } else { "" };
+            let mark = format!("{kind}{}", hit.mark());
+            let (section, line) = line(hit_line(hit.symbol), hit.depth, hit.via, mark);
+            (section, hit.symbol.file_path.as_str(), line)
+        },
+        |used| {
+            let what = format!("{} File :{}", used.name(), used.lead.line);
+            let mark = format!(" ({})", used.lead.how.label());
+            let (section, line) = line(what, used.depth, used.via, mark);
+            (section, used.file.as_str(), line)
+        },
+    );
 
-    let direct = hits.iter().filter(|h| h.depth == 1).count();
+    let files: std::collections::BTreeSet<&str> = lines.iter().map(|(_, file, _)| *file).collect();
+    let direct = lines
+        .iter()
+        .filter(|(section, ..)| *section == DIRECT)
+        .count();
     let mut out = format!(
         "Impact of changing {subject}: {} dependents ({direct} direct) in {} files, \
-         following incoming CALLS and IMPORTS edges up to depth {depth}.\n",
-        hits.len(),
+         following incoming CALLS, LEADS_TO and IMPORTS edges up to depth {depth}.\n",
+        lines.len(),
         files.len(),
     );
-    if hits.is_empty() {
+    if lines.is_empty() {
         out.push_str(
-            "\nNothing in the index calls or imports it. Calls the resolver cannot see \
-             (callbacks, dynamic dispatch, reflection) are not counted.\n",
+            "\nNothing in the index calls, uses or imports it. Calls the resolver cannot see \
+             (of a parameter or variable, reflection) are not counted.\n",
         );
         return out;
     }
@@ -854,8 +835,9 @@ pub struct ReviewSymbolEntry {
     pub start_line: u32,
     pub kind: String,
     pub source: Option<String>,
-    /// Resolution of the linking CALLS edge, when it is a name-based guess.
-    pub resolved: Option<&'static str>,
+    /// What to say about the linking edge
+    /// ([`edge_mark`](crate::navigation::edge_mark)).
+    pub mark: String,
 }
 
 pub struct ReviewContext {
@@ -918,13 +900,9 @@ pub fn format_review_context(ctx: &ReviewContext) -> String {
                 shorten_path(&entry.file_path, 40),
                 entry.start_line
             );
-            let resolved = entry
-                .resolved
-                .map(|r| format!(" (resolved: {r})"))
-                .unwrap_or_default();
             out.push_str(&format!(
                 "  {} {:<50} {}{}\n",
-                entry.kind, entry.signature, location, resolved
+                entry.kind, entry.signature, location, entry.mark
             ));
         }
     }
@@ -944,13 +922,9 @@ pub fn format_review_context(ctx: &ReviewContext) -> String {
                 shorten_path(&entry.file_path, 40),
                 entry.start_line
             );
-            let resolved = entry
-                .resolved
-                .map(|r| format!(" (resolved: {r})"))
-                .unwrap_or_default();
             out.push_str(&format!(
                 "  {} {:<50} {}{}\n",
-                entry.kind, entry.signature, location, resolved
+                entry.kind, entry.signature, location, entry.mark
             ));
         }
     }

@@ -206,6 +206,10 @@ pub enum RelationshipKind {
     /// A method overrides or implements a method of a base class or
     /// interface (#190): a call bound to the target may run the source.
     Overrides,
+    /// Control gets from the source to the target without a call in the code
+    /// (#220): a function passed as a value, a component in JSX, a decorator,
+    /// code outside every function.
+    LeadsTo,
 }
 
 impl std::fmt::Display for RelationshipKind {
@@ -225,6 +229,7 @@ impl std::fmt::Display for RelationshipKind {
             RelationshipKind::PartOfConversation => write!(f, "PART_OF_CONVERSATION"),
             RelationshipKind::Mentions => write!(f, "MENTIONS"),
             RelationshipKind::Overrides => write!(f, "OVERRIDES"),
+            RelationshipKind::LeadsTo => write!(f, "LEADS_TO"),
         }
     }
 }
@@ -248,6 +253,7 @@ impl FromStr for RelationshipKind {
             "PART_OF_CONVERSATION" => RelationshipKind::PartOfConversation,
             "MENTIONS" => RelationshipKind::Mentions,
             "OVERRIDES" => RelationshipKind::Overrides,
+            "LEADS_TO" => RelationshipKind::LeadsTo,
             _ => RelationshipKind::Calls,
         })
     }

@@ -38,8 +38,8 @@ use std::time::SystemTime;
 use tokio::sync::OnceCell;
 
 use myceliums_storage::{
-    resolve_index_dir, CodeSymbol, Community, FileNode, Process, Relationship, RelationshipKind,
-    RepoInfo, RepoRegistry, StorageError, Store,
+    resolve_index_dir, CodeSymbol, Community, FileNode, Process, Relationship, RepoInfo,
+    RepoRegistry, StorageError, Store,
 };
 
 use crate::error::MyceliumError;
@@ -1230,14 +1230,14 @@ impl GraphService {
 
         let uid_to_name = Self::build_symbol_lookup(&symbols);
 
-        // Callers: `Calls` edges whose target is this symbol.
+        // Callers: edges of `FLOW` whose target is this symbol.
         let callers = Self::stitch_call_edges(
             &relationships,
             &uid_to_name,
             |r| r.target_uid == symbol.uid,
             |r| r.source_uid.as_str(),
         );
-        // Callees: `Calls` edges whose source is this symbol.
+        // Callees: the same edges whose source is this symbol.
         let callees = Self::stitch_call_edges(
             &relationships,
             &uid_to_name,
@@ -1252,7 +1252,8 @@ impl GraphService {
         })
     }
 
-    /// Resolves the names on one end of matching `Calls` edges.
+    /// Resolves the names on one end of matching edges of
+    /// [`FLOW`](crate::navigation::FLOW).
     ///
     /// `matches` selects the relevant edges (e.g. those pointing at a symbol);
     /// `endpoint` picks which uid on the edge to resolve to a name. Edges whose
@@ -1266,7 +1267,7 @@ impl GraphService {
     ) -> Vec<String> {
         relationships
             .iter()
-            .filter(|r| r.kind == RelationshipKind::Calls && matches(r))
+            .filter(|r| crate::navigation::FLOW.contains(&r.kind) && matches(r))
             .filter_map(|r| uid_to_name.get(endpoint(r)).cloned())
             .collect()
     }
@@ -1275,6 +1276,7 @@ impl GraphService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myceliums_storage::RelationshipKind;
 
     /// See `RepoGraph::pause`.
     #[derive(Default)]

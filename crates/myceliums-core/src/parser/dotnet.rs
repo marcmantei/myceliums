@@ -418,6 +418,7 @@ impl SourceParser {
                     let callee = self.node_text(cmd_node, source).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(cmd_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,
@@ -432,6 +433,7 @@ impl SourceParser {
                     if !callee.is_empty() {
                         if let Some(caller) = scope {
                             calls.push(CallReference {
+                                name_at: name_position(cmd_node, &callee, source),
                                 caller_name: caller.to_string(),
                                 callee_name: callee,
                                 line: node.start_position().row as u32 + 1,
@@ -448,6 +450,7 @@ impl SourceParser {
                     let callee = self.node_text(cmd_node, source).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(cmd_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,
@@ -464,6 +467,7 @@ impl SourceParser {
                     let callee = self.node_text(name_node, source).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(name_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,
@@ -476,6 +480,7 @@ impl SourceParser {
                     let callee = self.node_text(member_node, source).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(member_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,

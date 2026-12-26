@@ -37,7 +37,9 @@ use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, SymbolKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-use crate::navigation::{is_code_definition, SymbolRef};
+use crate::leads_to::How;
+use crate::navigation::{is_code_definition, SymbolRef, FILE_KIND};
+use crate::parser::classify::is_test_path;
 use crate::search_threads;
 use crate::text::prefix_chars;
 use crate::tokenize::words;
@@ -140,6 +142,9 @@ pub struct CallStep {
     /// The line that calls it; none for a root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub called_at: Option<u32>,
+    /// How that line leads here, when it is no call (#220).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub how: Option<How>,
     /// The method the call names when dynamic dispatch leads here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
@@ -208,6 +213,13 @@ pub struct Caller {
     pub symbol: SymbolRef,
     /// The call was matched by name only.
     pub by_name_only: bool,
+}
+
+/// What calls or uses a symbol.
+enum User<'a> {
+    Symbol(&'a Link<'a>),
+    /// The code of a file outside every definition, by the line of the use.
+    File(&'a str, u32),
 }
 
 /// Answers questions about one index.
@@ -311,6 +323,7 @@ impl<'a> Explorer<'a> {
                         let now = excerpts.opened(caller)?.find(caller)?;
                         now.line_now(call.link.line?, caller)
                     }),
+                    how: link.and_then(|link| link.how),
                     through: link
                         .and_then(|link| link.through)
                         .map(|method| method.qualified_name.clone()),
@@ -335,21 +348,35 @@ impl<'a> Explorer<'a> {
             .take(MAX_DEPENDED_ON)
             .map(|&node| {
                 let callers = self.graph.callers(node).iter();
-                let mut others: Vec<&Link> = callers.filter(|link| is_other(link.to)).collect();
-                others.sort_by_key(|link| {
-                    let caller = &symbols[link.to];
-                    let place = (caller.file_path.as_str(), caller.start_line);
-                    (link.by_name_only, place)
+                let callers = callers.filter(|link| is_other(link.to)).map(User::Symbol);
+                let files = self.graph.files(node).iter();
+                let files = files.map(|(file, line)| User::File(file, *line));
+                let mut others: Vec<User> = callers.chain(files).collect();
+                others.sort_by_key(|user| match user {
+                    User::Symbol(link) => {
+                        let caller = &symbols[link.to];
+                        let place = (caller.file_path.as_str(), caller.start_line);
+                        (link.by_name_only, place)
+                    }
+                    User::File(file, line) => (false, (*file, *line)),
                 });
-                let (tests, callers): (Vec<&Link>, Vec<&Link>) = others
-                    .into_iter()
-                    .partition(|link| symbols[link.to].is_test());
-                let some = |links: &[&Link], most: usize| -> Vec<Caller> {
-                    let caller = |link: &&Link| Caller {
-                        symbol: self.symbol_now(link.to, excerpts),
-                        by_name_only: link.by_name_only,
+                let (tests, callers): (Vec<User>, Vec<User>) =
+                    others.into_iter().partition(|user| match user {
+                        User::Symbol(link) => symbols[link.to].is_test(),
+                        User::File(file, _) => is_test_path(file),
+                    });
+                let some = |users: &[User], most: usize| -> Vec<Caller> {
+                    let caller = |user: &User| match user {
+                        User::Symbol(link) => Caller {
+                            symbol: self.symbol_now(link.to, excerpts),
+                            by_name_only: link.by_name_only,
+                        },
+                        User::File(file, line) => Caller {
+                            symbol: SymbolRef::of_file(file, *line),
+                            by_name_only: false,
+                        },
                     };
-                    links.iter().take(most).map(caller).collect()
+                    users.iter().take(most).map(caller).collect()
                 };
                 Dependents {
                     symbol: self.symbol_now(node, excerpts),
@@ -869,7 +896,10 @@ impl CallStep {
         let mut line = "  ".repeat(self.depth);
         line.push_str(&place(&self.symbol));
         if let Some(at) = self.called_at {
-            let _ = write!(line, ", called at line {at}");
+            let _ = match self.how {
+                Some(how) => write!(line, ", used at line {at} ({})", how.label()),
+                None => write!(line, ", called at line {at}"),
+            };
         }
         if let Some(method) = &self.through {
             let _ = write!(line, " via {method}");
@@ -926,8 +956,11 @@ impl Caller {
     }
 }
 
-/// `name file:line`.
+/// `name file:line`; of a file only the latter.
 fn place(symbol: &SymbolRef) -> String {
+    if symbol.kind == FILE_KIND {
+        return symbol.location();
+    }
     format!("{} {}", symbol.qualified_name, symbol.location())
 }
 
@@ -1395,9 +1428,15 @@ export class SessionStore {
             named(&symbols, "SessionStore.get"),
             named(&symbols, "SessionStore.expire"),
         );
+        // A test block, which is in no symbol (#220).
+        let mut test = call(expire, expire, 0, "");
+        test.source_uid = "a test file".to_string();
+        test.kind = RelationshipKind::LeadsTo;
+        test.metadata = r#"{"how":"top-level","line":9,"file":"src/api.test.ts"}"#.to_string();
         let calls = [
             call(get, expire, 5, "exact"),
             call(named(&symbols, "handle"), expire, 2, "exact"),
+            test,
         ];
         // Only `expire` and the class are shown.
         let depend = |files: &Texts| {
@@ -1411,17 +1450,18 @@ export class SessionStore {
         };
         assert_eq!(
             depend(&files),
-            "  SessionStore.expire: callers handle src/api.ts:1, SessionStore.get src/session.ts:4"
+            "  SessionStore.expire: callers handle src/api.ts:1, SessionStore.get src/session.ts:4; \
+             tests src/api.test.ts:9"
         );
         let moved = format!("// Sessions.\n{SESSION}");
         files.0.insert("src/session.ts".to_string(), moved);
-        assert!(depend(&files).ends_with("SessionStore.get src/session.ts:5"));
+        assert!(depend(&files).contains("SessionStore.get src/session.ts:5;"));
         // Who is gone calls nobody.
         let gone = SESSION.replace("  get(id: string)", "  fetch(id: string)");
         files.0.insert("src/session.ts".to_string(), gone);
         assert_eq!(
             depend(&files),
-            "  SessionStore.expire: callers handle src/api.ts:1"
+            "  SessionStore.expire: callers handle src/api.ts:1; tests src/api.test.ts:9"
         );
     }
 

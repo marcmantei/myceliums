@@ -1,6 +1,7 @@
 //! Cross-domain knowledge: document/email mentions, rationale comments, knowledge gaps.
 
 use super::prelude::*;
+use myceliums_core::navigation::{lead_of, FLOW};
 
 #[tool_router(router = knowledge_router, vis = "pub(crate)")]
 impl MyceliumsMcp {
@@ -281,8 +282,6 @@ impl MyceliumsMcp {
         let relationships = graph.relationships().await?;
         let communities = graph.communities().await?;
 
-        use myceliums_storage::RelationshipKind;
-
         let category_filter = params.category.map(GapCategory::as_str);
         let mut gaps: Vec<KnowledgeGapItem> = Vec::new();
 
@@ -290,15 +289,22 @@ impl MyceliumsMcp {
         let uid_to_sym: HashMap<&str, &myceliums_storage::CodeSymbol> =
             symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
 
-        // Build caller/callee adjacency
-        let mut callers_of: HashMap<&str, Vec<&str>> = HashMap::new();
+        // Build caller/callee adjacency, over calls and uses without a call.
+        // A caller is the file it is in: the code of a test block is in no
+        // symbol (#220).
+        let mut callers_of: HashMap<&str, Vec<String>> = HashMap::new();
         let mut callees_of: HashMap<&str, Vec<&str>> = HashMap::new();
         for rel in &relationships {
-            if rel.kind == RelationshipKind::Calls {
+            if FLOW.contains(&rel.kind) {
+                let caller = uid_to_sym.get(rel.source_uid.as_str());
+                let file = match caller {
+                    Some(caller) => Some(caller.file_path.clone()),
+                    None => lead_of(rel).and_then(|lead| lead.file),
+                };
                 callers_of
                     .entry(rel.target_uid.as_str())
                     .or_default()
-                    .push(rel.source_uid.as_str());
+                    .extend(file);
                 callees_of
                     .entry(rel.source_uid.as_str())
                     .or_default()
@@ -310,7 +316,7 @@ impl MyceliumsMcp {
         if category_filter.is_none() || category_filter == Some("untested") {
             let called_uids: std::collections::HashSet<&str> = relationships
                 .iter()
-                .filter(|r| r.kind == RelationshipKind::Calls)
+                .filter(|r| FLOW.contains(&r.kind))
                 .map(|r| r.target_uid.as_str())
                 .collect();
 
@@ -333,14 +339,9 @@ impl MyceliumsMcp {
                 let has_test_caller = callers_of
                     .get(sym.uid.as_str())
                     .map(|callers| {
-                        callers.iter().any(|caller_uid| {
-                            uid_to_sym
-                                .get(caller_uid)
-                                .map(|s| {
-                                    s.file_path.contains("test") || s.file_path.contains("spec")
-                                })
-                                .unwrap_or(false)
-                        })
+                        callers
+                            .iter()
+                            .any(|file| file.contains("test") || file.contains("spec"))
                     })
                     .unwrap_or(false);
 
@@ -406,7 +407,7 @@ impl MyceliumsMcp {
 
                 let external_edge_count = relationships
                     .iter()
-                    .filter(|r| r.kind == RelationshipKind::Calls)
+                    .filter(|r| FLOW.contains(&r.kind))
                     .filter(|r| {
                         let src_in = member_uids.contains(r.source_uid.as_str());
                         let tgt_in = member_uids.contains(r.target_uid.as_str());
@@ -521,7 +522,7 @@ impl MyceliumsMcp {
             let mut community_pair_bridges: HashMap<(String, String), Vec<&str>> = HashMap::new();
 
             for rel in &relationships {
-                if rel.kind != RelationshipKind::Calls {
+                if !FLOW.contains(&rel.kind) {
                     continue;
                 }
                 let src_comm = uid_to_community.get(rel.source_uid.as_str());

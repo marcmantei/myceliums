@@ -136,6 +136,7 @@ pub mod impact;
 #[cfg(feature = "embeddings")]
 pub mod index_build;
 pub mod index_scope;
+pub mod leads_to;
 pub mod llm;
 pub mod lock;
 pub mod mbox;

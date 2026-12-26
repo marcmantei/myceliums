@@ -23,7 +23,7 @@
 use anyhow::{bail, Context, Result};
 use myceliums_benchmarks::eval::prompts::{prompts, LabelledPrompt};
 use myceliums_benchmarks::eval::real_repos::{repos_dir, verify_checkout, RealRepoSet, Split};
-use myceliums_benchmarks::graph_eval::extract::{extract, Extraction};
+use myceliums_benchmarks::graph_eval::extract::extract;
 use myceliums_core::explore::{Explorer, Prompt};
 use myceliums_core::navigation::is_navigable;
 use std::path::{Path, PathBuf};
@@ -118,8 +118,10 @@ async fn main() -> Result<()> {
     let mut about_nothing = Vec::new();
     let mut sizes = Vec::new();
     for (name, root) in options.indexes()? {
-        let Extraction { symbols, calls, .. } = extract(&root).await?;
-        let explorer = Explorer::new(&symbols, &calls);
+        let extraction = extract(&root).await?;
+        let symbols = extraction.symbols;
+        let edges = [extraction.calls, extraction.leads].concat();
+        let explorer = Explorer::new(&symbols, &edges);
         for prompt in &prompts {
             if prompt.repo != name && prompt.about_code {
                 continue;

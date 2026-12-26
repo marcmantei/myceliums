@@ -158,6 +158,7 @@ fn parse_markdown(source: &str) -> ParseResult {
     ParseResult {
         symbols,
         calls: vec![],
+        name_uses: vec![],
         imports,
         rationales: vec![],
         aliases: vec![],
@@ -287,6 +288,7 @@ fn parse_asciidoc(source: &str) -> ParseResult {
     ParseResult {
         symbols,
         calls: vec![],
+        name_uses: vec![],
         imports,
         rationales: vec![],
         aliases: vec![],
@@ -310,6 +312,7 @@ fn parse_plain_text(source: &str) -> ParseResult {
             metadata: None,
         }],
         calls: vec![],
+        name_uses: vec![],
         imports: vec![],
         rationales: vec![],
         aliases: vec![],

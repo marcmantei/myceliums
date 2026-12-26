@@ -137,6 +137,7 @@ pub fn parse_notebook(source: &str, parse_timeout: Option<Duration>) -> Result<P
 
     let mut all_symbols: Vec<ParsedSymbol> = Vec::new();
     let mut all_calls = Vec::new();
+    let mut all_name_uses = Vec::new();
     let mut all_imports = Vec::new();
     let mut all_rationales = Vec::new();
     let mut all_bindings = Vec::new();
@@ -212,6 +213,13 @@ pub fn parse_notebook(source: &str, parse_timeout: Option<Duration>) -> Result<P
                     call.line += line_offset;
                     all_calls.push(call);
                 }
+                for mut used in result.name_uses {
+                    used.name.line += line_offset;
+                    if let Some(at) = &mut used.name.name_at {
+                        at.line += line_offset;
+                    }
+                    all_name_uses.push(used);
+                }
                 for mut rat in result.rationales {
                     rat.line += line_offset;
                     all_rationales.push(rat);
@@ -252,6 +260,7 @@ pub fn parse_notebook(source: &str, parse_timeout: Option<Duration>) -> Result<P
     Ok(ParseResult {
         symbols: all_symbols,
         calls: all_calls,
+        name_uses: all_name_uses,
         imports: all_imports,
         rationales: all_rationales,
         aliases: vec![],

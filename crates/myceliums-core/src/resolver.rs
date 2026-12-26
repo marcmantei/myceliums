@@ -36,6 +36,7 @@
 mod compiled;
 mod imports;
 mod js_project;
+mod name_uses;
 mod overrides;
 mod types;
 
@@ -48,8 +49,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::explore::declaring_line;
+use crate::leads_to::How;
 use crate::parser::{
-    CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo, TypeBinding,
+    CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo, NameUse, TypeBinding,
 };
 use crate::scip::ScipNames;
 use imports::Bound;
@@ -448,6 +450,10 @@ struct Def {
     name_line: Option<u32>,
     /// One of the `@overload` signatures of a Python function.
     is_signature: bool,
+    /// Only its file sees it: a `static` function of C.
+    is_file_local: bool,
+    /// Declared here and defined elsewhere: a function in a C header.
+    is_prototype: bool,
 }
 
 impl Def {
@@ -548,6 +554,9 @@ pub struct CallResolver {
     override_pairs: Option<Vec<(DefId, DefId, bool)>>,
     /// Method → the methods it overrides, from `override_pairs`.
     overridden: HashMap<DefId, Vec<DefId>>,
+    /// The calls of the last [`resolve_calls`](Self::resolve_calls) that are
+    /// in no symbol (a method of an object literal).
+    outside_symbols: Vec<NameUse>,
 }
 
 impl CallResolver {
@@ -576,6 +585,7 @@ impl CallResolver {
         let params = arity.filter(|_| family == "jvm");
         let traits = overrides::MethodTraits::of(symbol, &metadata.decorators, arity);
         let is_signature = metadata.decorators.iter().any(|d| d.ends_with("overload"));
+        let is_c = family == "c";
         self.defs.push(Def {
             uid: symbol.uid.clone(),
             name: symbol.name.clone(),
@@ -601,6 +611,11 @@ impl CallResolver {
                 .explains(&symbol.file_path)
                 .then(|| symbol.start_line + declaring_line(&symbol.content, &symbol.name) as u32),
             is_signature,
+            is_file_local: is_c && {
+                let before_parameters = symbol.signature.split('(').next().unwrap_or("");
+                before_parameters.split_whitespace().any(|w| w == "static")
+            },
+            is_prototype: is_c && symbol.content.trim_end().ends_with(';'),
         });
         self.by_name
             .entry(symbol.name.clone())
@@ -765,9 +780,14 @@ impl CallResolver {
         let mut stats = CallResolutionStats::default();
         let mut edges: Vec<(DefId, DefId, CallResolution, u32)> = Vec::new();
         let mut seen: HashMap<(DefId, DefId), usize> = HashMap::new();
+        let mut outside_symbols = Vec::new();
         for call in calls {
             let Some((site, caller)) = self.site(call) else {
                 stats.no_caller += 1;
+                outside_symbols.push(NameUse {
+                    name: call.clone(),
+                    how: How::TopLevel,
+                });
                 continue;
             };
             let targets = self
@@ -823,6 +843,7 @@ impl CallResolver {
         stats.unlinked_by_name = stats.names_from_callers();
         stats.version = myceliums_storage::schema::CALL_RECORD_VERSION;
         self.stats = stats;
+        self.outside_symbols = outside_symbols;
         edges
             .into_iter()
             .map(|(source, target, resolution, line)| Relationship {

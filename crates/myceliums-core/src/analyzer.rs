@@ -20,8 +20,8 @@ use crate::git_metadata::GitMetadataExtractor;
 use crate::index_scope::{self, IndexScope};
 use crate::mbox;
 use crate::notebook;
-use crate::parser::ParsedRationale;
 use crate::parser::{self, SourceLanguage, SourceParser};
+use crate::parser::{NameUse, ParsedRationale};
 #[cfg(feature = "pdf")]
 use crate::pdf;
 use crate::resolver::CallResolver;
@@ -814,6 +814,7 @@ impl Analyzer {
         let mut all_symbols: Vec<CodeSymbol> = Vec::new();
         let mut all_files: Vec<FileNode> = Vec::new();
         let mut all_calls = Vec::new();
+        let mut all_name_uses: Vec<NameUse> = Vec::new();
         let mut all_imports = Vec::new();
         let mut all_rationales: Vec<(String, Vec<ParsedRationale>)> = Vec::new();
         let mut resolver = CallResolver::new();
@@ -1107,6 +1108,10 @@ impl Analyzer {
             all_files.push(file_node);
             all_symbols.extend(symbols);
             // Tag calls with their source file path for cross-file resolution
+            all_name_uses.extend(in_file(
+                file_result.parse_result.name_uses,
+                &file_result.rel_path,
+            ));
             for mut call in file_result.parse_result.calls {
                 call.file = Some(file_result.rel_path.clone());
                 all_calls.push(call);
@@ -1186,6 +1191,7 @@ impl Analyzer {
             all_files.push(file_node);
             all_symbols.extend(symbols);
             // Calls carry their file: the resolver finds the caller by position.
+            all_name_uses.extend(in_file(result.name_uses, &rel_path));
             all_calls.extend(result.calls.into_iter().map(|mut call| {
                 call.file = Some(rel_path.clone());
                 call
@@ -1395,6 +1401,7 @@ impl Analyzer {
             overrides_timer.elapsed_ms()
         );
         let call_rels = resolver.resolve_calls(&all_calls, self.store.repo_id());
+        let leads_to_rels = self.leads_to(&resolver, &all_name_uses, &call_rels, &all_files);
         let call_resolution = resolver.stats().clone();
         info!(
             "Resolved {} call relationships ({})",
@@ -1524,6 +1531,7 @@ impl Analyzer {
         self.store.store_files(&all_files).await?;
 
         let mut all_rels = call_rels;
+        all_rels.extend(leads_to_rels);
         all_rels.extend(override_rels);
         all_rels.extend(contained_by_rels);
         all_rels.extend(member_of_rels);
@@ -1734,6 +1742,7 @@ impl Analyzer {
         let mut all_symbols: Vec<CodeSymbol> = Vec::new();
         let mut all_files: Vec<FileNode> = Vec::new();
         let mut all_calls = Vec::new();
+        let mut all_name_uses: Vec<NameUse> = Vec::new();
         let mut all_imports = Vec::new();
         let mut all_rationales: Vec<(String, Vec<ParsedRationale>)> = Vec::new();
         let mut person_uids: HashMap<String, String> = HashMap::new();
@@ -1941,6 +1950,7 @@ impl Analyzer {
                 all_files.push(file_node);
                 all_symbols.extend(symbols);
                 // Calls carry their file: the resolver finds the caller by position.
+                all_name_uses.extend(in_file(result.name_uses, &rel_path));
                 all_calls.extend(result.calls.into_iter().map(|mut call| {
                     call.file = Some(rel_path.clone());
                     call
@@ -2148,6 +2158,7 @@ impl Analyzer {
             all_files.push(file_node);
             all_symbols.extend(symbols);
             // Calls carry their file: the resolver finds the caller by position.
+            all_name_uses.extend(in_file(result.name_uses, &rel_path));
             all_calls.extend(result.calls.into_iter().map(|mut call| {
                 call.file = Some(rel_path.clone());
                 call
@@ -2193,6 +2204,7 @@ impl Analyzer {
         // they are reported but not recorded over the full run's; the
         // changed files' callers were marked unknown in the record above.
         let call_rels = resolver.resolve_calls(&all_calls, self.store.repo_id());
+        let leads_to_rels = self.leads_to(&resolver, &all_name_uses, &call_rels, &all_files);
         let call_resolution = resolver.stats().clone();
         // Overrides among the changed files only, like their calls (#190).
         let override_rels = resolver.resolve_overrides(self.store.repo_id());
@@ -2265,6 +2277,7 @@ impl Analyzer {
         self.store.store_files(&name_refs.config_files).await?;
 
         let mut all_rels = call_rels;
+        all_rels.extend(leads_to_rels);
         all_rels.extend(override_rels);
         all_rels.extend(contained_by_rels);
         all_rels.extend(member_of_rels);
@@ -2697,6 +2710,29 @@ impl Analyzer {
         (symbols, rels)
     }
 
+    /// `LEADS_TO` edges for what control reaches without a call (#220).
+    fn leads_to(
+        &self,
+        resolver: &CallResolver,
+        uses: &[NameUse],
+        call_rels: &[Relationship],
+        files: &[FileNode],
+    ) -> Vec<Relationship> {
+        let timer = Timer::start();
+        let uids: std::collections::HashMap<&str, &str> = files
+            .iter()
+            .map(|file| (file.path.as_str(), file.uid.as_str()))
+            .collect();
+        let edges = resolver.resolve_name_uses(uses, call_rels, &uids, self.store.repo_id());
+        info!(
+            "Uses without a call: {} edges from {} names ({:.0} ms)",
+            edges.len(),
+            uses.len(),
+            timer.elapsed_ms()
+        );
+        edges
+    }
+
     fn discover_files(&self) -> Result<Vec<(PathBuf, SourceLanguage)>> {
         let scope = IndexScope::new(self.config.as_ref())?;
         Ok(discover_files(&self.repo_path, &scope))
@@ -3030,6 +3066,14 @@ fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLangua
         files.push((entry.into_path(), lang));
     }
     files
+}
+
+/// The name uses of one file, with its path.
+fn in_file(uses: Vec<NameUse>, path: &str) -> impl Iterator<Item = NameUse> + '_ {
+    uses.into_iter().map(move |mut used| {
+        used.name.file = Some(path.to_string());
+        used
+    })
 }
 
 /// The CONTAINED_BY relationships of `symbols`: each symbol to the file it is in.

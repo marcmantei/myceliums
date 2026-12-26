@@ -6,6 +6,7 @@
 
 use super::prelude::*;
 use crate::incomplete::Gaps;
+use myceliums_core::navigation::FileUse;
 
 /// Callers/callees listed inline by `explain_symbol` before pointing at
 /// `find_callers` / `find_callees` for the rest.
@@ -461,6 +462,9 @@ impl MyceliumsMcp {
         let mut adjacency: HashMap<&str, Vec<(&str, String)>> = HashMap::new();
         for rel in &relationships {
             let mut edge_label = rel.kind.to_string();
+            if let Some(lead) = myceliums_core::navigation::lead_of(rel) {
+                edge_label = format!("{edge_label} how: {}", lead.how.label());
+            }
             if rel.kind == myceliums_storage::RelationshipKind::Calls {
                 if let Some(target) = sym_by_uid.get(rel.target_uid.as_str()) {
                     let resolved = labels.label(rel, &target.name);
@@ -894,9 +898,15 @@ impl CallList {
         );
         out.push_str(if self.items.is_empty() { ".\n" } else { ":\n" });
         out.push_str(&format::group_by_file(self.items.iter().map(|item| {
+            // The path of a file already stands above the line.
+            let is_file = item.kind == "File";
             let mut line = format!(
                 "{} {} {}",
-                item.qualified_name,
+                if is_file {
+                    &item.name
+                } else {
+                    &item.qualified_name
+                },
                 item.kind,
                 format::line_range(item.start_line, item.end_line)
             );
@@ -909,6 +919,8 @@ impl CallList {
             }
             if let Some(dispatch) = &item.dispatch {
                 line.push_str(&format!(" (dispatch {dispatch})"));
+            } else if let Some(used) = item.used_line {
+                line.push_str(&format!(" ({}, line {used})", item.resolved));
             } else if crate::repo::CallLabels::is_heuristic(&item.resolved) {
                 line.push_str(&format!(" (resolved: {})", item.resolved));
             }
@@ -962,6 +974,7 @@ impl CallList {
                     depth: c.depth,
                     via: c.via,
                     resolved: c.resolved,
+                    used_line: c.used_line,
                     dispatch: c.dispatch,
                     signature: c.signature,
                 })
@@ -1083,10 +1096,10 @@ impl MyceliumsMcp {
         let start = navigation::resolve(&symbols, name)?;
         let stats = crate::index_status::call_resolution(&graph.store()).await;
         let max_depth = depth.clamp(1, 10);
-        let (hits, cut, dispatch_cut) =
-            navigation::walk_calls_bounded(&symbols, &relationships, start, direction, max_depth);
-        let total_count = hits.len() as u32;
-        let depth_limited = cut.is_cut();
+        let walked = navigation::walk_calls(&symbols, &relationships, start, direction, max_depth);
+        let found = walked.list(caller_item, file_item);
+        let total_count = found.len() as u32;
+        let depth_limited = walked.cut.is_cut();
 
         // What the walk did not follow (#169). The depth limit counts only
         // when a transitive walk was asked for: direct callers are the
@@ -1098,20 +1111,20 @@ impl MyceliumsMcp {
         let mut gaps = Gaps::default();
         let mut next = Vec::new();
         let request = Page::new(limit, offset, Budget::LIST);
-        let shown_to = (request.offset + request.limit).min(hits.len());
-        if hits.len() > request.offset + request.limit {
+        let shown_to = (request.offset + request.limit).min(found.len());
+        if found.len() > request.offset + request.limit {
             gaps.other.push(format!(
                 "page: {}-{shown_to} of {} listed",
                 request.offset + 1,
-                hits.len()
+                found.len()
             ));
-            gaps.other_branches += hits.len() - shown_to;
+            gaps.other_branches += found.len() - shown_to;
             next.push(format!(
                 "{tool}(repo_id={repo_id:?}, symbol_name={name:?}, depth={max_depth}, offset={shown_to})"
             ));
         }
         if max_depth > 1 {
-            gaps.depth_cut(max_depth, cut.clone());
+            gaps.depth_cut(max_depth, walked.cut.clone());
             if gaps.depth.is_some() {
                 next.push(if max_depth < 10 {
                     format!(
@@ -1125,14 +1138,14 @@ impl MyceliumsMcp {
         }
         // Calls through an overridden method with more implementations than
         // a list shows (#190).
-        for c in &dispatch_cut {
+        for c in &walked.dispatch_cut {
             gaps.other.push(format!(
                 "dispatch: {} of {} implementations of {} listed",
                 c.listed, c.total, c.base.qualified_name
             ));
             gaps.other_branches += c.total - c.listed;
         }
-        if let Some(c) = dispatch_cut.first() {
+        if let Some(c) = walked.dispatch_cut.first() {
             next.push(format!(
                 "explain_symbol(repo_id={repo_id:?}, symbol_name={:?}) lists its implementations",
                 crate::repo::located_name(c.base)
@@ -1140,14 +1153,16 @@ impl MyceliumsMcp {
         }
         // Symbols whose own edges the list shows: the start and every hit
         // short of the depth limit.
-        let walked = std::iter::once(start).chain(
-            hits.iter()
+        let expanded = std::iter::once(start).chain(
+            walked
+                .hits
+                .iter()
                 .filter(|h| h.depth < max_depth)
                 .map(|h| h.symbol),
         );
         match direction {
-            navigation::Direction::Callers => gaps.unlinked_into(stats.as_ref(), walked),
-            navigation::Direction::Callees => gaps.unlinked_out_of(stats.as_ref(), walked),
+            navigation::Direction::Callers => gaps.unlinked_into(stats.as_ref(), expanded),
+            navigation::Direction::Callees => gaps.unlinked_out_of(stats.as_ref(), expanded),
         }
         if gaps.needs_full_analysis() {
             next.push(full_analysis(repo_id));
@@ -1156,25 +1171,7 @@ impl MyceliumsMcp {
             next.push(read);
         }
         let incomplete = crate::incomplete::structured(&gaps, noun, next.join("; then "));
-        let page = request.take(hits);
-        let items = page
-            .items
-            .iter()
-            .map(|h| CallerItem {
-                name: h.symbol.name.clone(),
-                qualified_name: h.symbol.qualified_name.clone(),
-                kind: h.symbol.kind.to_string(),
-                file_path: h.symbol.file_path.clone(),
-                start_line: h.symbol.start_line,
-                end_line: h.symbol.end_line,
-                depth: h.depth,
-                // The short name, as `myc callers --json` reports it.
-                via: h.via.map(|v| v.name.clone()),
-                resolved: h.resolved.unwrap_or("exact").to_string(),
-                dispatch: h.dispatch_provenance(),
-                signature: Some(h.symbol.signature.clone()),
-            })
-            .collect();
+        let page = request.take(found);
         // A caller list answers "what must change with it": name the docs
         // too (#180). A callee list does not.
         let docs = match direction {
@@ -1195,7 +1192,7 @@ impl MyceliumsMcp {
             docs,
             index_status: self.index_status(graph).await?,
             symbol_name: start.name.clone(),
-            items,
+            items: page.items,
             total_count,
             max_depth,
             depth_limited,
@@ -1217,10 +1214,10 @@ impl MyceliumsMcp {
         let relationships = graph.relationships().await?;
         let symbol = navigation::resolve(&symbols, name)?;
         let edges = |direction| -> Vec<String> {
-            navigation::walk_calls(&symbols, &relationships, symbol, direction, 1)
-                .iter()
-                .map(navigation::Hit::marked_name)
-                .collect()
+            navigation::walk_calls(&symbols, &relationships, symbol, direction, 1).list(
+                |hit| format!("{}{}", hit.symbol.name, hit.mark()),
+                |used| format!("{} ({})", used.name(), used.lead.describe()),
+            )
         };
         let callers = edges(navigation::Direction::Callers);
         let callees = edges(navigation::Direction::Callees);
@@ -1248,6 +1245,45 @@ impl MyceliumsMcp {
         };
         self.graph_text(graph, format::format_symbol_context(&output))
             .await
+    }
+}
+
+/// The list entry of a symbol a walk reached.
+fn caller_item(hit: &navigation::Hit) -> CallerItem {
+    let lead = myceliums_core::navigation::lead_of(hit.edge);
+    CallerItem {
+        name: hit.symbol.name.clone(),
+        qualified_name: hit.symbol.qualified_name.clone(),
+        kind: hit.symbol.kind.to_string(),
+        file_path: hit.symbol.file_path.clone(),
+        start_line: hit.symbol.start_line,
+        end_line: hit.symbol.end_line,
+        depth: hit.depth,
+        // The short name, as `myc callers --json` reports it.
+        via: hit.via.map(|v| v.name.clone()),
+        resolved: hit.resolved.unwrap_or("exact").to_string(),
+        used_line: lead.map(|lead| lead.line),
+        dispatch: hit.dispatch_provenance(),
+        signature: Some(hit.symbol.signature.clone()),
+    }
+}
+
+/// The list entry of a file whose code outside every definition uses a symbol
+/// of the walk (#220): the file at that line.
+fn file_item(used: &FileUse) -> CallerItem {
+    CallerItem {
+        name: used.name().to_string(),
+        qualified_name: used.file.clone(),
+        kind: "File".to_string(),
+        file_path: used.file.clone(),
+        start_line: used.lead.line,
+        end_line: used.lead.line,
+        depth: used.depth,
+        via: used.via.map(|v| v.name.clone()),
+        resolved: used.lead.how.label().to_string(),
+        used_line: Some(used.lead.line),
+        dispatch: None,
+        signature: None,
     }
 }
 
@@ -1290,6 +1326,7 @@ mod tests {
             depth: 1,
             via: None,
             resolved: resolved.into(),
+            used_line: (resolved == "value").then_some(30),
             dispatch: dispatch.map(str::to_string),
             signature: None,
         };
@@ -1300,8 +1337,9 @@ mod tests {
                 item("notify", "dispatch", Some("via Port.send, confidence 0.8")),
                 item("retry", "name-match", None),
                 item("flush", "exact", None),
+                item("schedule", "value", None),
             ],
-            total_count: 3,
+            total_count: 4,
             max_depth: 1,
             depth_limited: false,
             notice: None,
@@ -1319,6 +1357,10 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("flush Method :3-9 ("), "{text}");
+        assert!(
+            text.contains("Alerts.schedule Method :3-9 (value, line 30)"),
+            "{text}"
+        );
         let json = serde_json::to_value(list.into_callers()).unwrap();
         assert_eq!(json["callers"][0]["resolved"], "dispatch");
         assert_eq!(

@@ -305,14 +305,14 @@ pub struct DispatchCut<'a> {
     pub listed: usize,
 }
 
-/// Whether a CALLS edge is certain enough to dispatch from: not an
-/// `ambiguous` guess. Such an edge links namesakes (often the interface
-/// method and an implementation already) or overloads the argument count
-/// does not tell apart; following the implementations of each would add
-/// those of the overload not called (on spring-framework, 20 wrong targets
-/// for 7 right ones on the dev set).
+/// Whether an edge leads on ([`crate::navigation::FLOW`]) and is certain
+/// enough to dispatch from: not an `ambiguous` guess. Such an edge links
+/// namesakes (often the interface method and an implementation already) or
+/// overloads the argument count does not tell apart; following the
+/// implementations of each would add those of the overload not called (on
+/// spring-framework, 20 wrong targets for 7 right ones on the dev set).
 pub fn dispatches_from(call: &Relationship) -> bool {
-    call.kind == RelationshipKind::Calls
+    crate::navigation::FLOW.contains(&call.kind)
         && crate::CallResolution::from_metadata(&call.metadata)
             != Some(crate::CallResolution::Ambiguous)
 }

@@ -11,7 +11,8 @@ use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, Store};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Symbols, CALLS, OVERRIDES and doc MENTIONS edges of one analyzed tree.
+/// Symbols, CALLS, LEADS_TO, OVERRIDES and doc MENTIONS edges of one analyzed
+/// tree.
 #[derive(Debug, Clone, Default)]
 pub struct Extraction {
     pub symbols: Vec<CodeSymbol>,
@@ -19,6 +20,8 @@ pub struct Extraction {
     /// Which methods override which (#190): dispatch is derived from these
     /// and the CALLS edges. Not part of the CALLS scores.
     pub overrides: Vec<Relationship>,
+    /// What is used without a call (#220). Not part of the CALLS scores.
+    pub leads: Vec<Relationship>,
     /// Wall time of the analysis, in seconds.
     pub analysis_secs: f64,
     /// MENTIONS edges from docs and doc comments (#180).
@@ -54,26 +57,26 @@ pub async fn extract_with_scip(root: &Path, index: Option<PathBuf>) -> Result<Ex
     let analysis_secs = started.elapsed().as_secs_f64();
     let store = analyzer.store();
     let symbols = store.get_symbols().await.context("reading symbols")?;
-    let (calls, rest): (Vec<Relationship>, Vec<Relationship>) = store
-        .get_relationships()
-        .await
-        .context("reading relationships")?
-        .into_iter()
-        .filter(|r| {
-            matches!(
-                r.kind,
-                RelationshipKind::Calls | RelationshipKind::Overrides | RelationshipKind::Mentions
-            )
-        })
-        .partition(|r| r.kind == RelationshipKind::Calls);
-    let (overrides, mentions) = rest
-        .into_iter()
-        .partition(|r| r.kind == RelationshipKind::Overrides);
+    let mut calls = Vec::new();
+    let mut leads = Vec::new();
+    let mut overrides = Vec::new();
+    let mut mentions = Vec::new();
+    let relationships = store.get_relationships().await;
+    for r in relationships.context("reading relationships")? {
+        match r.kind {
+            RelationshipKind::Calls => calls.push(r),
+            RelationshipKind::LeadsTo => leads.push(r),
+            RelationshipKind::Overrides => overrides.push(r),
+            RelationshipKind::Mentions => mentions.push(r),
+            _ => {}
+        }
+    }
     let doc_stats = DocMentionStats::load(store).await.ok().flatten();
     Ok(Extraction {
         symbols,
         calls,
         overrides,
+        leads,
         mentions,
         doc_stats,
         analysis_secs,

@@ -94,7 +94,7 @@ pub fn generate_architecture_diagram(
     for rel in relationships {
         if !matches!(
             rel.kind,
-            RelationshipKind::Calls | RelationshipKind::Imports
+            RelationshipKind::Calls | RelationshipKind::LeadsTo | RelationshipKind::Imports
         ) {
             continue;
         }
