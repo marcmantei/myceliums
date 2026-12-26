@@ -266,15 +266,7 @@ fn check_cache_by_mtime(
         changed_count += 1;
     }
 
-    for entry in walkdir::WalkDir::new(repo_path)
-        .into_iter()
-        .filter_entry(|e| {
-            // Always allow the root
-            e.depth() == 0
-                || !crate::index_scope::IndexScope::skips_name(&e.file_name().to_string_lossy())
-        })
-        .filter_map(|e| e.ok())
-    {
+    for entry in crate::index_scope::IndexScope::walk(repo_path).flatten() {
         if !entry.file_type().is_file() {
             continue;
         }

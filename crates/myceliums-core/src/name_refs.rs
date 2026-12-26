@@ -1152,17 +1152,7 @@ fn config_language(kind: ResourceKind) -> &'static str {
 pub fn scan_resources(root: &Path, scope: &crate::index_scope::IndexScope) -> Vec<FileCandidates> {
     use rayon::prelude::*;
     let mut paths: Vec<(PathBuf, String, ResourceKind)> = Vec::new();
-    for entry in walkdir::WalkDir::new(root)
-        .sort_by_file_name()
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            // META-INF is entered although it is not hidden; hidden and
-            // build directories are skipped as by the analysis.
-            !crate::index_scope::IndexScope::skips_name(&e.file_name().to_string_lossy())
-        })
-        .flatten()
-    {
+    for entry in crate::index_scope::IndexScope::walk(root).flatten() {
         if entry.path_is_symlink() || !entry.file_type().is_file() {
             continue;
         }

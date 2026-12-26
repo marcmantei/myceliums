@@ -317,9 +317,9 @@ Related, not shown: Response.text src/requests/models.py:1050, …
 - **Which checkout.** The line above the source names it. A linked git
   worktree without an index of its own shares that of the main checkout: when
   the server runs in one, its files are read, and the line also names the
-  checkout the index is of. (A worktree in a directory that was analyzed with
-  the checkout, such as `worktrees/feature`, is in the index itself.) Calls and
-  callers are always those of the analysis.
+  checkout the index is of. Calls and callers are always those of the
+  analysis; `analyze` in the worktree gives it an index of its own, which takes
+  the vectors of the main checkout and so needs seconds.
 - **A long question** is read in part: of more than 2,000 characters the first
   and the last 1,000, since a log or a file pasted between them says little
   about what is asked. The answer then ends with a line that says so.
@@ -568,7 +568,7 @@ Analyze a codebase and build its knowledge graph. Parses source files in 20+ lan
 | `path` | string | yes | | Path to the project directory |
 | `force` | bool | no | `false` | Force full re-analysis |
 | `max_age_minutes` | integer | no | `60` | Maximum cache age in minutes |
-| `skip_embeddings` | bool | no | `false` | Embed nothing, for faster analysis. Symbols the previous index already embedded keep their vectors; new and changed ones have none |
+| `skip_embeddings` | bool | no | `false` | Embed nothing, for faster analysis. Symbols the previous index, or that of another checkout, already embedded keep their vectors; new and changed ones have none |
 
 The response includes embedding accounting — `symbols_embedded` of `symbols_total`
 symbols, plus an explicit failure line when any symbol could not be embedded. A
@@ -594,12 +594,24 @@ vectors and only new or changed ones are left without, reported as
 fails to load or embed, only the symbols it had to embed are failures. Vectors
 are carried over only from an index at the current vector geometry and
 embedding-text template (otherwise the run embeds, or with `skip_embeddings`
-leaves every symbol without a vector). A cached
+leaves every symbol without a vector).
+
+**A new worktree or clone takes the vectors of the project's other checkouts
+(#184).** What the previous index has no vector for is looked up by its text in
+their indexes: worktrees of the same repository, clones with the same `origin`,
+or a clone and what it was cloned from (at most three, the last analyzed first,
+same model; none when at most 1% of the symbols lack a vector). The response
+counts them: `Embeddings: 10588/10588 symbols (10588
+taken from other checkouts)`, and `embeddings_shared` in the structured content.
+An agent that works in a worktree of its own therefore has a complete index of
+it within seconds.
+
+A cached
 answer for an index built with `skip_embeddings` reports `0/N` symbols and the
 same warning instead of claiming a complete index.
 
 **Embeddings follow in the background (#157).** The analysis itself runs no
-model: symbols that cannot take a vector over from the previous index are left
+model: symbols that cannot take a vector over from an index are left
 pending, and after the swap the server embeds them on a blocking thread. The
 response says so (`Embedding: 1243 symbols in the background with
 jina-embeddings-v2-base-code …`), so a first index — a 644 MB model download

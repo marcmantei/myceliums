@@ -157,6 +157,23 @@ with file:line and exits with code 2; an unknown name suggests similar ones
 and exits with code 1. They read the index that covers the working directory
 and never fall back to another repository.
 
+## Agents in git worktrees
+
+A worktree next to the project has no index until `analyze` runs in it, and the
+tools say so. For one inside the project (`.claude/worktrees/feature`) the index
+of the project answers: `explore_code` then reads the source from the worktree,
+but calls and callers are those of the main checkout. In both cases `analyze` in
+the worktree gives it an index of its own. That takes seconds, also with vectors:
+it takes them from the other checkouts of the project and embeds only what is
+different (#184). A setup step for new worktrees can run it:
+
+```bash
+git worktree add ../feature -b feature && myc analyze ../feature
+```
+
+The files of a worktree inside the project are not in the index of the project.
+`myc delete <repo-id>` removes the index of a worktree that is gone.
+
 ## `myc setup-claude`
 
 ```bash

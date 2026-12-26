@@ -13,7 +13,7 @@ Analyze a codebase and build its knowledge graph. Parses source files, extracts 
 | `<path>` | positional, required | | Path to the project directory |
 | `--force` | bool | `false` | Force full re-analysis even if cache is fresh |
 | `--max-age` | integer (minutes) | `60` | Maximum cache age in minutes before triggering re-analysis |
-| `--skip-embeddings` | bool | `false` | Skip embedding generation (much faster, BM25 and Cypher still work). Symbols the previous index embedded keep their vectors; new and changed ones have none |
+| `--skip-embeddings` | bool | `false` | Skip embedding generation (much faster, BM25 and Cypher still work). Symbols the previous index embedded keep their vectors, and a new worktree or clone takes those of the other checkouts; new and changed symbols have none |
 | `--strict-embeddings` | bool | `false` | Exit non-zero unless the index is fully embedded (for CI — see [Embedding accounting](#embedding-accounting)). Conflicts with `--skip-embeddings` |
 | `--skip-communities` | bool | `false` | Skip community detection (as `[community] enabled = false` does). Search, callers/callees, impact and flows do not need it; the community tools have nothing to list and say why |
 | `--scip` | file, repeatable | | [SCIP index](../guides/scip-indexes.md) of the project: a compiler then decides which symbol the calls in the files it covers mean. Analyzes even if the cache is fresh. To use it every time, set `[analysis] scip` in `.myceliums.toml` |
@@ -64,6 +64,16 @@ index is reported explicitly:
   does not embed — `--skip-embeddings`, the `myc session` default, or a model
   that fails — leaves the unchanged symbols' vectors in place instead of
   dropping them (#151).
+- **A new worktree or clone takes the vectors of the others.** What the
+  previous index has no vector for is looked up by its text in the indexes of
+  the project's other checkouts: worktrees of the same repository, clones with
+  the same `origin`, or a clone and what it was cloned from. Up to three of
+  them are read, the last analyzed first, and only those embedded with the
+  same model; none when at most 1% of the symbols lack a vector, since
+  embedding those is quicker. The summary counts what was found: `Embeddings:
+  10588 (10588/10588 symbols, 10588 taken from other checkouts)`. The first
+  index of a second worktree of hono (10,588 symbols) then takes 0.4 s instead
+  of 8 minutes (#184).
 - **`--strict-embeddings`** turns an incompletely embedded index into a non-zero
   exit code, so CI can fail the build instead of silently shipping a half-empty
   index. Without the flag, failures are reported but the command still succeeds.

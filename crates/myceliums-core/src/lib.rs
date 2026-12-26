@@ -86,7 +86,6 @@ pub mod adr;
 pub mod analyzer;
 pub mod arch_diagram;
 pub mod arch_lint;
-pub mod batch_writer;
 pub mod cache;
 /// Degree, betweenness, closeness and eigenvector centrality.
 pub mod centrality;
@@ -144,6 +143,8 @@ pub mod navigation;
 pub mod neo4j_export;
 pub mod notebook;
 pub mod ontology;
+#[cfg(feature = "embeddings")]
+pub mod other_checkouts;
 pub mod parser;
 #[cfg(feature = "pdf")]
 pub mod pdf;
@@ -169,6 +170,9 @@ pub mod wiki_export;
 
 // ── Internal modules (not part of the public API) ────────────────────
 
+// Without vectors nobody asks which checkouts belong together.
+#[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
+pub(crate) mod checkout;
 pub(crate) mod content;
 pub(crate) mod leiden;
 pub(crate) mod resolver;
@@ -247,6 +251,8 @@ pub use mentions::{extract_mentions, extract_mentions_llm};
 pub use mermaid_export::{export_mermaid, export_mermaid_with_communities, MermaidDiagramType};
 pub use neo4j_export::export_neo4j_cypher;
 pub use ontology::{EdgeType, EntityType, Ontology, Property};
+#[cfg(feature = "embeddings")]
+pub use other_checkouts::CheckoutIndex;
 #[cfg(feature = "embeddings")]
 pub use pending_embeddings::{
     embed_pending, pending_symbols, PendingOutcome, PendingProgress, PENDING_SLICE_SYMBOLS,

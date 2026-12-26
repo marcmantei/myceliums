@@ -4,9 +4,9 @@
 //! worktrees too, as long as they have none of their own. An agent often
 //! works in such a worktree, whose files are not those that were analyzed.
 //!
-//! Only a worktree inside the analyzed directory can have been analyzed with
-//! it (`worktrees/feature`, but not `.worktrees/feature`: the analysis skips
-//! hidden directories). Then its files are in the index like any others.
+//! Before #184 a worktree inside the analyzed directory was analyzed with it
+//! (`worktrees/feature`, but not `.worktrees/feature`: the analysis skips
+//! hidden directories). In such an index its files are like any others.
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use myceliums_storage::{CodeSymbol, RepoInfo, RepoRegistry};
 
 use super::source::{PresentFile, SourceFiles};
+use crate::checkout::Checkout;
 
 /// A larger file is data or generated code. The analysis skips it too, unless
 /// `analysis.max_file_size_kb` says otherwise.
@@ -131,53 +132,10 @@ fn in_sharing_worktree(
     same_place.is_dir().then_some(same_place)
 }
 
-/// A checkout of a git repository.
-struct Checkout {
-    /// The directory the files are in.
-    top: PathBuf,
-    /// The git directory all checkouts of the repository share.
-    repository: PathBuf,
-    /// Whether `git worktree add` made it.
-    is_linked: bool,
-}
-
-impl Checkout {
-    /// The checkout that `dir`, an absolute path, lies in.
-    fn around(dir: &Path) -> Option<Self> {
-        let top = dir.ancestors().find(|dir| dir.join(".git").exists())?;
-        let git = top.join(".git");
-        let (repository, is_linked) = if git.is_dir() {
-            (git, false)
-        } else {
-            // `gitdir: <repository>/worktrees/<name>`, where `commondir`
-            // leads back to the repository. A submodule has a link as well,
-            // but no `commondir`: it is a repository of its own.
-            let link = read_line(&git)?;
-            let own = top.join(link.strip_prefix("gitdir:")?.trim());
-            match read_line(&own.join("commondir")) {
-                Some(shared) => (own.join(shared), true),
-                None => (own, false),
-            }
-        };
-        Some(Self {
-            top: top.to_path_buf(),
-            repository: repository.canonicalize().ok()?,
-            is_linked,
-        })
-    }
-}
-
-/// The text of a file git keeps one line in.
-fn read_line(file: &Path) -> Option<String> {
-    if !file.is_file() {
-        return None;
-    }
-    Some(std::fs::read_to_string(file).ok()?.trim().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkout::tests::repository;
     use crate::explore::test_index::symbol;
     use std::fs;
 
@@ -255,23 +213,6 @@ mod tests {
         std::thread::spawn(move || done.send(tree.read("pipe.ts")));
         let read = read.recv_timeout(std::time::Duration::from_secs(10));
         assert_eq!(read, Ok(PresentFile::Unreadable));
-    }
-
-    /// A repository at `<dir>/main` with the linked worktrees `<dir>/main/w`
-    /// and `<dir>/beside`, as `git worktree add` lays them out.
-    fn repository(dir: &Path) -> PathBuf {
-        let main = dir.join("main");
-        for (name, top) in [("w", main.join("w")), ("beside", dir.join("beside"))] {
-            let own = main.join(".git/worktrees").join(name);
-            fs::create_dir_all(&own).unwrap();
-            fs::write(own.join("commondir"), "../..\n").unwrap();
-            fs::create_dir_all(top.join("src")).unwrap();
-            fs::write(top.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
-            fs::write(top.join("src/a.ts"), name).unwrap();
-        }
-        fs::create_dir_all(main.join("src")).unwrap();
-        fs::write(main.join("src/a.ts"), "main").unwrap();
-        main
     }
 
     /// The index of `root`.

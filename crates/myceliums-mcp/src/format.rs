@@ -37,11 +37,17 @@ pub fn format_analyze(o: &AnalyzeOutput) -> String {
         embedded = o.symbols_embedded,
         total = o.symbols_total,
     );
-    if o.embeddings_reused > 0 {
-        out.push_str(&format!(
-            " ({} kept from the previous index)",
-            o.embeddings_reused
-        ));
+    let sources = [
+        (o.embeddings_reused, "kept from the previous index"),
+        (o.embeddings_shared, "taken from other checkouts"),
+    ];
+    let reused: Vec<String> = sources
+        .iter()
+        .filter(|(vectors, _)| *vectors > 0)
+        .map(|(vectors, source)| format!("{vectors} {source}"))
+        .collect();
+    if !reused.is_empty() {
+        out.push_str(&format!(" ({})", reused.join(", ")));
     }
     if let Some(calls) = &o.calls {
         out.push_str(&format!("\nCalls:       {calls}"));
@@ -2217,6 +2223,7 @@ mod tests {
             symbols_total: 3,
             embedding_failures: 0,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             embedding_model: None,
             calls: None,
@@ -2255,6 +2262,7 @@ mod tests {
             symbols_total: 3,
             embedding_failures: 0,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             embedding_model: None,
             calls: None,

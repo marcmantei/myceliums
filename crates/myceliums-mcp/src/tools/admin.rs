@@ -245,6 +245,7 @@ impl MyceliumsMcp {
                             symbols_total: embedding_stats.symbols_total,
                             embedding_failures: embedding_stats.embedding_failures,
                             embeddings_reused: 0,
+                            embeddings_shared: 0,
                             embeddings_pending: 0,
                             embedding_model: None,
                             calls,

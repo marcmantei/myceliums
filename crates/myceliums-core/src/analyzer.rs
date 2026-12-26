@@ -11,7 +11,6 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::progress::{AnalysisPhase, AtomicProgress, ProgressReporter};
-use walkdir::WalkDir;
 
 use crate::config::ProjectConfig;
 use crate::content::parse_content;
@@ -65,6 +64,22 @@ pub struct Analyzer {
     #[cfg(feature = "embeddings")]
     /// Taken once, by the embedding step of a full run.
     previous_vectors: std::sync::Mutex<Option<crate::embeddings::PreviousVectors>>,
+    /// Indexes of other checkouts of the project (#184).
+    #[cfg(feature = "embeddings")]
+    other_checkouts: Vec<crate::other_checkouts::CheckoutIndex>,
+}
+
+/// What became of the vectors of a full run's symbols.
+#[derive(Default)]
+struct VectorCounts {
+    /// Symbols with a vector in the new index.
+    stored: usize,
+    /// Symbols that were to be embedded and have none.
+    failures: usize,
+    /// Of `stored`, those kept from the index this run replaces.
+    kept: usize,
+    /// Of `stored`, those taken from the indexes of other checkouts.
+    shared: usize,
 }
 
 /// Asked between steps of an analysis: `true` stops it with
@@ -108,6 +123,8 @@ impl Analyzer {
             scip: Vec::new(),
             #[cfg(feature = "embeddings")]
             previous_vectors: std::sync::Mutex::new(None),
+            #[cfg(feature = "embeddings")]
+            other_checkouts: Vec::new(),
         }
     }
 
@@ -125,6 +142,8 @@ impl Analyzer {
             scip: Vec::new(),
             #[cfg(feature = "embeddings")]
             previous_vectors: std::sync::Mutex::new(None),
+            #[cfg(feature = "embeddings")]
+            other_checkouts: Vec::new(),
         }
     }
 
@@ -142,6 +161,17 @@ impl Analyzer {
         previous: Option<crate::embeddings::PreviousVectors>,
     ) -> Self {
         self.previous_vectors = std::sync::Mutex::new(previous);
+        self
+    }
+
+    /// Indexes of other checkouts of the project, whose vectors a full
+    /// analysis takes for the symbols the previous index has none for (#184).
+    #[cfg(feature = "embeddings")]
+    pub fn with_other_checkouts(
+        mut self,
+        indexes: Vec<crate::other_checkouts::CheckoutIndex>,
+    ) -> Self {
+        self.other_checkouts = indexes;
         self
     }
 
@@ -396,16 +426,6 @@ impl Analyzer {
         crate::name_refs::kept_into(&refs, &targets, &changed)
     }
 
-    /// Run a full analysis of the repository.
-    ///
-    /// Walks all source files, parses them, builds the call graph, and
-    /// optionally generates embeddings for semantic search. Returns an
-    /// [`AnalysisResult`] with counts of indexed entities.
-    ///
-    /// When `batch_size > 0` (the default), symbols, files, and relationships
-    /// are flushed to the store in fixed-size batches during analysis instead
-    /// of being held until the very end. This caps peak memory usage for large
-    /// repositories while keeping the `CallResolver` fully populated.
     /// Resolve the embedding configuration for this run and prepare the
     /// store for it (vector column dimension, table rebuild on model
     /// change). Returns `None` when embeddings are skipped.
@@ -435,21 +455,21 @@ impl Analyzer {
                     .map(|previous| previous.meta().clone())
             };
             // `PreviousVectors::load` only yields vectors of this build's
-            // template and geometry.
-            let Some(meta) = previous else {
-                return Ok(None);
+            // template and geometry. Without any, those of other checkouts
+            // are what the configured model computes (#184).
+            let meta = match previous {
+                Some(meta) => meta,
+                None if !incremental && !self.other_checkouts.is_empty() => {
+                    self.configured_embedder()?
+                }
+                None => return Ok(None),
             };
             self.store.set_embedding_dim(meta.dim as i32);
             self.store.ensure_symbols_dim().await?;
             return Ok(Some(meta));
         }
 
-        let cfg = self
-            .config
-            .as_ref()
-            .map(|c| c.embedding.clone())
-            .unwrap_or_default();
-        let configured = IndexEmbeddingMeta::from_config(&cfg)?;
+        let configured = self.configured_embedder()?;
 
         let existing: Option<IndexEmbeddingMeta> = self
             .store
@@ -482,6 +502,13 @@ impl Analyzer {
             );
         }
         Ok(Some(meta))
+    }
+
+    /// The embedder the project's configuration asks for.
+    #[cfg(feature = "embeddings")]
+    fn configured_embedder(&self) -> Result<crate::embeddings::IndexEmbeddingMeta> {
+        let section = self.config.as_ref().map(|c| c.embedding.clone());
+        crate::embeddings::IndexEmbeddingMeta::from_config(&section.unwrap_or_default())
     }
 
     /// Decide which embedding model an *incremental* run must use.
@@ -646,16 +673,16 @@ impl Analyzer {
         }
     }
 
-    /// Embeds and stores the vectors of a full run's `symbols` under `meta`;
-    /// returns `(stored, failures, reused)`. With
-    /// [`Analyzer::defer_embeddings`] nothing is embedded: the symbols
+    /// Embeds and stores the vectors of a full run's `symbols` under `meta`.
+    /// With [`Analyzer::defer_embeddings`] nothing is embedded: the symbols
     /// without a vector are pending, not failures, and `meta` is recorded
     /// even when no vector was stored, so [`crate::embed_pending`] knows the
     /// embedder.
     ///
     /// Symbols whose document the previous index embedded with the same
     /// model take that vector over — with their body chunks, for a chunked
-    /// index (#157); only the others are embedded — and not at all with
+    /// index (#157) — or that of another checkout's index (#184); only the
+    /// others are embedded — and not at all with
     /// `skip_embeddings`, which leaves them without a vector without counting
     /// a failure. Body chunks of changed symbols whose text is unchanged are
     /// reused too. A model that fails to load or embed leaves only the
@@ -665,13 +692,13 @@ impl Analyzer {
         &self,
         symbols: &[CodeSymbol],
         meta: &crate::embeddings::IndexEmbeddingMeta,
-    ) -> (usize, usize, usize) {
+    ) -> VectorCounts {
         use crate::embeddings::TakenVectors;
         let total = symbols.len();
         let mut pairs: Vec<(String, Vec<f32>)> = Vec::with_capacity(total);
         let mut chunk_rows: Vec<myceliums_storage::ChunkVector> = Vec::new();
         let mut missing: Vec<&CodeSymbol> = Vec::new();
-        let taken = self
+        let mut taken = self
             .previous_vectors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -681,6 +708,8 @@ impl Analyzer {
                 primary: vec![None; total],
                 ..Default::default()
             });
+        let kept = total - taken.missing().len();
+        crate::other_checkouts::fill_gaps(&mut taken, symbols, meta, &self.other_checkouts).await;
         for chunk in taken.chunks {
             let symbol = &symbols[chunk.symbol];
             chunk_rows.push(myceliums_storage::ChunkVector {
@@ -697,11 +726,11 @@ impl Analyzer {
                 None => missing.push(symbol),
             }
         }
-        let reused = pairs.len();
-        if reused > 0 {
+        let shared = pairs.len() - kept;
+        if kept + shared > 0 {
             info!(
-                "Reusing {} vectors of the previous index; {} symbols to embed",
-                reused,
+                "Reusing {kept} vectors of the previous index and {shared} of other \
+                 checkouts; {} symbols to embed",
                 missing.len()
             );
         }
@@ -772,14 +801,18 @@ impl Analyzer {
                 warn!("Failed to create the chunks table: {e}");
             }
         }
-        let reused = reused.min(stored);
-        // Not embedding on purpose, or not yet, is no failure.
-        let failures = if self.skip_embeddings || self.defer_embeddings {
-            0
-        } else {
-            total - stored
-        };
-        (stored, failures, reused)
+        VectorCounts {
+            stored,
+            // Not embedding on purpose, or not yet, is no failure.
+            failures: if self.skip_embeddings || self.defer_embeddings {
+                0
+            } else {
+                total - stored
+            },
+            // Nothing stored, nothing reused.
+            kept: kept.min(stored),
+            shared: shared.min(stored),
+        }
     }
 
     /// Batch limits for embedding, from `[analysis]`.
@@ -819,13 +852,6 @@ impl Analyzer {
         let mut resolver = CallResolver::new();
         let mut skipped_count: usize = 0;
         let mut skip_reasons: HashMap<FileSkipReason, usize> = HashMap::new();
-
-        // Batched-write cursors — track how many symbols/files have already
-        // been flushed to the store so we can write incrementally while
-        // keeping the full Vecs around for post-processing (rationale,
-        // CONTAINED_BY, mentions, embeddings).
-        let mut symbols_written: usize = 0;
-        let mut files_written: usize = 0;
 
         // Report: discovering files
         if let Some(ref p) = self.progress {
@@ -1134,18 +1160,6 @@ impl Analyzer {
                 &file_result.parse_result.declared,
             );
             all_imports.extend(file_result.parse_result.imports);
-
-            // Flush symbols and files in batches during parsing
-            if config.batch_size > 0 && all_symbols.len() - symbols_written >= config.batch_size {
-                let batch = &all_symbols[symbols_written..];
-                self.store.store_symbols(batch).await?;
-                symbols_written = all_symbols.len();
-            }
-            if config.batch_size > 0 && all_files.len() - files_written >= config.batch_size {
-                let batch = &all_files[files_written..];
-                self.store.store_files(batch).await?;
-                files_written = all_files.len();
-            }
         }
 
         // Phase 4: Handle Jupyter notebooks sequentially
@@ -1220,18 +1234,6 @@ impl Analyzer {
                 all_rationales.push((rel_path, result.rationales));
             }
             all_imports.extend(result.imports);
-
-            // Flush notebook symbols and files in batches
-            if config.batch_size > 0 && all_symbols.len() - symbols_written >= config.batch_size {
-                let batch = &all_symbols[symbols_written..];
-                self.store.store_symbols(batch).await?;
-                symbols_written = all_symbols.len();
-            }
-            if config.batch_size > 0 && all_files.len() - files_written >= config.batch_size {
-                let batch = &all_files[files_written..];
-                self.store.store_files(batch).await?;
-                files_written = all_files.len();
-            }
         }
 
         // Phase 5: Handle special files sequentially (email, MBOX, PDF)
@@ -1364,18 +1366,6 @@ impl Analyzer {
             }
         }
 
-        // Flush any un-written symbols and files accumulated during special-file parsing
-        if config.batch_size > 0 && symbols_written < all_symbols.len() {
-            let batch = &all_symbols[symbols_written..];
-            self.store.store_symbols(batch).await?;
-            symbols_written = all_symbols.len();
-        }
-        if config.batch_size > 0 && files_written < all_files.len() {
-            let batch = &all_files[files_written..];
-            self.store.store_files(batch).await?;
-            files_written = all_files.len();
-        }
-
         let parsing_ms = parsing_timer.elapsed_ms();
         if skipped_count > 0 {
             warn!(
@@ -1450,53 +1440,9 @@ impl Analyzer {
             warn!("cannot record the call resolution statistics: {e}");
         }
 
-        // Build CONTAINED_BY relationships (symbol -> file)
-        let mut contained_by_rels: Vec<Relationship> = Vec::new();
-        for sym in &all_symbols {
-            if let Some(file) = all_files.iter().find(|f| f.path == sym.file_path) {
-                contained_by_rels.push(Relationship {
-                    uid: Uuid::new_v4().to_string(),
-                    source_uid: sym.uid.clone(),
-                    target_uid: file.uid.clone(),
-                    kind: RelationshipKind::ContainedBy,
-                    repo_id: self.store.repo_id().to_string(),
-                    metadata: String::new(),
-                });
-            }
-        }
+        let contained_by_rels = contained_by(&all_symbols, &all_files, self.store.repo_id());
 
-        // Build MEMBER_OF relationships (method/field -> parent class/struct)
-        // Derives parent from qualified_name (e.g. "MyClass::my_method" → parent "MyClass")
-        let mut member_of_rels: Vec<Relationship> = Vec::new();
-        {
-            let mut by_file_name: std::collections::HashMap<(&str, &str), &str> =
-                std::collections::HashMap::new();
-            for sym in &all_symbols {
-                by_file_name.insert(
-                    (sym.file_path.as_str(), sym.name.as_str()),
-                    sym.uid.as_str(),
-                );
-            }
-
-            for sym in &all_symbols {
-                if let Some(parent_short) = member_parent_short(&sym.qualified_name) {
-                    if let Some(&parent_uid) =
-                        by_file_name.get(&(sym.file_path.as_str(), parent_short))
-                    {
-                        if parent_uid != sym.uid {
-                            member_of_rels.push(Relationship {
-                                uid: Uuid::new_v4().to_string(),
-                                source_uid: sym.uid.clone(),
-                                target_uid: parent_uid.to_string(),
-                                kind: RelationshipKind::MemberOf,
-                                repo_id: self.store.repo_id().to_string(),
-                                metadata: String::new(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let member_of_rels = compute_member_of_relationships(&all_symbols, self.store.repo_id());
         if !member_of_rels.is_empty() {
             info!("Created {} MEMBER_OF relationships", member_of_rels.len());
         }
@@ -1607,18 +1553,8 @@ impl Analyzer {
         );
         self.store.store_files(&name_refs.config_files).await?;
 
-        // Store remaining symbols, files, and all relationships.
-        // When batch_size > 0, most symbols/files were already flushed during
-        // parsing — only post-processing additions (rationale, conversation)
-        // remain. When batch_size == 0, nothing was flushed yet.
-        if symbols_written < all_symbols.len() {
-            self.store
-                .store_symbols(&all_symbols[symbols_written..])
-                .await?;
-        }
-        if files_written < all_files.len() {
-            self.store.store_files(&all_files[files_written..]).await?;
-        }
+        self.store.store_symbols(&all_symbols).await?;
+        self.store.store_files(&all_files).await?;
 
         let mut all_rels = call_rels;
         all_rels.extend(override_rels);
@@ -1629,24 +1565,7 @@ impl Analyzer {
         all_rels.extend(mention_rels);
         all_rels.extend(name_refs.relationships);
 
-        // Write relationships in batches when configured
-        if config.batch_size > 0 {
-            let mut rels_written: usize = 0;
-            while all_rels.len() - rels_written >= config.batch_size {
-                let end = rels_written + config.batch_size;
-                self.store
-                    .store_relationships(&all_rels[rels_written..end])
-                    .await?;
-                rels_written = end;
-            }
-            if rels_written < all_rels.len() {
-                self.store
-                    .store_relationships(&all_rels[rels_written..])
-                    .await?;
-            }
-        } else {
-            self.store.store_relationships(&all_rels).await?;
-        }
+        self.store.store_relationships(&all_rels).await?;
 
         let graph_construction_ms = graph_construction_timer.elapsed_ms();
         info!(
@@ -1657,12 +1576,6 @@ impl Analyzer {
 
         // Generate and store embeddings (optional — skip if requested or feature disabled)
         self.check_cancelled()?;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_count: usize = 0;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_failures: usize = 0;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_generation_ms: f64 = 0.0;
 
         // Every indexed symbol is a candidate for embedding; `embed_meta` being
         // `None` means embeddings were skipped, in which case there are no
@@ -1670,28 +1583,30 @@ impl Analyzer {
         let symbols_total = all_symbols.len();
 
         #[cfg(feature = "embeddings")]
-        let (embedding_count, embedding_failures, embeddings_reused, embedding_generation_ms): (
-            usize,
-            usize,
-            usize,
-            f64,
-        ) = match &embed_meta {
-            None => (0, 0, 0, 0.0),
+        let (vectors, embedding_generation_ms) = match &embed_meta {
+            None => (VectorCounts::default(), 0.0),
             Some(meta) => {
                 let embedding_timer = Timer::start();
-                let (count, failures, reused) = self.embed_all(&all_symbols, meta).await;
-                (count, failures, reused, embedding_timer.elapsed_ms())
+                let vectors = self.embed_all(&all_symbols, meta).await;
+                (vectors, embedding_timer.elapsed_ms())
             }
         };
         #[cfg(not(feature = "embeddings"))]
-        let embeddings_reused: usize = 0;
+        let (vectors, embedding_generation_ms) = (VectorCounts::default(), 0.0);
+        let VectorCounts {
+            stored: embedding_count,
+            failures: embedding_failures,
+            kept: embeddings_reused,
+            shared: embeddings_shared,
+        } = vectors;
 
         self.record_fingerprints(&fingerprints).await;
 
         // Persist the embedding accounting inside the index so query paths can
         // warn about partial indexes without scanning vectors.
+        // An index without a vector, and none asked for, needs no account.
         #[cfg(feature = "embeddings")]
-        if embed_meta.is_some() {
+        if embed_meta.is_some() && !(self.skip_embeddings && embedding_count == 0) {
             let stats = crate::embedding_stats::EmbeddingStats {
                 symbols_total,
                 symbols_embedded: embedding_count,
@@ -1753,6 +1668,7 @@ impl Analyzer {
             symbols_embedded: embedding_count,
             embedding_failures,
             embeddings_reused,
+            embeddings_shared,
             embeddings_pending,
             mentions_count,
             timing: Some(timing),
@@ -1786,13 +1702,21 @@ impl Analyzer {
     ) -> (Vec<CodeSymbol>, Vec<Relationship>) {
         let mut rationale_symbols = Vec::new();
         let mut rationale_rels = Vec::new();
+        let mut symbols_of: HashMap<&str, Vec<&CodeSymbol>> = file_rationales
+            .iter()
+            .map(|(path, _)| (path.as_str(), Vec::new()))
+            .collect();
+        for symbol in all_symbols {
+            if symbol.kind != SymbolKind::Rationale {
+                if let Some(of_file) = symbols_of.get_mut(symbol.file_path.as_str()) {
+                    of_file.push(symbol);
+                }
+            }
+        }
 
         for (file_path, rationales) in file_rationales {
             // Collect code symbols in this file, sorted by start_line
-            let mut file_symbols: Vec<&CodeSymbol> = all_symbols
-                .iter()
-                .filter(|s| s.file_path == *file_path && s.kind != SymbolKind::Rationale)
-                .collect();
+            let mut file_symbols = symbols_of[file_path.as_str()].clone();
             file_symbols.sort_by_key(|s| s.start_line);
 
             for rat in rationales {
@@ -1892,6 +1816,7 @@ impl Analyzer {
                 symbols_embedded: 0,
                 embedding_failures: 0,
                 embeddings_reused: 0,
+                embeddings_shared: 0,
                 embeddings_pending: 0,
                 mentions_count: 0,
                 timing: None,
@@ -2305,51 +2230,9 @@ impl Analyzer {
         // Overrides among the changed files only, like their calls (#190).
         let override_rels = resolver.resolve_overrides(self.store.repo_id());
 
-        // Build CONTAINED_BY relationships
-        let mut contained_by_rels: Vec<Relationship> = Vec::new();
-        for sym in &all_symbols {
-            if let Some(file) = all_files.iter().find(|f| f.path == sym.file_path) {
-                contained_by_rels.push(Relationship {
-                    uid: Uuid::new_v4().to_string(),
-                    source_uid: sym.uid.clone(),
-                    target_uid: file.uid.clone(),
-                    kind: RelationshipKind::ContainedBy,
-                    repo_id: self.store.repo_id().to_string(),
-                    metadata: String::new(),
-                });
-            }
-        }
+        let contained_by_rels = contained_by(&all_symbols, &all_files, self.store.repo_id());
 
-        // Build MEMBER_OF relationships (method/field -> parent class/struct)
-        let mut member_of_rels_inc: Vec<Relationship> = Vec::new();
-        {
-            let mut by_file_name: std::collections::HashMap<(&str, &str), &str> =
-                std::collections::HashMap::new();
-            for sym in &all_symbols {
-                by_file_name.insert(
-                    (sym.file_path.as_str(), sym.name.as_str()),
-                    sym.uid.as_str(),
-                );
-            }
-            for sym in &all_symbols {
-                if let Some(parent_short) = member_parent_short(&sym.qualified_name) {
-                    if let Some(&parent_uid) =
-                        by_file_name.get(&(sym.file_path.as_str(), parent_short))
-                    {
-                        if parent_uid != sym.uid {
-                            member_of_rels_inc.push(Relationship {
-                                uid: Uuid::new_v4().to_string(),
-                                source_uid: sym.uid.clone(),
-                                target_uid: parent_uid.to_string(),
-                                kind: RelationshipKind::MemberOf,
-                                repo_id: self.store.repo_id().to_string(),
-                                metadata: String::new(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let member_of_rels = compute_member_of_relationships(&all_symbols, self.store.repo_id());
 
         // Extract cross-domain mentions
         let mut mention_rels =
@@ -2417,7 +2300,7 @@ impl Analyzer {
         let mut all_rels = call_rels;
         all_rels.extend(override_rels);
         all_rels.extend(contained_by_rels);
-        all_rels.extend(member_of_rels_inc);
+        all_rels.extend(member_of_rels);
         all_rels.extend(rationale_rels);
         all_rels.extend(email_rels);
         all_rels.extend(mention_rels);
@@ -2537,6 +2420,7 @@ impl Analyzer {
             symbols_embedded: embedding_count,
             embedding_failures,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count,
             timing: None,
@@ -3039,6 +2923,9 @@ pub struct AnalysisResult {
     /// replaced (unchanged symbols, same model) instead of being embedded
     /// again. 0 for incremental runs.
     pub embeddings_reused: usize,
+    /// Of `symbols_embedded`, the vectors taken from the indexes of other
+    /// checkouts of the project ([`Analyzer::with_other_checkouts`]).
+    pub embeddings_shared: usize,
     /// Symbols a run with [`Analyzer::defer_embeddings`] left without a
     /// vector for [`crate::embed_pending`]; 0 otherwise.
     pub embeddings_pending: usize,
@@ -3142,12 +3029,7 @@ pub fn repo_name_from_path(path: &Path) -> String {
 /// (minified, binary, lines too long, parse budget).
 fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLanguage)> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(root)
-        .sort_by_file_name()
-        .follow_links(false) // Do not follow symlinks — avoids circular symlink loops
-        .into_iter()
-        .filter_entry(|e| !IndexScope::skips_name(&e.file_name().to_string_lossy()))
-    {
+    for entry in IndexScope::walk(root) {
         // Handle WalkDir errors (permission denied, broken symlinks, etc.) gracefully
         let entry = match entry {
             Ok(e) => e,
@@ -3195,6 +3077,28 @@ fn discover_files(root: &Path, scope: &IndexScope) -> Vec<(PathBuf, SourceLangua
         files.push((entry.into_path(), lang));
     }
     files
+}
+
+/// The CONTAINED_BY relationships of `symbols`: each symbol to the file it is in.
+fn contained_by(symbols: &[CodeSymbol], files: &[FileNode], repo_id: &str) -> Vec<Relationship> {
+    let mut file_uids: HashMap<&str, &str> = HashMap::with_capacity(files.len());
+    for file in files {
+        file_uids.entry(&file.path).or_insert(&file.uid);
+    }
+    symbols
+        .iter()
+        .filter_map(|symbol| {
+            let file_uid = file_uids.get(symbol.file_path.as_str())?;
+            Some(Relationship {
+                uid: Uuid::new_v4().to_string(),
+                source_uid: symbol.uid.clone(),
+                target_uid: file_uid.to_string(),
+                kind: RelationshipKind::ContainedBy,
+                repo_id: repo_id.to_string(),
+                metadata: String::new(),
+            })
+        })
+        .collect()
 }
 
 /// Extract the immediate parent's short name from a member `qualified_name`.
@@ -3898,6 +3802,7 @@ public class Uses {
             symbols_embedded: 0,
             embedding_failures: 0,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -4007,6 +3912,7 @@ public class Uses {
             symbols_embedded: 6,
             embedding_failures: 4,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -4039,6 +3945,7 @@ public class Uses {
             symbols_embedded: 4,
             embedding_failures: 0,
             embeddings_reused: 0,
+            embeddings_shared: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -4237,7 +4144,45 @@ public class Uses {
         fs::set_permissions(&restricted, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
-    // ── MemberOf relationship tests ──────────────────────────────────
+    /// The files an analysis of `root` indexes, and the config files it reads
+    /// names from.
+    fn walked(root: &Path) -> Vec<String> {
+        let scope = IndexScope::default();
+        let code = discover_files(root, &scope);
+        let code = code
+            .iter()
+            .map(|(path, _)| path.strip_prefix(root).unwrap().display().to_string());
+        let config = crate::name_refs::scan_resources(root, &scope);
+        let config = config.into_iter().map(|file| file.path);
+        code.chain(config).collect()
+    }
+
+    /// Hidden and build directories are skipped inside a project, not when they
+    /// hold it.
+    #[test]
+    fn a_project_may_lie_in_a_directory_of_any_name() {
+        let dir = TempDir::new().unwrap();
+        for name in [".hidden", "build", "vendor", "node_modules"] {
+            let root = dir.path().join(name);
+            fs::create_dir_all(root.join("src/build")).unwrap();
+            fs::write(root.join("src/a.ts"), "").unwrap();
+            fs::write(root.join("src/build/b.ts"), "").unwrap();
+            fs::write(root.join("app.properties"), "bean=com.example.Bean\n").unwrap();
+            assert_eq!(walked(&root), ["src/a.ts", "app.properties"], "{name}");
+        }
+    }
+
+    /// `git worktree add w` inside the project: the same files once more.
+    #[test]
+    fn a_linked_worktree_in_the_project_is_not_indexed_with_it() {
+        let dir = TempDir::new().unwrap();
+        let main = crate::checkout::tests::repository(dir.path());
+        fs::write(main.join("w/app.properties"), "bean=com.example.Bean\n").unwrap();
+        assert_eq!(walked(&main), ["src/a.ts"]);
+        assert_eq!(walked(&main.join("w")), ["src/a.ts", "app.properties"]);
+    }
+
+    // ── Relationships derived from the symbols alone ─────────────────
 
     fn make_code_symbol(uid: &str, name: &str, qualified_name: &str, file: &str) -> CodeSymbol {
         CodeSymbol {
@@ -4253,6 +4198,62 @@ public class Uses {
             repo_id: "test".to_string(),
             metadata: None,
         }
+    }
+
+    /// Each symbol belongs to the file with its path: the first one, should
+    /// two have it, and none when no file has.
+    #[test]
+    fn a_symbol_is_contained_by_the_file_with_its_path() {
+        let file = |uid: &str, path: &str| FileNode {
+            uid: uid.to_string(),
+            path: path.to_string(),
+            language: "rust".to_string(),
+            repo_id: "test".to_string(),
+            num_symbols: 1,
+        };
+        let files = [
+            file("f1", "src/a.rs"),
+            file("f2", "src/b.rs"),
+            file("f3", "src/b.rs"),
+        ];
+        let symbols = [
+            make_code_symbol("s1", "one", "one", "src/b.rs"),
+            make_code_symbol("s2", "two", "two", "src/a.rs"),
+            make_code_symbol("s3", "three", "three", "src/gone.rs"),
+        ];
+        let rels = contained_by(&symbols, &files, "test");
+        let edges: Vec<(&str, &str)> = rels
+            .iter()
+            .map(|r| (r.source_uid.as_str(), r.target_uid.as_str()))
+            .collect();
+        assert_eq!(edges, [("s1", "f2"), ("s2", "f1")]);
+    }
+
+    /// A rationale comment explains the next symbol of its own file, wherever
+    /// the symbols of other files are.
+    #[test]
+    fn a_rationale_explains_the_next_symbol_of_its_file() {
+        let at = |uid: &str, file: &str, line: u32| CodeSymbol {
+            start_line: line,
+            ..make_code_symbol(uid, uid, uid, file)
+        };
+        let why = |line: u32| ParsedRationale {
+            prefix: crate::parser::RationalePrefix::Why,
+            text: "it is faster".to_string(),
+            line,
+        };
+        let symbols = [
+            at("late", "src/a.rs", 30),
+            at("elsewhere", "src/b.rs", 6),
+            at("next", "src/a.rs", 10),
+            at("before", "src/a.rs", 2),
+        ];
+        let rationales = [("src/a.rs".to_string(), vec![why(5), why(40)])];
+        let (nodes, rels) = Analyzer::build_rationale_nodes(&rationales, &symbols, "test");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(rels.len(), 1, "nothing follows the second comment");
+        assert_eq!(rels[0].source_uid, nodes[0].uid);
+        assert_eq!(rels[0].target_uid, "next");
     }
 
     #[test]

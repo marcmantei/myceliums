@@ -35,7 +35,6 @@ use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use super::parent_dir;
 use crate::index_scope::IndexScope;
@@ -174,16 +173,7 @@ impl JsProject {
     /// tsconfig at the root serves every package.
     pub fn load(root: &Path) -> Self {
         let mut files = Vec::new();
-        for entry in WalkDir::new(root)
-            .sort_by_file_name()
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                // The root itself may have any name (a temporary `.tmpXXXX`).
-                e.depth() == 0 || !IndexScope::skips_name(&e.file_name().to_string_lossy())
-            })
-            .filter_map(Result::ok)
-        {
+        for entry in IndexScope::walk(root).flatten() {
             // A symlink may point out of the repository: not followed.
             if entry.path_is_symlink() || !entry.file_type().is_file() {
                 continue;

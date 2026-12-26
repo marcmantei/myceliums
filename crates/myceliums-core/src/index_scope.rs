@@ -16,6 +16,7 @@
 //! indexes such files with the block blanked out ([`blank_managed_blocks`]),
 //! so writing or updating the block changes nothing the index holds.
 
+use crate::checkout::OtherWorktrees;
 use crate::config::{AnalysisSection, ProjectConfig, CONFIG_FILENAME};
 use crate::error::Result;
 use crate::parser::SourceLanguage;
@@ -168,6 +169,26 @@ impl IndexScope {
     /// build/dependency directory). Applies to directories and files alike.
     pub fn skips_name(name: &str) -> bool {
         name.starts_with('.') || SKIPPED_NAMES.contains(&name)
+    }
+
+    /// The walk of the project at `root`: its files and directories, sorted by
+    /// name, without the names it skips ([`Self::skips_name`]; `root` itself
+    /// may have any name) and without other git worktrees, which hold the same
+    /// files once more and can have an index of their own. Symbolic links are
+    /// not followed.
+    pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+        let other_worktrees = OtherWorktrees::of(root);
+        walkdir::WalkDir::new(root)
+            .sort_by_file_name()
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(move |entry| {
+                let is_other_worktree =
+                    || entry.file_type().is_dir() && other_worktrees.include(entry.path());
+                entry.depth() == 0
+                    || !Self::skips_name(&entry.file_name().to_string_lossy())
+                        && !is_other_worktree()
+            })
     }
 
     /// The language the analyzer would index `rel` (relative to the analyzed

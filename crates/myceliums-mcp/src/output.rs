@@ -297,6 +297,10 @@ pub struct AnalyzeOutput {
     /// Of `symbols_embedded`, the vectors kept from the previous index for
     /// unchanged symbols (0 for a cached result).
     pub embeddings_reused: usize,
+    /// Of `symbols_embedded`, the vectors taken from the indexes of other
+    /// worktrees or clones of the project.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub embeddings_shared: usize,
     /// Symbols being embedded in the background after this call (#157).
     #[serde(skip_serializing_if = "is_zero")]
     pub embeddings_pending: usize,

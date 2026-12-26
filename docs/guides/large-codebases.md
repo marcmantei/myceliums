@@ -70,27 +70,18 @@ The `max_file_size_kb` setting skips files larger than the specified size. This 
 
 ## Typical Resource Usage
 
-These numbers are approximate and depend on language, file density, and whether embeddings are enabled.
+Full analyses of four repositories without vectors (`--skip-embeddings`), on a Mac mini with an M4 and 32 GB of memory. The best of three runs:
 
-| Codebase | Files | Analysis time | RAM | Disk |
-|----------|-------|---------------|-----|------|
-| Small | < 100 | 1-3s | < 200 MB | < 5 MB |
-| Medium | 100-1,000 | 3-15s | 200-500 MB | 5-50 MB |
-| Large | 1,000-10,000 | 15-120s | 500 MB - 2 GB | 50-200 MB |
-| Very large | 10,000+ | 2-10 min | 2-8 GB | 200 MB+ |
+| Repository | Files | Symbols | Time | Peak memory | Index on disk |
+|------------|------:|--------:|-----:|------------:|--------------:|
+| gin (Go) | 108 | 2,161 | 0.1 s | 93 MB | 3 MB |
+| hono (TypeScript) | 447 | 10,588 | 0.3 s | 162 MB | 7 MB |
+| a private repository (several languages) | 4,032 | 55,584 | 3.9 s | 1.2 GB | 127 MB |
+| spring-framework (Java) | 10,158 | 145,670 | 8.4 s | 3.2 GB | 269 MB |
 
-Analysis time can be cut significantly by skipping embeddings (roughly 40-60% of total time for most projects).
+The first index with vectors takes far longer, because a model reads every symbol: about 8 minutes for hono with the default model. Later runs embed only the symbols whose text changed; without a change, hono takes 0.5 s. The first index of another git worktree or clone takes the vectors from the indexes the project already has: 0.4 s for hono.
 
-## Batch Size Tuning
-
-The `batch_size` setting in `.myceliums.toml` controls how many files are processed in a single batch during analysis. Lower values reduce peak memory usage at the cost of slightly longer analysis time:
-
-```toml
-[analysis]
-batch_size = 50   # default is usually higher; lower this for memory-constrained environments
-```
-
-This is especially useful on machines with limited RAM or when running myceliums alongside other memory-intensive processes.
+Memory grows with the number of symbols. To need less of it, exclude generated and vendored code (see above) or analyze parts of the repository on their own (see below).
 
 ## Monorepo Tip
 
@@ -113,7 +104,6 @@ Each sub-project gets its own graph, keeping analysis fast and memory usage pred
 | Goal | Command |
 |------|---------|
 | Fast analysis (no vectors) | `myc analyze . --skip-embeddings` |
-| Bounded runtime | `myc session . --yes --timeout 300` |
 | Re-generate everything | `myc analyze . --force` |
 | Exclude paths | Add `exclude` to `.myceliums.toml` |
-| Reduce memory | Lower `batch_size` in `.myceliums.toml` |
+| Reduce memory | `exclude` generated and vendored code, or analyze parts of the repository |

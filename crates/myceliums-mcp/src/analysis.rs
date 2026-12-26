@@ -27,8 +27,8 @@ use crate::output::AnalyzeOutput;
 use myceliums_core::analyzer::Analyzer;
 use myceliums_core::config::ProjectConfig;
 use myceliums_core::{
-    build_snapshot, AnalysisLock, AnalysisPhase, CommunityPlan, GraphService, LockOutcome,
-    PreviousVectors, ProcessTracer, ProgressReporter, StagedIndex,
+    build_snapshot, AnalysisLock, AnalysisPhase, CheckoutIndex, CommunityPlan, GraphService,
+    LockOutcome, PreviousVectors, ProcessTracer, ProgressReporter, StagedIndex,
 };
 use myceliums_storage::{RepoInfo, RepoRegistry, Store};
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
@@ -359,7 +359,8 @@ impl Rebuild {
         // that fails) does not drop the embeddings (#151). Only an index the
         // registry knows, at the current vector geometry. Unreadable: the
         // run embeds what it can, as without a previous index.
-        let geometry = crate::repo::registry()?
+        let registry = crate::repo::registry()?;
+        let geometry = registry
             .get(&repo_id)
             .map(|info| info.vector_geometry_version);
         let previous = match (geometry, Store::open_existing(&live, &repo_id).await) {
@@ -371,6 +372,16 @@ impl Rebuild {
                 }),
             _ => None,
         };
+        // What it has no vector for, another worktree or clone may have
+        // (#184).
+        let embedding = config.as_ref().map(|c| c.embedding.clone());
+        let other_checkouts = CheckoutIndex::of_project(
+            &registry,
+            &data_dir,
+            &project,
+            &embedding.unwrap_or_default(),
+        )
+        .await;
         let staged = StagedIndex::create(&live)
             .map_err(|e| ToolError::internal("cannot create the staging directory", e))?;
 
@@ -399,6 +410,7 @@ impl Rebuild {
         // The model runs after the swap, in the background (#157).
         .defer_embeddings(!skip_embeddings)
         .with_previous_vectors(previous)
+        .with_other_checkouts(other_checkouts)
         .with_progress(reporters.clone())
         .with_cancel({
             let ct = ct.clone();
@@ -541,6 +553,7 @@ impl Rebuild {
             symbols_total: embedding_stats.symbols_total,
             embedding_failures: embedding_stats.embedding_failures,
             embeddings_reused: result.embeddings_reused,
+            embeddings_shared: result.embeddings_shared,
             embeddings_pending: embedding_model
                 .as_ref()
                 .map_or(0, |_| result.embeddings_pending),

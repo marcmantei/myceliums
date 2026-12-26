@@ -252,6 +252,35 @@ fn recreated_empty(path: &Path, before: DirIdentity) -> bool {
         && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+/// Most rows in one Arrow record batch. A text column of a batch holds at most
+/// 2 GiB, and a symbol's text can be as long as its file.
+const ROWS_PER_BATCH: usize = 1_024;
+
+/// Most rows in one commit. Every commit writes the table's manifest again, with
+/// an entry for each commit before it, and leaves a file that every later read
+/// opens: many small commits cost far more than the rows in them (#184). The
+/// limit bounds the copy of the rows that a commit holds in memory.
+const ROWS_PER_COMMIT: usize = 100_000;
+
+/// Appends `rows` to `table`, in order and in as few commits as
+/// [`ROWS_PER_COMMIT`] allows.
+async fn append<T>(
+    table: &lancedb::Table,
+    rows: &[T],
+    to_batch: impl Fn(&[T]) -> Result<RecordBatch>,
+) -> Result<()> {
+    for rows in rows.chunks(ROWS_PER_COMMIT) {
+        let batches = rows
+            .chunks(ROWS_PER_BATCH)
+            .map(&to_batch)
+            .collect::<Result<Vec<_>>>()?;
+        let schema = batches[0].schema();
+        let batches = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        table.add(batches).execute().await?;
+    }
+    Ok(())
+}
+
 /// LanceDB-backed persistence layer for a single repository's code graph.
 ///
 /// A `Store` owns a connection to the repository's on-disk database and
@@ -513,13 +542,9 @@ impl Store {
             .ensure_table("symbols", schema::symbols_schema(self.embedding_dim()))
             .await?;
 
-        let count = symbols.len();
-        let batch = self.symbols_to_batch(symbols)?;
-        let schema = batch.schema();
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        table.add(batches).execute().await?;
-        info!("Stored {} symbols", count);
-        Ok(count)
+        append(&table, symbols, |rows| self.symbols_to_batch(rows)).await?;
+        info!("Stored {} symbols", symbols.len());
+        Ok(symbols.len())
     }
 
     fn symbols_to_batch(&self, symbols: &[CodeSymbol]) -> Result<RecordBatch> {
@@ -574,13 +599,9 @@ impl Store {
         }
         let table = self.ensure_table("files", schema::files_schema()).await?;
 
-        let count = files.len();
-        let batch = Self::files_to_batch(files)?;
-        let schema = batch.schema();
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        table.add(batches).execute().await?;
-        info!("Stored {} files", count);
-        Ok(count)
+        append(&table, files, Self::files_to_batch).await?;
+        info!("Stored {} files", files.len());
+        Ok(files.len())
     }
 
     fn files_to_batch(files: &[FileNode]) -> Result<RecordBatch> {
@@ -612,13 +633,9 @@ impl Store {
             .ensure_table("relationships", schema::relationships_schema())
             .await?;
 
-        let count = rels.len();
-        let batch = Self::rels_to_batch(rels)?;
-        let schema = batch.schema();
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        table.add(batches).execute().await?;
-        info!("Stored {} relationships", count);
-        Ok(count)
+        append(&table, rels, Self::rels_to_batch).await?;
+        info!("Stored {} relationships", rels.len());
+        Ok(rels.len())
     }
 
     fn rels_to_batch(rels: &[Relationship]) -> Result<RecordBatch> {
@@ -2031,6 +2048,29 @@ mod tests {
         drop(Store::open(&db, "r").await.unwrap());
         Store::open_existing(&db, "r").await.unwrap();
         assert!(db.is_dir());
+    }
+
+    /// #184: however many rows are stored at once, they are one commit, and
+    /// come back complete and in order.
+    #[tokio::test]
+    async fn many_rows_are_stored_in_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("repo"), "test-repo")
+            .await
+            .unwrap();
+        let symbols: Vec<CodeSymbol> = (0..2 * ROWS_PER_BATCH + 1)
+            .map(|i| make_symbol(&format!("s{i}"), None))
+            .collect();
+        assert_eq!(store.store_symbols(&symbols).await.unwrap(), symbols.len());
+
+        let stored = store.get_symbols().await.unwrap();
+        let names = |symbols: &[CodeSymbol]| -> Vec<String> {
+            symbols.iter().map(|s| s.name.clone()).collect()
+        };
+        assert_eq!(names(&stored), names(&symbols));
+        let table = store.db.open_table("symbols").execute().await.unwrap();
+        // Version 1 is the empty table.
+        assert_eq!(table.version().await.unwrap(), 2);
     }
 
     /// #175: a published generation (reached through `data/<repo-id>`) is
