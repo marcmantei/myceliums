@@ -268,7 +268,7 @@ Compact, one-shot answers for agents and hooks: the callers (or callees) of a sy
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `<symbol>` | positional, required | | Name, qualified name or qualified suffix (`Item.AsString`, `auth::login`) |
+| `<symbol>` | positional, required | | Name, qualified name or qualified suffix (`Item.AsString`, `auth::login`), or a route (`"GET /users/:id"`) |
 | `-d, --depth` | integer | `1` | Follow calls transitively up to this many hops; each line then shows its depth and the symbol it was reached through |
 | `-r, --repo` | string, optional | index covering the cwd | Repository ID or path |
 | `--json` | bool | `false` | Output as JSON (`symbol`, `total`, `omitted`, `results`, `freshness`) |

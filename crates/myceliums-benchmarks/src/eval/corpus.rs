@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result};
 use myceliums_core::config::AnalysisSection;
-use myceliums_core::parser::{to_code_symbols, SourceLanguage, SourceParser};
+use myceliums_core::parser::{to_code_symbols, with_routes_of, SourceLanguage, SourceParser};
 use myceliums_core::should_skip_file;
 use myceliums_storage::CodeSymbol;
 use sha2::{Digest, Sha256};
@@ -118,6 +118,7 @@ impl Corpus {
                 let parsed = parser
                     .parse(&source)
                     .with_context(|| format!("parsing {relative}"))?;
+                let parsed = with_routes_of(&relative, parsed);
 
                 symbols.extend(
                     to_code_symbols(&parsed.symbols, &relative, CORPUS_REPO_ID)
@@ -220,9 +221,13 @@ impl Corpus {
             let parsed = SourceParser::new(language).and_then(|mut parser| parser.parse(&source));
             match parsed {
                 Ok(parsed) => symbols.extend(
-                    to_code_symbols(&parsed.symbols, &relative, repo_id)
-                        .into_iter()
-                        .map(with_stable_uid),
+                    to_code_symbols(
+                        &with_routes_of(&relative, parsed).symbols,
+                        &relative,
+                        repo_id,
+                    )
+                    .into_iter()
+                    .map(with_stable_uid),
                 ),
                 Err(error) => skipped.push((relative, format!("parse error: {error}"))),
             }

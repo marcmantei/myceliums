@@ -36,6 +36,11 @@ pub enum How {
     /// Calls it, but outside every function: in a script, a test block, the
     /// initializer of a field.
     TopLevel,
+    /// Runs it for a request: from the route `GET /users/:id` to its handler,
+    /// and to what a handler written in place calls.
+    Route,
+    /// Sends the event it listens to: `emit("user.created")`.
+    Event,
 }
 
 impl How {
@@ -46,6 +51,8 @@ impl How {
             How::Component => "component",
             How::Decorator => "decorator",
             How::TopLevel => "top-level",
+            How::Route => "route",
+            How::Event => "event",
         }
     }
 }
@@ -292,6 +299,156 @@ if __name__ == "__main__":
         assert_eq!(
             leads(&[("Log.cs", csharp)]).await,
             ["Log.cs:Log.Wire -> Log.cs:Log.OnClosed (value, line 4)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_leads_to_its_handler() {
+        let users = "export function showUser(req: any, res: any) { res.json(findUser()); }\n\
+                     export function findUser() { return 1; }\n\
+                     export function requireLogin(req: any, res: any, next: any) { next(); }\n";
+        let routes = r#"import { Router } from "express";
+import { showUser, findUser, requireLogin } from "./users";
+const router = Router();
+router.get("/users/:id", requireLogin, showUser);
+router.delete("/users/:id", (req, res) => {
+  findUser();
+});
+export function register(app: any) {
+  app.post("/users", showUser);
+}
+"#;
+        let test = "import { showUser } from \"./users\";\napp.get(\"/try\", showUser);\n";
+        let files = [
+            ("src/users.ts", users),
+            ("src/routes.ts", routes),
+            ("src/users.test.ts", test),
+        ];
+        assert_eq!(
+            leads(&files).await,
+            [
+                "src/routes.ts:DELETE /users/:id -> src/users.ts:findUser (route, line 6)",
+                "src/routes.ts:GET /users/:id -> src/users.ts:requireLogin (route, line 4)",
+                "src/routes.ts:GET /users/:id -> src/users.ts:showUser (route, line 4)",
+                "src/routes.ts:POST /users -> src/users.ts:showUser (route, line 9)",
+                "src/routes.ts:register -> src/users.ts:showUser (value, line 9)",
+                "src/users.test.ts -> src/users.ts:showUser (value, line 2)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_leads_to_the_methods_of_a_class() {
+        let views = "class ArticleView(View):\n    def get(self, request):\n        return 1\n\n\
+                     \x20   def post(self, request):\n        return 2\n\n\
+                     \x20   def clean(self):\n        return 3\n\n\n\
+                     class Tags(ListView):\n    model = 1\n";
+        let urls = "from django.urls import path\nfrom .views import ArticleView, Tags\n\n\
+                    urlpatterns = [\n    path(\"articles/\", ArticleView.as_view()),\n\
+                    \x20   path(\"tags/\", Tags.as_view()),\n]\n";
+        let routes = "Rails.application.routes.draw do\n\
+                      \x20 resources :articles, only: [:index, :show]\n\
+                      \x20 get \"/tags\" => \"admin/app_api/tags#index\"\nend\n";
+        let tags = "module Admin\n  module AppApi\n    class TagsController\n\
+                    \x20     def index\n        1\n      end\n    end\n  end\nend\n";
+        let controller = "class ArticlesController\n  def index\n    1\n  end\n\n  def helper\n    2\n  end\nend\n";
+        let files = [
+            ("blog/__init__.py", ""),
+            ("blog/views.py", views),
+            ("blog/urls.py", urls),
+            ("config/routes.rb", routes),
+            ("app/controllers/articles_controller.rb", controller),
+            ("app/controllers/admin/app_api/tags_controller.rb", tags),
+        ];
+        let is_route = |lead: &String| lead.contains("(route");
+        let found: Vec<String> = leads(&files).await.into_iter().filter(is_route).collect();
+        assert_eq!(
+            found,
+            [
+                "blog/urls.py:ANY /articles/ -> blog/views.py:ArticleView.get (route, line 5)",
+                "blog/urls.py:ANY /articles/ -> blog/views.py:ArticleView.post (route, line 5)",
+                "blog/urls.py:ANY /tags/ -> blog/views.py:Tags (route, line 6)",
+                "config/routes.rb:GET /articles -> \
+                 app/controllers/articles_controller.rb:ArticlesController.index (route, line 2)",
+                "config/routes.rb:GET /tags -> \
+                 app/controllers/admin/app_api/tags_controller.rb:TagsController.index \
+                 (route, line 3)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_leads_to_its_listeners() {
+        let users = r#"import { bus } from "./bus";
+export function createUser(user: any) {
+  bus.emit("user.created", user);
+  bus.emit("change", user);
+}
+"#;
+        let mails = r#"import { bus } from "./bus";
+function sendWelcome(user: any) {}
+function redraw() {}
+function count() {}
+bus.on("user.created", sendWelcome);
+bus.on("change", redraw);
+bus.on("user.created", () => { count(); });
+"#;
+        let test = "function spy() {}\nbus.on(\"user.created\", spy);\n";
+        let files = [
+            ("src/bus.ts", "export const bus = new EventEmitter();\n"),
+            ("src/users.ts", users),
+            ("src/mails.ts", mails),
+            ("src/users.test.ts", test),
+        ];
+        let is_event = |lead: &String| lead.contains("(event");
+        let found: Vec<String> = leads(&files).await.into_iter().filter(is_event).collect();
+        assert_eq!(
+            found,
+            [
+                "src/users.ts:createUser -> src/mails.ts:count (event, line 3)",
+                "src/users.ts:createUser -> src/mails.ts:sendWelcome (event, line 3)",
+            ]
+        );
+    }
+
+    /// Nobody here sends the event, but the framework calls its listener.
+    #[tokio::test]
+    async fn a_file_leads_to_its_annotated_listeners() {
+        let listener = "import { OnEvent } from \"@nestjs/event-emitter\";\n\
+                        export class Mails {\n\
+                        \x20 @OnEvent(\"order.paid\")\n\
+                        \x20 receipt(order: any) {}\n}\n";
+        assert_eq!(
+            leads(&[("src/mails.ts", listener)]).await,
+            ["src/mails.ts -> src/mails.ts:Mails.receipt (event, line 3)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rust_path_leads_through_the_modules() {
+        let routes = "use crate::app;\nuse actix_web::web::get;\n\
+                      pub fn api(cfg: &mut ServiceConfig) {\n\
+                      \x20   cfg.route(\"/tags\", get().to(app::tags::controllers::listing));\n}\n";
+        let files = [
+            ("src/main.rs", "mod app;\nmod routes;\nfn main() {}\n"),
+            ("src/app/mod.rs", "pub mod tags;\n"),
+            ("src/app/tags/mod.rs", "pub mod controllers;\n"),
+            (
+                "src/app/tags/controllers.rs",
+                "pub fn listing() -> u8 { 1 }\n",
+            ),
+            (
+                "src/other/tags/controllers.rs",
+                "pub fn listing() -> u8 { 2 }\n",
+            ),
+            ("src/routes.rs", routes),
+        ];
+        assert_eq!(
+            leads(&files).await,
+            [
+                "src/routes.rs:GET /tags -> src/app/tags/controllers.rs:listing (route, line 4)",
+                "src/routes.rs:api -> src/app/tags/controllers.rs:listing (value, line 4)",
+            ]
         );
     }
 }

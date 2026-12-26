@@ -43,7 +43,9 @@ impl NameUse {
     /// of the definition it decorates, which is what uses it.
     pub fn line(&self) -> u32 {
         match self.how {
-            How::Decorator => self.name.name_at.map_or(self.name.line, |at| at.line),
+            How::Decorator | How::Route | How::Event => {
+                self.name.name_at.map_or(self.name.line, |at| at.line)
+            }
             _ => self.name.line,
         }
     }
@@ -108,7 +110,7 @@ impl SourceParser {
         root: Node,
         source: &[u8],
         bindings: &[TypeBinding],
-        top_level: Vec<CallReference>,
+        top_level: &[CallReference],
     ) -> Vec<NameUse> {
         let mut variables: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
         for binding in bindings {
@@ -138,11 +140,11 @@ impl SourceParser {
         let lines = LazyCell::new(|| source.split(|byte| *byte == b'\n').collect::<Vec<_>>());
         uses.found.extend(
             top_level
-                .into_iter()
+                .iter()
                 .filter(|call| !call.name_at.is_some_and(|at| decorators.contains(&at)))
                 .filter(|call| call.form != CallForm::Unknown || has_no_receiver(call, &lines))
                 .map(|name| NameUse {
-                    name,
+                    name: name.clone(),
                     how: How::TopLevel,
                 }),
         );
@@ -1073,7 +1075,7 @@ fn is_a(node: Option<Node>, kind: &str) -> bool {
 /// Whether a call names its target alone, `run()` and not `tasks.run()`, read
 /// from the `lines` of the file: some languages' calls do not record it, and
 /// with a receiver their name does not say which function is meant.
-fn has_no_receiver(call: &CallReference, lines: &[&[u8]]) -> bool {
+pub(super) fn has_no_receiver(call: &CallReference, lines: &[&[u8]]) -> bool {
     // Lua's functions have the table in their name, like the calls: `M.setup`.
     let mut words = call.callee_name.split(['.', ':']);
     if words.clone().count() > 1 && words.all(is_word) {
@@ -1105,7 +1107,7 @@ mod tests {
         let mut uses: Vec<String> = parsed
             .name_uses
             .iter()
-            .filter(|used| used.how != How::TopLevel)
+            .filter(|used| !matches!(used.how, How::TopLevel | How::Route | How::Event))
             .map(|used| {
                 let name = &used.name;
                 let mut path = Vec::new();

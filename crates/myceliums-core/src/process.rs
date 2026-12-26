@@ -1,8 +1,9 @@
 //! Process tracing — discovers execution flows through the call graph.
 //!
-//! [`ProcessTracer`] walks from entry-point symbols (e.g. `main`, `handler`)
-//! through the call graph via DFS, producing a list of [`Process`]
-//! records that describe end-to-end code flows.
+//! [`ProcessTracer`] walks from entry-point symbols (e.g. `main`, `handler`,
+//! the route `GET /users/:id`) through the call graph via DFS, producing a
+//! list of [`Process`] records that describe end-to-end code flows. It follows
+//! the edges of [`FLOW`]: calls, and what runs without one (#220).
 //!
 //! ## Branching Structure
 //!
@@ -20,6 +21,7 @@
 //! These limits are configurable via [`ProcessTraceConfig`].
 
 use crate::error::Result;
+use crate::navigation::FLOW;
 use myceliums_storage::{CodeSymbol, Process, Relationship, RelationshipKind};
 use std::collections::{HashMap, HashSet};
 use tracing::info;
@@ -191,30 +193,36 @@ impl ProcessTracer {
         repo_id: &str,
         config: ProcessTraceConfig,
     ) -> Result<Vec<Process>> {
-        let call_rels: Vec<&Relationship> = relationships
+        let steps: Vec<&Relationship> = relationships
             .iter()
-            .filter(|r| r.kind == RelationshipKind::Calls)
+            .filter(|r| FLOW.contains(&r.kind))
             .collect();
 
-        if call_rels.is_empty() {
+        if steps.is_empty() {
             return Ok(vec![]);
-        }
-
-        // Build adjacency: caller_uid -> [callee_uid]
-        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut is_callee: HashSet<&str> = HashSet::new();
-        for rel in &call_rels {
-            adj.entry(rel.source_uid.as_str())
-                .or_default()
-                .push(rel.target_uid.as_str());
-            is_callee.insert(rel.target_uid.as_str());
         }
 
         let uid_to_symbol: HashMap<&str, &CodeSymbol> =
             symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
 
-        // Entry points: symbols that call others but are not called themselves,
-        // OR functions named main/handler/index/app/run
+        // Build adjacency: caller_uid -> [callee_uid]
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut is_callee: HashSet<&str> = HashSet::new();
+        for rel in &steps {
+            adj.entry(rel.source_uid.as_str())
+                .or_default()
+                .push(rel.target_uid.as_str());
+            // What only the top level of a file hands on (`render(<App />)`)
+            // is where a flow starts: the file is no step of it.
+            if rel.kind == RelationshipKind::Calls
+                || uid_to_symbol.contains_key(rel.source_uid.as_str())
+            {
+                is_callee.insert(rel.target_uid.as_str());
+            }
+        }
+
+        // Entry points: symbols that lead to others but are not reached
+        // themselves, OR functions named main/handler/index/app/run
         let entry_points: Vec<&str> = symbols
             .iter()
             .filter(|s| {
@@ -382,6 +390,38 @@ mod tests {
         assert!(processes[0].description.contains("main"));
         assert!(processes[0].description.contains("foo"));
         assert!(processes[0].description.contains("bar"));
+    }
+
+    /// A route starts a flow, its handler does not; what only a file hands on
+    /// still does (#220).
+    #[test]
+    fn flows_start_at_routes() {
+        let mut route = make_symbol("route", "GET /users/:id");
+        route.kind = myceliums_storage::SymbolKind::Route;
+        let symbols = vec![
+            route,
+            make_symbol("show", "showUser"),
+            make_symbol("load", "loadUser"),
+            make_symbol("app", "App"),
+        ];
+        let leads = |source: &str, target: &str| Relationship {
+            kind: RelationshipKind::LeadsTo,
+            ..make_call_rel(source, target)
+        };
+        let relationships = vec![
+            leads("route", "show"),
+            make_call_rel("show", "load"),
+            leads("file:main.tsx", "app"),
+            leads("app", "load"),
+        ];
+
+        let processes = ProcessTracer::trace(&symbols, &relationships, "test-repo").unwrap();
+
+        let steps: Vec<(&str, u32)> = processes
+            .iter()
+            .map(|p| (p.entry_point.as_str(), p.step_count))
+            .collect();
+        assert_eq!(steps, [("GET /users/:id", 3), ("App", 2)]);
     }
 
     #[test]

@@ -168,6 +168,7 @@ fn kind_color(kind: &myceliums_storage::models::SymbolKind) -> &'static str {
         SymbolKind::Enum => "#EF4444",         // red (danger)
         SymbolKind::Module => "#14B8A6",       // teal
         SymbolKind::Import => "#64748B",       // slate
+        SymbolKind::Route => "#F472B6",        // accent-rose
         SymbolKind::Section => "#818CF8",      // accent-glow
         SymbolKind::Document => "#34D399",     // emerald-light
         SymbolKind::Rationale => "#FBBF24",    // yellow
@@ -482,6 +483,7 @@ fn export_svg(
         ("Constant", "#F59E0B"),
         ("Enum", "#EF4444"),
         ("Module", "#14B8A6"),
+        ("Route", "#F472B6"),
         ("Section", "#818CF8"),
         ("Document", "#34D399"),
         ("Rationale", "#FBBF24"),

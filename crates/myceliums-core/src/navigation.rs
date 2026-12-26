@@ -40,6 +40,7 @@ pub fn is_code_definition(kind: &SymbolKind) -> bool {
             | SymbolKind::TypeAlias
             | SymbolKind::Enum
             | SymbolKind::Module
+            | SymbolKind::Route
             | SymbolKind::Constant
             | SymbolKind::Variable
     )
@@ -65,7 +66,7 @@ fn one_line_signature(signature: &str, max_chars: usize) -> String {
 // ── Symbol resolution ────────────────────────────────────────────────
 
 /// Whether `kind` is something call and dependency questions are about:
-/// functions, methods, types and modules.
+/// functions, methods, types, modules and routes.
 ///
 /// Variables and constants are code definitions too, but parsers also record
 /// locals (`const result = parse(x)`), so they only count when nothing
@@ -82,6 +83,7 @@ pub fn is_navigable(kind: &SymbolKind) -> bool {
             | SymbolKind::TypeAlias
             | SymbolKind::Enum
             | SymbolKind::Module
+            | SymbolKind::Route
     )
 }
 

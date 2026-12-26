@@ -511,6 +511,7 @@ fn locate(
 ) -> Option<(Vec<Definition>, FxHashMap<String, Located>)> {
     let locate_by = |extract: Extractor| {
         let parsed = extract(&mut parser_of(language)?, text).ok()?;
+        let parsed = crate::parser::with_routes_of(path, parsed);
         let mut now = crate::parser::to_code_symbols(&parsed.symbols, path, "");
         now.retain(|symbol| is_code_definition(&symbol.kind));
         let located = pair_up(indexed, &now);
@@ -739,7 +740,8 @@ mod tests {
         let extension = path.rsplit('.').next().unwrap();
         let mut parser =
             SourceParser::new(SourceLanguage::from_extension(extension).unwrap()).unwrap();
-        crate::parser::to_code_symbols(&parser.parse(text).unwrap().symbols, path, "repo")
+        let parsed = crate::parser::with_routes_of(path, parser.parse(text).unwrap());
+        crate::parser::to_code_symbols(&parsed.symbols, path, "repo")
     }
 
     fn open(path: &'static str, before: &str, now: Option<&str>) -> (OpenFile, Vec<CodeSymbol>) {
@@ -784,6 +786,23 @@ mod tests {
         let (file, symbols) = open("a.ts", TWO, Some(TWO));
         assert_eq!(file.state, SourceState::Current);
         assert_eq!(lines_of(&file, &symbols, "two"), Some(Lines::new(5, 7)));
+    }
+
+    /// The place of a file decides about its routes, also when it is read
+    /// again.
+    #[test]
+    fn an_unchanged_file_has_the_routes_it_was_indexed_with() {
+        let server = "app.get('/users', (c) => c.text('ok'));\nfunction one() {}\n";
+        for (path, text, routes) in [
+            ("src/app.ts", server, 1),
+            ("src/app.test.ts", server, 0),
+            ("app/api/users/route.ts", "export function GET() {}\n", 1),
+        ] {
+            let (file, symbols) = open(path, text, Some(text));
+            let found = symbols.iter().filter(|s| s.kind == SymbolKind::Route);
+            assert_eq!(found.count(), routes, "{path}");
+            assert_eq!(file.state, SourceState::Current, "{path}");
+        }
     }
 
     #[test]

@@ -202,14 +202,18 @@ follow dispatch too; `explain_symbol` lists what a method overrides and its
 implementations. See [dispatch](../guides/call-resolution-limitations.md#dispatch-190).
 
 **Uses without a call (#220).** A function handed over as a value, a component
-in JSX, a decorator, and code outside every function (a script, a test block)
-lead to a definition without a call. The analysis records them as LEADS_TO
-edges, and the walks follow them like calls. Such a hit is marked
-`(value, line 8)`, `(component, …)`, `(decorator, …)` or `(top-level, …)`;
+in JSX, a decorator, code outside every function (a script, a test block), a
+route and an event that is sent lead to a definition without a call. The
+analysis records them as LEADS_TO edges, and the walks follow them like calls.
+Such a hit is marked `(value, line 8)`, `(component, …)`, `(decorator, …)`,
+`(top-level, …)`, `(route, …)` or `(event, …)`;
 with `detail: "full"` the word is its `resolved` and the line its `used_line`.
 Code outside every definition is listed as its file, with the kind `File` and
 the line of the use. See
 [uses without a call](../guides/call-resolution-limitations.md#uses-without-a-call-220).
+A route is a symbol of the kind `Route`: every tool that takes a symbol name
+takes `GET /users/:id`
+([routes and events](../guides/call-resolution-limitations.md#routes-and-events)).
 
 **Untrusted content.** Indexed text — source code, documents, email, code
 comments, Cypher rows, and search result tables (whose names and signatures
@@ -943,7 +947,7 @@ Get full details of a community: member symbols, internal relationships, and ent
 
 ### `get_processes`
 
-Get execution flows showing how functions chain together (e.g., request handler, validation, database, response). Use to understand architecture and data flow before refactoring.
+Get execution flows showing how functions chain together (e.g., request handler, validation, database, response). Use to understand architecture and data flow before refactoring. A flow follows calls and [uses without a call](../guides/call-resolution-limitations.md#uses-without-a-call-220); it starts at what no other symbol reaches, such as `main` or the route `POST /orders` (`entry: "POST /orders"`).
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|

@@ -24,6 +24,9 @@ pub enum SymbolKind {
     Module,
     /// An import or `use` statement.
     Import,
+    /// A request that a server answers, as the code registers it:
+    /// `GET /users/:id`.
+    Route,
     /// A markdown/MDX heading and the prose beneath it
     Section,
     /// A whole content file (md, mdx, txt)
@@ -53,6 +56,7 @@ impl std::fmt::Display for SymbolKind {
             SymbolKind::Enum => write!(f, "Enum"),
             SymbolKind::Module => write!(f, "Module"),
             SymbolKind::Import => write!(f, "Import"),
+            SymbolKind::Route => write!(f, "Route"),
             SymbolKind::Section => write!(f, "Section"),
             SymbolKind::Document => write!(f, "Document"),
             SymbolKind::Rationale => write!(f, "Rationale"),
@@ -79,6 +83,7 @@ impl FromStr for SymbolKind {
             "Enum" => SymbolKind::Enum,
             "Module" => SymbolKind::Module,
             "Import" => SymbolKind::Import,
+            "Route" => SymbolKind::Route,
             "Section" => SymbolKind::Section,
             "Document" => SymbolKind::Document,
             "Rationale" => SymbolKind::Rationale,

@@ -46,6 +46,7 @@ These are capabilities, not measured outcomes. Measured on 30 code-understanding
 - **Token-optimized reviews** — `get_review_context` returns minimal structural summaries (signatures, callers, callees) instead of full source
 - **Interactive visualization** — `myc serve` launches a D3.js force-directed graph explorer in your browser
 - **Community detection** — Leiden algorithm automatically discovers code clusters and architectural boundaries
+- **Routes and events** — `GET /users/:id` is a symbol that leads to its handler, and `emit("user.created")` leads to its listeners, for the common server frameworks of ten languages
 - **Process tracing** — Maps execution flows from entry points through entire call chains
 - **Impact detection** — Traces which symbols are affected by your current git diff
 - **Symbol rename** — Preview cross-codebase renames before applying
