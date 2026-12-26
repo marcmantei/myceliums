@@ -63,6 +63,10 @@ name = "explore-eval"
 path = "src/bin/explore_eval.rs"
 
 [[bin]]
+name = "prompt-eval"
+path = "src/bin/prompt_eval.rs"
+
+[[bin]]
 name = "graph-eval"
 path = "src/bin/graph_eval.rs"
 

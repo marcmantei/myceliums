@@ -1,0 +1,202 @@
+[
+ {
+  "id": "requests-behavioural-content-length-for-request-body",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "where is the Content-Length header set for an outgoing request body?"
+ },
+ {
+  "id": "requests-behavioural-invalid-json-response-error",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "what exception is raised when a response body is not valid JSON?"
+ },
+ {
+  "id": "requests-behavioural-guess-text-encoding-without-charset",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 3,
+  "question": "how is the text encoding guessed when Content-Type has no charset?"
+ },
+ {
+  "id": "requests-behavioural-ca-bundle-env-var",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "where does the session pick up REQUESTS_CA_BUNDLE from the environment?"
+ },
+ {
+  "id": "requests-behavioural-request-line-url-via-http-proxy",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "which URL goes on the request line when sending through an HTTP proxy?"
+ },
+ {
+  "id": "requests-behavioural-import-time-dependency-version-checks",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "where does importing requests assert supported urllib3 and chardet versions?"
+ },
+ {
+  "id": "requests-conceptual-proxy-configuration-and-selection",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 8,
+  "question": "how proxies are configured, selected and bypassed?"
+ },
+ {
+  "id": "requests-conceptual-redirect-following",
+  "repo": "requests",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 7,
+  "question": "how redirects are followed and the request rewritten between hops?"
+ },
+ {
+  "id": "flask-behavioural-error-handler-selection",
+  "repo": "flask",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "how is the right error handler chosen for a raised exception?"
+ },
+ {
+  "id": "flask-behavioural-after-request-and-session-save",
+  "repo": "flask",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "where do after-request functions run and the session get saved?"
+ },
+ {
+  "id": "flask-behavioural-template-context-processors-run",
+  "repo": "flask",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "where are context processors run to fill template variables before rendering?"
+ },
+ {
+  "id": "flask-behavioural-async-views-under-wsgi",
+  "repo": "flask",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "how async def view functions are run under a sync WSGI worker?"
+ },
+ {
+  "id": "flask-behavioural-request-body-size-limit",
+  "repo": "flask",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "where is the maximum allowed request body size determined?"
+ },
+ {
+  "id": "gin-behavioural-match-path-capture-params",
+  "repo": "gin",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "where does the router match a request path and capture wildcard parameters?"
+ },
+ {
+  "id": "gin-behavioural-trailing-slash-redirect",
+  "repo": "gin",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "how does a request with an extra trailing slash get redirected?"
+ },
+ {
+  "id": "gin-behavioural-context-pool-reuse",
+  "repo": "gin",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 3,
+  "question": "how are Context objects pooled and reset between requests?"
+ },
+ {
+  "id": "gin-behavioural-client-ip-behind-proxies",
+  "repo": "gin",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 3,
+  "question": "how is the real client IP worked out behind trusted proxies?"
+ },
+ {
+  "id": "gin-behavioural-broken-pipe-no-stack-trace",
+  "repo": "gin",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "why is no stack trace logged when the client connection is broken?"
+ },
+ {
+  "id": "gin-behavioural-default-listen-port",
+  "repo": "gin",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "how is the listen port chosen when Run is called without an address?"
+ },
+ {
+  "id": "hono-behavioural-head-request-without-head-route",
+  "repo": "hono",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "how are HEAD requests answered when only a GET route exists?"
+ },
+ {
+  "id": "hono-behavioural-headers-kept-when-response-replaced",
+  "repo": "hono",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "how do headers set by middleware survive when the response object is replaced?"
+ },
+ {
+  "id": "hono-behavioural-default-router-selection",
+  "repo": "hono",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "how does the default app decide which router to use?"
+ },
+ {
+  "id": "hono-behavioural-when-304-not-modified-sent",
+  "repo": "hono",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "when does the server reply 304 Not Modified instead of the body?"
+ },
+ {
+  "id": "hono-behavioural-sse-message-wire-format",
+  "repo": "hono",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 1,
+  "question": "how is a server-sent event message formatted before it is written?"
+ },
+ {
+  "id": "hono-behavioural-dotted-form-fields-nested-objects",
+  "repo": "hono",
+  "type": "question",
+  "answer_kind": "explanation",
+  "n_gold": 2,
+  "question": "how are dotted form field names like user.name turned into nested objects?"
+ }
+]

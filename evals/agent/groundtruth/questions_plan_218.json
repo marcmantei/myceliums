@@ -1,0 +1,385 @@
+{
+ "seed": 218,
+ "answered_by_the_hook": [
+  "requests-behavioural-content-length-for-request-body",
+  "requests-behavioural-invalid-json-response-error",
+  "requests-behavioural-guess-text-encoding-without-charset",
+  "flask-behavioural-template-context-processors-run",
+  "flask-behavioural-async-views-under-wsgi",
+  "flask-behavioural-request-body-size-limit",
+  "gin-behavioural-trailing-slash-redirect",
+  "gin-behavioural-client-ip-behind-proxies"
+ ],
+ "sessions": [
+  {
+   "task": "requests-behavioural-guess-text-encoding-without-charset",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-guess-text-encoding-without-charset",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-guess-text-encoding-without-charset",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-content-length-for-request-body",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-content-length-for-request-body",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-content-length-for-request-body",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-request-line-url-via-http-proxy",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-request-line-url-via-http-proxy",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-default-listen-port",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-default-listen-port",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-context-pool-reuse",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-context-pool-reuse",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-broken-pipe-no-stack-trace",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-broken-pipe-no-stack-trace",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-error-handler-selection",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-error-handler-selection",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-trailing-slash-redirect",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-trailing-slash-redirect",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-trailing-slash-redirect",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-default-router-selection",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-default-router-selection",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-match-path-capture-params",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-match-path-capture-params",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-dotted-form-fields-nested-objects",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-dotted-form-fields-nested-objects",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-request-body-size-limit",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-request-body-size-limit",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-request-body-size-limit",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-sse-message-wire-format",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-sse-message-wire-format",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-when-304-not-modified-sent",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-when-304-not-modified-sent",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-conceptual-redirect-following",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-conceptual-redirect-following",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-headers-kept-when-response-replaced",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-headers-kept-when-response-replaced",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-client-ip-behind-proxies",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-client-ip-behind-proxies",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "gin-behavioural-client-ip-behind-proxies",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-invalid-json-response-error",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-invalid-json-response-error",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-invalid-json-response-error",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "requests-conceptual-proxy-configuration-and-selection",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-conceptual-proxy-configuration-and-selection",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-template-context-processors-run",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-template-context-processors-run",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-template-context-processors-run",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-async-views-under-wsgi",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-async-views-under-wsgi",
+   "condition": "C-no-prompt-hook",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-async-views-under-wsgi",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-head-request-without-head-route",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "hono-behavioural-head-request-without-head-route",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-ca-bundle-env-var",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-ca-bundle-env-var",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-import-time-dependency-version-checks",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-import-time-dependency-version-checks",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-after-request-and-session-save",
+   "condition": "none",
+   "rep": 1
+  },
+  {
+   "task": "flask-behavioural-after-request-and-session-save",
+   "condition": "C",
+   "rep": 1
+  },
+  {
+   "task": "requests-behavioural-guess-text-encoding-without-charset",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "requests-behavioural-guess-text-encoding-without-charset",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "requests-behavioural-content-length-for-request-body",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "requests-behavioural-content-length-for-request-body",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "gin-behavioural-trailing-slash-redirect",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "gin-behavioural-trailing-slash-redirect",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "flask-behavioural-request-body-size-limit",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "flask-behavioural-request-body-size-limit",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "gin-behavioural-client-ip-behind-proxies",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "gin-behavioural-client-ip-behind-proxies",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "requests-behavioural-invalid-json-response-error",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "requests-behavioural-invalid-json-response-error",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "flask-behavioural-template-context-processors-run",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  },
+  {
+   "task": "flask-behavioural-template-context-processors-run",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "flask-behavioural-async-views-under-wsgi",
+   "condition": "C",
+   "rep": 2
+  },
+  {
+   "task": "flask-behavioural-async-views-under-wsgi",
+   "condition": "C-no-prompt-hook",
+   "rep": 2
+  }
+ ]
+}

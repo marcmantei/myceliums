@@ -132,7 +132,7 @@ hard, and what `myc setup-claude` installs for each.
 |---|---|---|---|---|
 | 1. Instructions | Routing rules in `.claude/rules/myceliums.md` / AGENTS.md (CLAUDE.md when measured): structural questions (callers, impact, flows) go to myceliums, grep stays for literals, config and logs | together with layer 3 (variant C): myceliums used in 100 % of sessions instead of 80 %, first call a graph query; not measured alone | +348 tokens per request | `myc setup-claude`, `myc setup-codex` |
 | 2. Tool surface | 10 task-named core tools (9 when measured, without `explore_code`), loaded up front instead of deferred; the others opt-in by group | variant A: myceliums used in 80 % of sessions (pilot with 54 deferred tools: 0 %; not a controlled comparison) | the schemas are in every request (A's first prompt: 10,162 tokens) | `myc mcp` default; `myc setup-claude` (`alwaysLoad`) |
-| 3. Hooks | A PreToolUse hook spots a grep for a known symbol and adds the matching `myc` call to the agent's context | ran on 175 Grep calls in C, hint added to 120 (69 %); the SessionStart status line was then a `systemMessage` the model did not see. Since #152 it adds a context line: in #153 it reached the model in 11 of 11 C sessions, and the grep hook added a hint to 14 of 17 Grep calls; in #163 (with Bash) the context line reached 90 of 90 C sessions and the hook added a hint to 205 of 341 Grep or Bash `grep` calls, but the agent never ran the suggested `myc` command; in the #171 re-run: 60 of 60 sessions, hints on 172 of 266 calls, again no `myc` run from Bash | a few ms per Grep (400 ms cap) | `myc setup-claude` |
+| 3. Hooks | A PreToolUse hook spots a grep for a known symbol and adds the matching `myc` call to the agent's context. On request, a UserPromptSubmit hook adds the source a prompt asks about | ran on 175 Grep calls in C, hint added to 120 (69 %); the SessionStart status line was then a `systemMessage` the model did not see. Since #152 it adds a context line: in #153 it reached the model in 11 of 11 C sessions, and the grep hook added a hint to 14 of 17 Grep calls; in #163 (with Bash) the context line reached 90 of 90 C sessions and the hook added a hint to 205 of 341 Grep or Bash `grep` calls, but the agent never ran the suggested `myc` command; in the #171 re-run: 60 of 60 sessions, hints on 172 of 266 calls, again no `myc` run from Bash. The prompt hook (#218): half the tool calls, 31 % fewer input tokens, the same cost | a few ms per Grep (400 ms cap) | `myc setup-claude` |
 | 4. Subagent | A `code-explorer` agent with only the myceliums tools, Read and ToolSearch; the main agent delegates structural questions | never called (0 of 38 sessions): with the tools in the main context the agent queries them itself | about 1,860 tokens per request more than C (Agent tool and its agent list) | `myc setup-claude` |
 | 5. Custom harness | Your own agent loop prefetches a context pack (`myc context --json`) and injects it before the model call | not measured | you maintain it | [`examples/agent-sdk-prefetch/`](../../examples/agent-sdk-prefetch/) |
 
@@ -184,15 +184,17 @@ What each layer writes:
 | PostToolUse hook: format myceliums tool results | `.claude/settings.json` | `~/.claude/settings.json` | – |
 | 1. Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` | `--no-routing` |
 | 3. Grep redirect hook (PreToolUse) | `.claude/settings.json` | `~/.claude/settings.json` | `--no-redirect-hook` |
+| 3. Prompt hook (UserPromptSubmit): the source a prompt asks about; **only with `--prompt-hook`** | `.claude/settings.json` | `~/.claude/settings.json` | `--no-prompt-hook` |
 | 4. `code-explorer` subagent | `.claude/agents/code-explorer.md` | `~/.claude/agents/code-explorer.md` | `--no-agent` |
 
 - **Re-running** is safe: every file ends up as if installed once, and an
-  opt-out flag removes a layer that an earlier run installed.
+  opt-out flag removes a layer that an earlier run installed. The prompt hook
+  stays as it is until `--prompt-hook` or `--no-prompt-hook`.
 - **Uninstall** with `myc setup-claude --uninstall` (add `--scope user` for
   the user install). It removes the `myceliums` MCP entry, the hook handlers
-  that run `myc session`, `myc format-hook` or `myc hook-grep`, the routing
-  block and the subagent file, and nothing else. At project scope, files that
-  only held myceliums content are deleted.
+  that run `myc session`, `myc hook-prompt`, `myc format-hook` or
+  `myc hook-grep`, the routing block and the subagent file, and nothing else.
+  At project scope, files that only held myceliums content are deleted.
 - **Project scope** names `myc` by its name when `myc` is on `PATH`, so the
   files work on every machine that has it installed. Claude Code asks each
   user once to approve a project's MCP server; to pre-approve it for yourself,
@@ -430,6 +432,71 @@ hook that exits with code 2 blocks the tool call, and an older `myc` without
 `hook-grep` (say, on a teammate's machine) would exit 2 on the unknown
 subcommand. The hook's input and output
 follow the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+
+### 3. Prompt hook
+
+`myc setup-claude --prompt-hook` installs a hook that saves the agent the first
+search. `myc hook-prompt` runs with every prompt (Claude Code's `UserPromptSubmit`
+event), before the model sees it. When the prompt asks about code that the
+project's index has, the agent gets what
+[`myc explore`](../reference/commands.md#myc-explore) answers together with it:
+the source of the functions involved, as it is on disk, the calls between them
+and what else depends on them. So it starts with the code instead of a search
+for it. The text stays below 10,000 characters; Claude Code would move a longer
+one into a file.
+
+**It saves steps, not cost**, so it is installed only on request. In a
+[measurement registered beforehand](../../evals/agent/README.md#questions-about-code-and-the-prompt-hook-218),
+with Sonnet 5.6 on four small repositories, the hook answered 8 of 25 questions
+with source. On these the agent needed half the tool calls (0.52×), 31 % fewer
+input tokens and 11 % less time than without the hook, and named 100 % of the
+right places instead of 95 %. The cost stayed the same (1.03×, 95 % interval
+0.89 to 1.23): the saved steps mostly read from the prompt cache, which is
+cheap, while the added source is new to it. The rule asked for at most 1.00× to
+install the hook by default.
+
+The index decides, not the tone of the prompt. A prompt gets source when
+
+- it names a symbol or a file of the project the way code is written: with
+  `_`, `.`, `::` or a capital inside the name, or in backticks, or
+- one symbol says several of its words in its name, path and doc comment, and
+  these are so rare together that chance does not explain it for a prompt of
+  this length in an index of this size, or
+- one symbol says at least 40 % of its words (rare words count more) and at
+  least two of them, and more than half of the symbols that fit as well are in
+  one file. One word is enough for "how does X work" and "explain X" when a
+  symbol is called X.
+
+German prompts are read through a glossary of programming words (`speichern` is
+also `save` and `store`). Everything else gets nothing: "go on", "commit this",
+slash commands, questions about something the project does not have, texts above
+2,000 characters. Pasted text, code fences, quotes and messages of other agents
+are not read as part of the question.
+
+The hook is built to stay silent when in doubt, because text that is added to a
+prompt is read again with every later step of the session. On 192 labelled
+prompts that were not used to choose the rule, half of them German, 22 got
+source, 19 of these rightly. The 112 prompts about something else got source 5
+times in 672 tries over six indexes with 801 to 43,218 functions and types
+([method](../../crates/myceliums-benchmarks/benchmarks/METHODOLOGY.md#which-prompts-get-source-218)).
+
+The price is that most questions about code get nothing either: 19 of the 80
+did. For the others the agent still has `explore_code`. What helps is a short
+question in the words of the code (15 of 39 got source); a description in
+several sentences that names no function rarely gets any (4 of 41), and to name
+one is enough. What a project has several times, in copies or in several
+languages, is found less often, because no one file has most of it.
+
+A prompt that gets nothing waits 0.02 s in a small repository, 0.06 s in one
+with 19,500 symbols and 0.18 s in one with 55,600; one that gets source, 0.03 s,
+0.08 s and 0.23 s (Mac mini M4).
+
+The hook never blocks a prompt. It exits 0 on any failure and gives up silently
+after 1.5 s (`MYC_HOOK_DEADLINE_MS` changes the limit; `MYC_HOOK_DEBUG=1` prints
+why the hook stayed silent on stderr). The installed command is
+`myc hook-prompt 2>/dev/null || true`, because exit code 2 rejects the prompt,
+and an older `myc` exits with 2 on a subcommand it does not know. The hook reads
+the prompt from stdin; it stores nothing and sends nothing.
 
 ### 4. `code-explorer` subagent
 

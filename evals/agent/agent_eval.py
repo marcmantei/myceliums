@@ -35,7 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aeval import config, prep, report, toolsel  # noqa: E402
-from aeval.runner import RunConfig, Runner  # noqa: E402
+from aeval.runner import RunConfig, Runner, WorkItem  # noqa: E402
 
 
 def _default_myc() -> str:
@@ -115,6 +115,7 @@ def _run_config(args) -> RunConfig:
         mock_api=getattr(args, "mock_api", False),
         hook_cd=getattr(args, "hook_cd", False),
         plan=_planned(getattr(args, "plan", None)),
+        max_cost_usd=getattr(args, "max_cost", None),
     )
 
 
@@ -295,6 +296,10 @@ def cmd_export(args) -> int:
         meta["hook_cd"] = True
     if cfg.get("plan"):  # #183: the sessions and their order came from a committed file
         meta["planned_sessions"] = len(cfg["plan"])
+        final = {r["run_id"] for r in rows if r.get("final")}
+        planned = [WorkItem({"id": task}, arm, rep).run_id for task, arm, rep in cfg["plan"]]
+        if missing := [x for x in planned if x not in final]:
+            meta["missing_sessions"] = missing
     out = report.export(args.label, meta)
     print(f"exported to {out}")
     return 0
@@ -778,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-utilization", type=float, default=0.97,
                    help="stop scheduling when the account's reported utilisation reaches this")
     s.add_argument("--max-sessions", type=int, help="hard cap on sessions launched by this invocation")
+    s.add_argument("--max-cost", type=float, metavar="USD",
+                   help="#218: start no session once the run's sessions cost this much (the CLI's estimate)")
     s.add_argument("--seed", type=int, default=20261112)
     s.add_argument("--tool-search", help="value for ENABLE_TOOL_SEARCH (default: CLI default)")
     s.add_argument("--claude")

@@ -4,7 +4,9 @@ name: Retrieval Quality (real repositories)
 # real-repository query set (#95), sweeps the hybrid fusion parameters on its
 # development split and confirms the dev winner on the held-out split; scores
 # every mode again with test code left in place and sweeps the test-code
-# demotion weight the same way (#146). Writes the tables to the job summary
+# demotion weight the same way (#146). Also counts which labelled symbols an
+# explore_code answer quotes (#217) and which prompts the prompt hook adds
+# source to (#218), on their dev splits. Writes the tables to the job summary
 # and the full report as an artifact.
 #
 # Report-only. Indexing four real repositories with the embedding model and
@@ -88,7 +90,9 @@ jobs:
           shared-key: retrieval
           save-if: false
       - name: Build the evaluators
-        run: cargo build -p myceliums-benchmarks --bin retrieval-eval --bin real-repo-eval --locked
+        run: >
+          cargo build -p myceliums-benchmarks --locked
+          --bin retrieval-eval --bin real-repo-eval --bin explore-eval --bin prompt-eval
       - name: Resolve cache keys
         id: keys
         # Model weights: the same key as retrieval-quality.yml, so the copy that
@@ -126,6 +130,17 @@ jobs:
         with:
           path: ~/.cache/myceliums-eval-repos
           key: ${{ steps.keys.outputs.repos }}
+      - name: Answers with source and the prompt hook
+        # The dev splits of #217 and #218, without the embedding model: a few
+        # minutes, so they come before the long step.
+        run: |
+          set -o pipefail
+          {
+            echo "## explore_code (#217)"
+            target/debug/explore-eval
+            echo "## Which prompts get source (#218)"
+            target/debug/prompt-eval
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Score, sweep and confirm
         # The shipped batching since #157: texts sorted by length, batches of
         # at most 16,384 tokens (32 full windows) — the bound that keeps the

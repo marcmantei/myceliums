@@ -18,7 +18,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::call_graph::{CallGraph, Node};
 use super::description::described;
 use super::question::Question;
-use crate::navigation::{is_code_definition, is_navigable, qualified_suffix_matches};
+use crate::navigation::{
+    is_code_definition, is_navigable, named_identifiers, qualified_suffix_matches,
+};
 
 /// Symbols the relevance starts from, apart from those the question names.
 const STARTING_POINTS: usize = 40;
@@ -85,7 +87,7 @@ impl Relevance {
 
 /// Whether a symbol belongs in an answer: a function or type, and test code
 /// only when the question is about tests.
-fn shows(symbol: &CodeSymbol, question: &Question) -> bool {
+pub(super) fn shows(symbol: &CodeSymbol, question: &Question) -> bool {
     is_navigable(&symbol.kind) && (question.about_tests || !symbol.is_test())
 }
 
@@ -96,8 +98,8 @@ fn starting_points(
     question: &Question,
     found: &FxHashMap<Node, f64>,
 ) -> Vec<(Node, f64)> {
-    let described = described(symbols, question);
-    let mut starts: Vec<(Node, f64)> = described
+    let mut starts: Vec<(Node, f64)> = described(symbols, question)
+        .shares
         .into_iter()
         .enumerate()
         .map(|(node, described)| {
@@ -117,20 +119,32 @@ fn starting_points(
 
 /// The symbols the question names, by identifier or by file, with their
 /// weight.
-fn named_symbols(symbols: &[CodeSymbol], question: &Question) -> Vec<(Node, f64)> {
+pub(super) fn named_symbols(symbols: &[CodeSymbol], question: &Question) -> Vec<(Node, f64)> {
     let mut named: FxHashMap<Node, f64> = FxHashMap::default();
-    for name in &question.identifiers {
-        let carriers = |shown: fn(&SymbolKind) -> bool| -> Vec<Node> {
+    let carriers = |name: &str| -> Vec<Node> {
+        let of_kind = |shown: fn(&SymbolKind) -> bool| -> Vec<Node> {
             let carriers = symbols.iter().enumerate();
             carriers
                 .filter(|(_, s)| shown(&s.kind) && carries_name(s, name))
                 .map(|(i, _)| i)
                 .collect()
         };
-        let mut namesakes = carriers(is_navigable);
+        let carriers = of_kind(is_navigable);
+        if !carriers.is_empty() {
+            return carriers;
+        }
+        // A constant or a variable, which are rarely what is asked for.
+        of_kind(is_code_definition)
+    };
+    for name in &question.identifiers {
+        let mut namesakes = carriers(name);
         if namesakes.is_empty() {
-            // A constant or a variable, which are rarely what is asked for.
-            namesakes = carriers(is_code_definition);
+            // `c.executionCtx`, where `c` is a variable. `package.json` is
+            // none: only the shape of the last part says that it is a name.
+            let last = name.rsplit(['.', ':']).next().unwrap_or(name);
+            if last.len() < name.len() && named_identifiers(last) == [last] {
+                namesakes = carriers(last);
+            }
         }
         if namesakes.iter().any(|&i| !symbols[i].is_test()) {
             namesakes.retain(|&i| !symbols[i].is_test());
@@ -315,6 +329,19 @@ mod tests {
         // The file counts for all it defines.
         let ranked = relevant(&symbols, &[], "what does a.ts do");
         assert_eq!(ranked, ["Session.refresh"]);
+    }
+
+    #[test]
+    fn a_member_is_named_behind_the_variable_that_holds_its_object() {
+        let symbols = [
+            symbol("Context.executionCtx", "context.ts", ""),
+            symbol("Response.json", "response.ts", ""),
+        ];
+        let named = |question: &str| named_symbols(&symbols, &Question::new(question)).len();
+        assert_eq!(named("what does `c.executionCtx` return"), 1);
+        assert_eq!(named("what does c.executionCtx return"), 1);
+        assert_eq!(named("what does `Other.executionCtx` return"), 1);
+        assert_eq!(named("bump the version in `package.json`"), 0);
     }
 
     #[test]

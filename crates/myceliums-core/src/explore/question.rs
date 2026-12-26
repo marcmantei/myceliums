@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use super::glossary;
 use crate::navigation::named_identifiers;
 use crate::text::prefix_chars;
 use crate::tokenize::{tokenize, words};
@@ -13,15 +14,20 @@ use crate::tokenize::{tokenize, words};
 const QUESTION_WORDS: &[&str] = &[
     "a",
     "about",
+    "actually",
     "after",
     "all",
+    "also",
     "an",
     "and",
     "any",
+    "anything",
     "are",
+    "aren",
     "as",
     "at",
     "be",
+    "because",
     "been",
     "before",
     "being",
@@ -30,40 +36,76 @@ const QUESTION_WORDS: &[&str] = &[
     "by",
     "can",
     "could",
+    "couldn",
     "describe",
     "did",
+    "didn",
     "do",
     "does",
+    "doesn",
     "doing",
+    "don",
     "during",
     "each",
+    "every",
+    "everything",
     "exactly",
     "explain",
+    "explained",
+    "explains",
     "for",
     "from",
     "had",
+    "happen",
+    "happening",
+    "happens",
     "has",
+    "hasn",
     "have",
+    "haven",
     "how",
     "i",
     "if",
     "in",
+    "instead",
     "into",
     "is",
+    "isn",
     "it",
     "its",
+    "just",
+    "let",
     "me",
+    "mean",
+    "means",
+    "more",
+    "most",
+    "much",
     "my",
+    "need",
+    "needs",
+    "now",
     "of",
     "on",
+    "only",
     "or",
+    "other",
     "our",
     "out",
     "over",
+    "own",
     "please",
+    "really",
+    "same",
     "should",
+    "shouldn",
     "so",
     "some",
+    "still",
+    "such",
+    "take",
+    "takes",
+    "than",
     "that",
     "the",
     "their",
@@ -76,13 +118,21 @@ const QUESTION_WORDS: &[&str] = &[
     "those",
     "through",
     "to",
+    "too",
     "understand",
+    "understanding",
+    "up",
     "us",
     "used",
+    "very",
     "via",
+    "want",
+    "wants",
     "was",
+    "wasn",
     "we",
     "were",
+    "weren",
     "what",
     "when",
     "where",
@@ -93,74 +143,179 @@ const QUESTION_WORDS: &[&str] = &[
     "will",
     "with",
     "within",
+    "without",
+    "won",
     "work",
     "working",
     "works",
     "would",
+    "wouldn",
+    "yet",
     "you",
     "your",
     //
+    "ab",
     "aber",
+    "alle",
+    "allem",
+    "allen",
+    "aller",
+    "alles",
     "als",
     "am",
+    "andere",
+    "anderen",
+    "auch",
     "auf",
     "aus",
+    "ausserhalb",
+    "außerhalb",
     "bei",
     "beim",
+    "bereits",
+    "bevor",
     "bitte",
+    "brauche",
+    "brauchen",
+    "braucht",
     "da",
+    "dabei",
+    "dafür",
+    "damit",
+    "danach",
+    "dann",
+    "daran",
+    "daraus",
+    "darin",
     "das",
     "dass",
+    "davon",
     "dem",
     "den",
+    "denn",
     "der",
+    "deren",
     "des",
+    "dessen",
+    "dich",
     "die",
     "dies",
     "diese",
     "dieser",
     "dieses",
+    "dir",
+    "doch",
+    "du",
     "durch",
+    "eigene",
+    "eigenen",
+    "eigentlich",
     "ein",
     "eine",
     "einem",
     "einen",
     "einer",
     "eines",
+    "einfach",
     "er",
     "erklär",
     "erkläre",
+    "erklären",
+    "erklärst",
     "es",
+    "etwas",
+    "euch",
+    "funktionieren",
     "funktioniert",
     "für",
+    "geht",
     "genau",
+    "gerade",
+    "gibt",
+    "haben",
     "hat",
+    "hier",
     "ich",
+    "ihr",
+    "ihre",
     "im",
+    "immer",
     "ist",
+    "jede",
+    "jeden",
+    "jeder",
+    "jedes",
+    "jetzt",
     "kann",
+    "kannst",
+    "kein",
+    "keine",
+    "keinen",
+    "kommen",
+    "kommt",
+    "können",
+    "könnte",
+    "könntest",
+    "lass",
+    "läuft",
+    "machen",
+    "macht",
+    "mal",
     "man",
+    "mehr",
+    "mein",
+    "meine",
+    "meinen",
+    "mich",
     "mir",
     "mit",
+    "muss",
+    "müssen",
     "nach",
     "nicht",
+    "noch",
+    "nochmal",
+    "nun",
+    "nur",
+    "ob",
     "oder",
+    "ohne",
+    "passiert",
+    "schau",
+    "schon",
+    "sehen",
+    "sein",
+    "seine",
+    "selbst",
     "sich",
     "sie",
     "sind",
+    "sobald",
     "soll",
-    "über",
+    "sollen",
+    "sollte",
+    "sonst",
+    "soweit",
+    "steht",
     "um",
     "und",
     "uns",
     "unser",
     "unsere",
+    "unter",
+    "verstehe",
+    "verstehen",
+    "viel",
+    "viele",
+    "vielleicht",
     "vom",
     "von",
     "vor",
     "wann",
     "warum",
-    "was",
+    "wegen",
+    "weil",
+    "welch",
     "welche",
     "welchem",
     "welchen",
@@ -177,11 +332,20 @@ const QUESTION_WORDS: &[&str] = &[
     "wofür",
     "woher",
     "wohin",
+    "wohl",
     "wozu",
+    "wurde",
+    "wurden",
+    "während",
+    "zeig",
+    "zeige",
+    "zeigen",
     "zu",
     "zum",
     "zur",
     "zwischen",
+    "über",
+    "überhaupt",
 ];
 
 /// Of a question longer than twice this, so many characters are read at its
@@ -191,6 +355,39 @@ pub(super) const READ_CHARS: usize = 1_000;
 /// Words of a question that count.
 const MAX_TERMS: usize = 64;
 
+/// Names of products and languages that are written like identifiers. They
+/// name one only in backticks.
+const PRODUCTS: &[&str] = &[
+    "BigQuery",
+    "ChatGPT",
+    "CloudFront",
+    "DevOps",
+    "DynamoDB",
+    "GitHub",
+    "GitLab",
+    "GraphQL",
+    "JavaScript",
+    "LinkedIn",
+    "MacBook",
+    "MongoDB",
+    "MySQL",
+    "OpenAI",
+    "PayPal",
+    "PostgreSQL",
+    "PowerShell",
+    "SQLite",
+    "TypeScript",
+    "WhatsApp",
+    "WordPress",
+    "YouTube",
+    "iOS",
+    "iPhone",
+    "macOS",
+];
+
+/// Names that in backticks are a branch rather than a function.
+const BRANCHES: &[&str] = &["dev", "develop", "main", "master"];
+
 /// A question about the code, taken apart.
 #[derive(Debug, Clone)]
 pub(super) struct Question {
@@ -199,16 +396,29 @@ pub(super) struct Question {
     /// Its content words, lowercase and split like identifiers, each once, in
     /// alphabetical order.
     pub(super) terms: BTreeSet<String>,
-    /// The first byte of each of them.
-    starts: Vec<u8>,
-    /// Identifier-shaped words (`SessionStore`, `auth.login`, `Foo::bar`).
+    /// What can say them.
+    forms: Vec<Form>,
+    /// Identifier-shaped words (`SessionStore`, `auth.login`, `Foo::bar`), and
+    /// any that stands alone in backticks.
     pub(super) identifiers: Vec<String>,
     /// Words that look like a file (`src/auth/login.ts`, `login.ts`).
     pub(super) files: Vec<String>,
+    /// Whether nothing is left of it without the words that only ask; they
+    /// are then its content words.
+    pub(super) only_asks: bool,
     /// Whether it asks about tests, which are otherwise left out.
     pub(super) about_tests: bool,
     /// Whether it was too long to be read whole.
     pub(super) is_cut: bool,
+}
+
+/// A word that says one of the question's words: the word itself, or for a
+/// German one what code calls it.
+#[derive(Debug, Clone)]
+struct Form {
+    word: String,
+    /// The place of the word it says in [`Question::terms`].
+    term: usize,
 }
 
 impl Question {
@@ -221,33 +431,52 @@ impl Question {
             .filter_map(file_in)
             .map(str::to_string)
             .collect();
-        let identifiers = named_identifiers(text)
-            .into_iter()
-            .filter(|name| !files.iter().any(|file| file.ends_with(name.as_str())))
-            .collect();
-        let search_text = search_text(text);
-        let content = tokenize(&search_text);
+        let quoted = quoted_names(text);
+        let mut identifiers = named_identifiers(text);
+        identifiers.retain(|name| {
+            !quoted.contains(&name.as_str())
+                && !PRODUCTS.contains(&name.as_str())
+                && !files.iter().any(|file| file.ends_with(name.as_str()))
+        });
+        let quoted = quoted.iter().map(|name| name.to_string());
+        identifiers.splice(..0, quoted);
+        let content = content(text);
+        let only_asks = words(&content).next().is_none();
+        let mut search_text = if only_asks { text.to_string() } else { content };
+        let said = tokenize(&search_text);
         let mut terms = BTreeSet::new();
         // The question stands before or behind what was pasted.
-        for word in content
-            .iter()
-            .zip(content.iter().rev())
-            .flat_map(<[_; 2]>::from)
-        {
+        for word in said.iter().zip(said.iter().rev()).flat_map(<[_; 2]>::from) {
             if terms.len() == MAX_TERMS {
                 break;
             }
             terms.insert(word.clone());
+        }
+        let mut forms: Vec<Form> = Vec::new();
+        for (term, word) in terms.iter().enumerate() {
+            forms.push(Form {
+                word: word.clone(),
+                term,
+            });
+            for word in glossary::in_code(word) {
+                forms.push(Form {
+                    word: word.to_string(),
+                    term,
+                });
+                search_text.push(' ');
+                search_text.push_str(word);
+            }
         }
         let about_tests = ["test", "tests", "tested", "testing", "spec", "getestet"]
             .iter()
             .any(|word| terms.contains(*word));
         Self {
             search_text,
-            starts: terms.iter().map(|term| term.as_bytes()[0]).collect(),
+            forms,
             terms,
             identifiers,
             files,
+            only_asks,
             about_tests,
             is_cut,
         }
@@ -262,8 +491,9 @@ impl Question {
         for word in words(text) {
             let ascii = word.is_ascii();
             let first = word.as_bytes()[0].to_ascii_lowercase();
-            // Both an equal word and another form start with the same letter.
-            if ascii && !self.starts.contains(&first) {
+            // Both an equal word and an inflected one start with the same
+            // letter.
+            if ascii && !self.forms.iter().any(|f| f.word.as_bytes()[0] == first) {
                 continue;
             }
             lowered.clear();
@@ -273,10 +503,11 @@ impl Question {
             } else {
                 lowered.push_str(&word.to_lowercase());
             }
-            for (said, term) in said.iter_mut().zip(&self.terms) {
-                if lowered == *term {
+            for form in &self.forms {
+                let said = &mut said[form.term];
+                if lowered == form.word {
                     *said = said.max(weight);
-                } else if *said < weight * OTHER_FORM && same_stem(&lowered, term) {
+                } else if *said < weight * OTHER_FORM && same_stem(&lowered, &form.word) {
                     *said = weight * OTHER_FORM;
                 }
             }
@@ -302,28 +533,54 @@ fn beginning_and_end(text: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{beginning}\n{end}"))
 }
 
-/// `text` as a search query: without the words that only ask, and a file
-/// without its directories and extension, which half the repository shares.
-/// `text` itself when nothing else is left.
-fn search_text(text: &str) -> String {
+/// The names that stand alone in backticks, each once.
+fn quoted_names(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for quoted in text.split('`').skip(1).step_by(2) {
+        let name = quoted.trim_end_matches("()");
+        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':');
+        if name.len() > 2
+            && name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+            && name.chars().all(is_name)
+            && file_in(name).is_none()
+            && !BRANCHES.contains(&name)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// `text` without the words that only ask and those that are only numbers,
+/// and a file without its directories and extension, which half the repository
+/// shares.
+fn content(text: &str) -> String {
     let content: Vec<&str> = text
         .split_whitespace()
         .filter(|word| {
             let bare = word
                 .trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase();
-            !QUESTION_WORDS.contains(&bare.as_str())
+            // `what's`, `don't`.
+            let bare = bare.split(['\'', '\u{2019}']).next().unwrap_or(&bare);
+            !is_small_number(bare) && !QUESTION_WORDS.contains(&bare)
         })
         .map(|word| match file_in(word) {
             Some(file) => stem(file),
             None => word,
         })
         .collect();
-    if content.iter().all(|word| words(word).next().is_none()) {
-        text.to_string()
-    } else {
-        content.join(" ")
-    }
+    content.join(" ")
+}
+
+/// Whether `word` counts something (`2`) or is a version or a time (`v3.2.0`,
+/// `10:30`). Longer numbers (`404`) can be what the code is about.
+fn is_small_number(word: &str) -> bool {
+    word.strip_prefix('v')
+        .unwrap_or(word)
+        .split(['.', ':', '/', '-'])
+        .all(|part| (1..3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether two lowercase words are inflections of one: one is the other plus
@@ -439,6 +696,49 @@ mod tests {
         // Without any blank, and with characters of several bytes.
         assert!(Question::new(&"ü".repeat(5_000)).is_cut);
         assert!(!Question::new(&"ü ".repeat(READ_CHARS)).is_cut);
+    }
+
+    #[test]
+    fn a_small_number_is_no_content() {
+        assert_eq!(
+            terms("why are 2 of the 14 tests red since v3.2.0, #7 and #142"),
+            ["142", "red", "since", "tests"]
+        );
+        assert_eq!(
+            terms("does oauth2 return 401"),
+            ["2", "401", "oauth", "return"]
+        );
+    }
+
+    #[test]
+    fn a_product_is_an_identifier_only_in_backticks() {
+        let names = |text: &str| Question::new(text).identifiers;
+        assert!(names("open an issue on GitHub about TypeScript").is_empty());
+        assert_eq!(names("who calls `GitHub`, not GitLab"), ["GitHub"]);
+        assert_eq!(
+            names("GitHubClient and GitHub.fetch"),
+            ["GitHubClient", "GitHub.fetch"]
+        );
+    }
+
+    #[test]
+    fn any_word_is_a_name_when_it_stands_alone_in_backticks() {
+        let names = |text: &str| Question::new(text).identifiers;
+        assert_eq!(
+            names("who calls `jsonify()` or `Abort`?"),
+            ["jsonify", "Abort"]
+        );
+        assert_eq!(names("load_user and `jsonify`"), ["jsonify", "load_user"]);
+        for no_name in [
+            "who calls jsonify",
+            "rebase onto `main`",
+            "run `cargo test` and `ls -la`",
+            "`404`, `x` or ``",
+            "an open ` at the end",
+        ] {
+            assert!(names(no_name).is_empty(), "{no_name}");
+        }
+        assert!(names("clean up `session.ts`").is_empty(), "a file");
     }
 
     #[test]

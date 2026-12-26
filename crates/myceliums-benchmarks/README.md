@@ -18,6 +18,9 @@ Two kinds of measurement live in this crate:
 - **Answers with source** — `explore-eval` checks on the same queries whether
   one `explore_code` answer of limited size quotes the labelled symbols
   ([method and numbers](benchmarks/METHODOLOGY.md#explore_code-217)).
+- **Prompts that get source** — `prompt-eval` checks on 224 labelled prompts
+  whether the prompt hook adds source to those about code and to no others
+  ([method and numbers](benchmarks/METHODOLOGY.md#which-prompts-get-source-218)).
 - **Timings** — Criterion benchmarks for indexing, parsing and queries on
   synthetic fixtures, described below.
 
@@ -27,6 +30,7 @@ cargo run -p myceliums-benchmarks --bin retrieval-eval -- --allow-model-download
 crates/myceliums-benchmarks/real-repos/fetch.sh && \
   cargo run -p myceliums-benchmarks --bin real-repo-eval                        # real repos + sweep
 cargo run -p myceliums-benchmarks --release --bin explore-eval                   # explore_code, dev split
+cargo run -p myceliums-benchmarks --release --bin prompt-eval                    # the prompt hook, dev split
 cargo run -p myceliums-benchmarks --release --bin ann-recall                     # exact production search vs the old index, synthetic
 cargo run -p myceliums-benchmarks --release --bin ann-recall -- --sweep --sizes 5000,20000,50000
 cargo run -p myceliums-benchmarks --release --bin ann-recall -- --sweep \

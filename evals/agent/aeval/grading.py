@@ -21,6 +21,10 @@ Answer items fall into three buckets:
 * false positive - everything else.
 
 Precision is TP / (TP + FP); neutral items are ignored. Recall is TP / |gold|.
+
+An **explanation** (#218) is prose, the answer to a question as a user types it.
+It is graded by the share of the gold symbols it names (:func:`names_symbol`);
+nothing it names beside them counts against it.
 """
 
 from __future__ import annotations
@@ -184,12 +188,14 @@ def _max_matching(adj: list[list[int]], n_right: int) -> list[int]:
     return match_right
 
 
-def grade(task: dict, answer: list[str] | None, success_threshold: float = 0.8) -> Grade:
-    """Score ``answer`` against ``task["gold"]`` (and ``task.get("optional")``)."""
+def grade(task: dict, answer: list[str] | str | None, success_threshold: float = 0.8) -> Grade:
+    """Score ``answer`` against ``task["gold"]`` (and ``task.get("optional")``): a list, or an explanation's text."""
     gold = task["gold"]
     optional = task.get("optional", [])
     kind = task["answer_kind"]
     repo = task["repo"]
+    if kind == "explanation":
+        return grade_explanation(task, answer)
     if answer is None:
         return Grade(0.0, 0.0, 0.0, 0, 0, 0, len(gold), 0, False,
                      missed=[g["name"] for g in gold])
@@ -249,6 +255,29 @@ def grade(task: dict, answer: list[str] | None, success_threshold: float = 0.8) 
         missed=[gold[j]["name"] for j, i in enumerate(match_right) if i == -1],
         false_positives=false_positives,
     )
+
+
+def names_symbol(text: str, symbol: str) -> bool:
+    """Whether prose names ``symbol``: the last part of its name (``Session.get_adapter``: ``get_adapter``) as a
+    whole identifier. One that is also a plain word (``text``, ``reset``) counts only where it is written as
+    code: in backticks or a code block, after a dot, or before a parenthesis."""
+    name = symbol.rsplit(".", 1)[-1].lstrip("#")
+    if name == "constructor":  # code calls it by the type's name
+        return re.search(r"\bconstructor\b|\bnew %s\b" % re.escape(symbol.split(".")[0]), text) is not None
+    whole = r"(?<!\w)%s(?!\w)" % re.escape(name)
+    if not re.fullmatch(r"[A-Z]?[a-z]+", name):  # no word: get_adapter, ClientIP, node2
+        return re.search(whole, text) is not None
+    code = "\n".join(m.group(0) for m in re.finditer(r"```.*?```|`[^`\n]+`", text, re.DOTALL))
+    return re.search(whole, code) is not None or re.search(r"(?<=\.)%s(?!\w)|%s(?=\()" % (whole, whole), text) is not None
+
+
+def grade_explanation(task: dict, text: str | None) -> Grade:
+    """The share of the gold symbols an explanation names, as precision, recall and F1 alike."""
+    gold = [g["name"] for g in task["gold"]]
+    named = [name for name in gold if text and names_symbol(text, name)]
+    share = len(named) / len(gold)
+    return Grade(share, share, share, len(named), 0, 0, len(gold), len(named), bool(text), matched=named,
+                 missed=[name for name in gold if name not in named])
 
 
 def is_success(f1: float, threshold: float) -> bool:

@@ -21,34 +21,25 @@
 //!   asks for factual phrasing rather than imperative instructions, and stdout
 //!   must hold nothing but the JSON object.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use myceliums_core::navigation::{is_callable, is_navigable, resolve_definition, Resolution};
 use myceliums_storage::{RelationshipKind, RepoRegistry, Store, SymbolLocation};
 
+use super::hook_input;
+
 /// Default upper bound for the whole index lookup. The hook answers well
 /// inside this on an indexed repository; if the store is slower (cold disk,
 /// huge index, debug build) the hook gives up silently instead of delaying
-/// the tool call. `MYC_HOOK_DEADLINE_MS` overrides it.
+/// the tool call.
 const LOOKUP_DEADLINE: Duration = Duration::from_millis(400);
-
-/// Environment variable overriding [`LOOKUP_DEADLINE`], in milliseconds.
-const DEADLINE_ENV: &str = "MYC_HOOK_DEADLINE_MS";
-
-/// Environment variable that makes the hook say on stderr why it stayed
-/// silent. Claude Code does not show a hook's stderr to the model on exit 0.
-const DEBUG_ENV: &str = "MYC_HOOK_DEBUG";
 
 /// At most this many identifier candidates are looked up per tool call.
 const MAX_CANDIDATES: usize = 3;
 
 /// Most definitions of one name read from the index.
 const MAX_DEFINITIONS: usize = 100;
-
-/// Hook stdin larger than this is not a tool call we care about.
-const MAX_INPUT_BYTES: u64 = 1 << 20;
 
 /// An identifier-shaped search pattern worth looking up in the index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,26 +733,19 @@ pub async fn respond(
 /// `myc hook-grep`: reads PreToolUse JSON on stdin; prints a hint or nothing.
 /// Always exits 0.
 pub async fn cmd_hook_grep() -> anyhow::Result<()> {
-    let debug = std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0");
-    let mut input = String::new();
-    if std::io::stdin()
-        .take(MAX_INPUT_BYTES)
-        .read_to_string(&mut input)
-        .is_err()
-    {
+    let Some(input) = hook_input::read_stdin() else {
         return Ok(());
-    }
-    let fallback_cwd = std::env::var_os("CLAUDE_PROJECT_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
-    let deadline = std::env::var(DEADLINE_ENV)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(LOOKUP_DEADLINE, Duration::from_millis);
-    match respond(&crate::repo::data_dir(), &input, fallback_cwd, deadline).await {
+    };
+    let response = respond(
+        &crate::repo::data_dir(),
+        &input,
+        hook_input::fallback_cwd(),
+        hook_input::deadline(LOOKUP_DEADLINE),
+    )
+    .await;
+    match response {
         Ok(out) => println!("{out}"),
-        Err(reason) if debug => eprintln!("myc hook-grep: silent: {reason}"),
-        Err(_) => {}
+        Err(reason) => hook_input::explain_silence("hook-grep", &reason),
     }
     // Exit right away: a store read abandoned at the deadline may still be
     // running on a blocking thread, and shutting the runtime down would wait

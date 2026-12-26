@@ -2310,6 +2310,117 @@ python3 evals/agent/agent_eval.py --tasks $T probe --label v183 --task spel-simp
     --edit-command "./gradlew --offline --no-scan --no-build-cache --no-daemon --console=plain :spring-expression:test --tests org.springframework.expression.spel.support.SimpleEvaluationContextTests 2>&1 | tail -15"
 ```
 
+## Questions about code and the prompt hook (#218)
+
+Registered on 26 December 2026, before the first session with a model.
+
+`myc setup-claude` installs a hook that adds source to a prompt that asks about
+the project's code (`myc hook-prompt`). This run asks what that hook, and the
+whole setup, are worth for the prompts the hook was built for: a question as a
+user types it, answered in prose. The earlier sets ask for lists of symbols
+under format rules, which nobody types.
+
+**Questions.** [`tasks/tasks-questions.json`](tasks/tasks-questions.json): 25
+questions about requests (8), flask (5), gin (6) and hono (6). They are all the
+held-out queries of the retrieval benchmark (#95) that are worded as questions,
+none left out, with a question mark added
+([`groundtruth/code_questions.py`](groundtruth/code_questions.py)). The prompt
+is the question and nothing else.
+
+**Grading.** The gold symbols are that benchmark's labels: what to read first
+for an answer, written down before `explore_code` and the hook existed. An
+answer gets the share of them that it names (`grading.names_symbol`): the last
+part of a symbol's name as a whole identifier; one that is also a plain word
+(`text`, `reset`) counts only where it is written as code. Nothing else in an
+answer is judged. The grade says whether it points to the right code, not
+whether every sentence in it is true.
+
+**Arms.**
+
+| Arm | Setup | Questions |
+|---|---|---:|
+| `none` | Claude Code's own tools | 25 |
+| `C` | what `myc setup-claude --no-agent` installs: MCP server, routing block, hooks | 25 |
+| `C-no-prompt-hook` | `C` with `--no-prompt-hook` | 8 |
+
+`C-no-prompt-hook` runs on the 8 questions that the hook answers; on the other
+17 it is the same setup as `C`. Because these are few, `C` and
+`C-no-prompt-hook` run twice there; all else runs once: 74 sessions.
+`claude-sonnet-5-6` at medium effort; `Bash` in every arm; at most 40 turns;
+three sessions at a time. The sessions of one question follow each other, the
+arms take turns in being first, and the second round comes last
+([`groundtruth/questions_plan_218.json`](groundtruth/questions_plan_218.json)).
+
+**Rules.** A question is one pair, with the mean where an arm ran twice;
+intervals are 95 % paired-bootstrap intervals over the questions.
+
+1. *The setup*: `C` against `none`, all questions. It **pays off** when the
+   upper end of the cost ratio's interval is below 1 and the lower end of the
+   interval of the difference in the share of named symbols is above −10
+   points. It **costs more** when the lower end of the cost ratio's interval is
+   above 1. Anything else is **undecided**.
+2. *The hook*: `C` against `C-no-prompt-hook`, the questions it answers. It is
+   installed **by default** when the mean share of named symbols is lower by at
+   most 5 points and the mean cost ratio is at most 1.00, else **only on
+   request**. These are point estimates: 8 questions give no narrow interval,
+   and a default needs a decision either way.
+
+A session that ends without an answer names nothing, whatever it said on the
+way. The run starts no session once its sessions have cost $10 (`--max-cost`),
+and never more than 90, retries after an error of the API included. While
+planned sessions have no result, no rule is decided. The result is reported
+here and in the pull request, whatever it is.
+
+*Corrected after a review, still before the first session*: a session cut off by
+its turn limit or by time was graded by the last sentence it had said, and one
+cut off by time counted as free; a missing session could change a verdict; the
+cost limit did not hold when a run was started again; a silent hook could pass
+as an answer when an earlier attempt's log was left. The hook's trigger changed
+too, so the plan was made again: the hook answers 8 of the questions instead of
+10, which makes 74 sessions instead of 80. The questions, the arms and the rules
+did not change.
+
+```bash
+export AEVAL_TASKS=$PWD/evals/agent/tasks/tasks-questions.json
+python3 evals/agent/agent_eval.py fetch && python3 evals/agent/agent_eval.py index --myc $MYC
+python3 evals/agent/groundtruth/code_questions.py plan --myc $MYC > evals/agent/groundtruth/questions_plan_218.json
+python3 evals/agent/agent_eval.py run --label 2026-12-26-questions --plan evals/agent/groundtruth/questions_plan_218.json \
+    --conditions none,C,C-no-prompt-hook --reps 2 --model claude-sonnet-5-6 --effort medium --bash --max-turns 40 \
+    --concurrency 3 --max-sessions 90 --max-cost 10 --myc $MYC      # with --mock-api first: the same sessions without a model
+```
+
+**Result** ([report](results/2026-12-26-questions/REPORT.md)): all 74 sessions
+ended with an answer, for $3.38 by the CLI's estimate.
+
+| Mean per question | `none` | `C` | ratio or difference [95 %] | `C-no-prompt-hook` | `C`, same 8 | ratio or difference [95 %] |
+|---|---:|---:|---:|---:|---:|---:|
+| Labelled symbols named | 88 % | 96 % | +8 points [+1, +18] | 95 % | 100 % | +5 points [0, +12] |
+| Cost | $0.047 | $0.054 | 1.13× [1.01, 1.32] | $0.035 | $0.036 | 1.03× [0.89, 1.23] |
+| Input tokens | 44,278 | 55,278 | 1.25× [1.07, 1.43] | 38,974 | 26,937 | 0.69× [0.58, 0.83] |
+| Tool calls | 3.5 | 2.2 | 0.64× [0.51, 0.75] | 1.9 | 1.0 | 0.52× [0.28, 0.76] |
+| Wall time | 12.1 s | 15.4 s | 1.28× [1.09, 1.52] | 13.9 s | 12.3 s | 0.89× [0.76, 0.97] |
+
+1. *The setup* **costs more**: 13 %, for answers that name more of the right
+   places.
+2. *The hook* is installed **only on request** (`myc setup-claude
+   --prompt-hook`): its cost ratio of 1.03 is above the limit of 1.00.
+
+Where the money goes: a session with myceliums starts with 4,237 more tokens
+(tool definitions, instructions, routing block), which every model call reads
+again; `none` needs only 3.4 calls for such a question, so there is little to
+save. The hook saves 13,000 tokens that would have been read from the prompt
+cache, at a tenth of the input price (0.26 cents), and adds 900 that are written
+to it, at twice the input price (0.37 cents). Slightly shorter answers make up
+for the difference (0.12 cents).
+
+What this does not say: anything about large repositories, where a search finds
+less and reads more, about long sessions, or about other models. These four
+repositories are small and well known to the model, 25 questions are few, and
+the prompts are short questions, not work on code.
+
+Since then `C` of a newer `myc` goes without the hook, as `C-no-prompt-hook`
+does here. To repeat this run, take the `myc` of the measured commit.
+
 ## Replaying myceliums calls (#181)
 
 `agent_eval.py replay` measures a change to myceliums' answer format or tool

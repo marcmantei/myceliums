@@ -3,7 +3,7 @@
 //! | Layer | Project scope (default) | User scope |
 //! |---|---|---|
 //! | MCP server | `.mcp.json` | `claude mcp add -s user` (fallback `~/.claude.json`) |
-//! | Hooks: SessionStart index refresh, PostToolUse result formatter, PreToolUse grep redirect | `.claude/settings.json` | `~/.claude/settings.json` |
+//! | Hooks: SessionStart index refresh, UserPromptSubmit source for a prompt (on request), PreToolUse grep redirect, PostToolUse result formatter | `.claude/settings.json` | `~/.claude/settings.json` |
 //! | Routing block | `.claude/rules/myceliums.md` | `~/.claude/CLAUDE.md` |
 //! | `code-explorer` subagent | `.claude/agents/code-explorer.md` | `~/.claude/agents/code-explorer.md` |
 //!
@@ -15,9 +15,9 @@
 //! Re-running is idempotent and makes the files match the chosen layers: an
 //! opt-out flag removes a layer installed earlier. `--uninstall` removes
 //! exactly the myceliums parts at that scope — the `myceliums` MCP entry, hook
-//! handlers that run `myc session|format-hook|hook-grep`, the marked routing
-//! block and an agent file that still carries the myceliums marker line — and
-//! leaves everything else in those files alone.
+//! handlers that run `myc session|format-hook|hook-grep|hook-prompt`, the
+//! marked routing block and an agent file that still carries the myceliums
+//! marker line — and leaves everything else in those files alone.
 //!
 //! File formats follow the Claude Code docs (checked 2026-11-18):
 //! hooks <https://code.claude.com/docs/en/hooks>, project MCP servers
@@ -50,17 +50,63 @@ pub struct Layers {
     pub routing: bool,
     /// PreToolUse hook that answers symbol greps with the matching myc call.
     pub redirect_hook: bool,
+    /// UserPromptSubmit hook that adds the source a prompt asks about.
+    pub prompt_hook: PromptHook,
     /// `code-explorer` subagent.
     pub agent: bool,
     /// How Claude Code loads the MCP tools (layer 2).
     pub tool_loading: ToolLoading,
 }
 
+/// Whether to install the hook that adds the source a prompt asks about. A
+/// measurement found that it saves the agent steps, but no cost, so it is
+/// installed only on request (#218).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptHook {
+    Install,
+    Remove,
+    /// As an earlier run left it: installed again where it is, so that it runs
+    /// the current command.
+    AsItIs,
+}
+
+impl PromptHook {
+    /// What `--prompt-hook` and `--no-prompt-hook` ask for.
+    pub fn from_flags(install: bool, remove: bool) -> Self {
+        match (install, remove) {
+            (true, _) => Self::Install,
+            (false, true) => Self::Remove,
+            (false, false) => Self::AsItIs,
+        }
+    }
+
+    /// Whether the settings with the hooks `present` get it.
+    fn is_wanted(self, present: &Map<String, Value>) -> bool {
+        match self {
+            Self::Install => true,
+            Self::Remove => false,
+            Self::AsItIs => present
+                .get(PROMPT_EVENT)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|group| group["hooks"].as_array())
+                .flatten()
+                .filter_map(|handler| handler["command"].as_str())
+                .any(is_myceliums_hook_command),
+        }
+    }
+}
+
+/// The event of the prompt hook.
+const PROMPT_EVENT: &str = "UserPromptSubmit";
+
 impl Layers {
-    /// Every layer, the core tools loaded up front.
+    /// Every layer that needs no request, the core tools loaded up front.
     pub const ALL: Layers = Layers {
         routing: true,
         redirect_hook: true,
+        prompt_hook: PromptHook::AsItIs,
         agent: true,
         tool_loading: ToolLoading::UpFront,
     };
@@ -237,7 +283,7 @@ Answer with the symbols as `name - path:line`, one per line, then at most two se
 // ── Hook handlers ────────────────────────────────────────────────────
 
 /// `myc` subcommands whose hook handlers belong to this integration.
-const OUR_SUBCOMMANDS: &[&str] = &["session", "format-hook", "hook-grep"];
+const OUR_SUBCOMMANDS: &[&str] = &["session", "format-hook", "hook-grep", "hook-prompt"];
 
 /// First two shell words of `command`, honouring single and double quotes.
 fn first_two_words(command: &str) -> (String, String) {
@@ -315,7 +361,11 @@ fn handler(command: String, extra: &[(&str, Value)]) -> Value {
 const SESSION_HOOK_TIMEOUT_SECS: u64 = 15;
 
 /// Hook groups to install, per event, for the `myc` invocation `myc`.
-pub fn hook_groups(myc: &str, layers: Layers) -> Vec<(&'static str, Value)> {
+pub fn hook_groups(
+    myc: &str,
+    layers: Layers,
+    with_prompt_hook: bool,
+) -> Vec<(&'static str, Value)> {
     let myc = shell_quote(myc);
     let mut groups = vec![
         (
@@ -365,6 +415,16 @@ pub fn hook_groups(myc: &str, layers: Layers) -> Vec<(&'static str, Value)> {
         groups.push((
             "PreToolUse",
             json!({"matcher": "Bash", "hooks": bash_handlers}),
+        ));
+    }
+    if with_prompt_hook {
+        // `|| true` for the same reason: exit code 2 rejects the prompt. The
+        // hook ends itself after 1.5 s; the `timeout` stops one that hangs.
+        // The event has no matcher.
+        let prompt = format!("{myc} hook-prompt 2>/dev/null || true");
+        groups.push((
+            PROMPT_EVENT,
+            json!({"hooks": [handler(prompt, &[("timeout", json!(5))])]}),
         ));
     }
     groups
@@ -725,15 +785,16 @@ pub fn install(
     }
 
     // 2. Hooks: drop ours, then add the wanted set.
-    let groups = hook_groups(myc_cmd, layers);
+    let mut with_prompt_hook = false;
     let change = edit_json(&targets.settings, false, |settings| {
         let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
         if !hooks.is_object() {
             *hooks = json!({});
         }
         let hooks = hooks.as_object_mut().expect("hooks is an object");
+        with_prompt_hook = layers.prompt_hook.is_wanted(hooks);
         remove_our_hooks(hooks);
-        for (event, group) in groups {
+        for (event, group) in hook_groups(myc_cmd, layers, with_prompt_hook) {
             let entry = hooks.entry(event).or_insert_with(|| json!([]));
             if !entry.is_array() {
                 *entry = json!([]);
@@ -741,14 +802,20 @@ pub fn install(
             entry.as_array_mut().expect("array").push(group);
         }
     })?;
-    let hook_names = if layers.redirect_hook {
-        "SessionStart + PostToolUse + PreToolUse grep redirect"
-    } else {
-        "SessionStart + PostToolUse"
-    };
+    let mut hooks = vec!["SessionStart", "PostToolUse"];
+    if layers.redirect_hook {
+        hooks.push("PreToolUse grep redirect");
+    }
+    if with_prompt_hook {
+        hooks.push("UserPromptSubmit source");
+    }
     report.add(
         "Hooks",
-        format!("{hook_names}: {}", describe(change, &targets.settings)),
+        format!(
+            "{}: {}",
+            hooks.join(" + "),
+            describe(change, &targets.settings)
+        ),
     );
 
     // 3. Routing block.
@@ -1035,6 +1102,7 @@ mod tests {
             "/opt/homebrew/bin/myc format-hook 2>/dev/null",
             "'/Users/a b/bin/myc' hook-grep",
             "myc hook-grep 2>/dev/null || true",
+            "myc hook-prompt 2>/dev/null || true",
         ] {
             assert!(is_myceliums_hook_command(ours), "{ours}");
         }
@@ -1059,7 +1127,7 @@ mod tests {
 
     #[test]
     fn hook_groups_use_regex_matcher_for_mcp_and_never_block() {
-        let groups = hook_groups("myc", Layers::ALL);
+        let groups = hook_groups("myc", Layers::ALL, false);
         let post = groups.iter().find(|(e, _)| *e == "PostToolUse").unwrap();
         assert_eq!(post.1["matcher"], "mcp__myceliums__.*");
         let pre: Vec<&Value> = groups
@@ -1093,8 +1161,23 @@ mod tests {
                 redirect_hook: false,
                 ..Layers::ALL
             },
+            true,
         );
         assert!(without.iter().all(|(e, _)| *e != "PreToolUse"));
+
+        let prompt = |wanted: bool| {
+            hook_groups("myc", Layers::ALL, wanted)
+                .into_iter()
+                .find(|(event, _)| *event == "UserPromptSubmit")
+                .map(|(_, group)| group)
+        };
+        let group = prompt(true).unwrap();
+        assert!(group.get("matcher").is_none(), "the event has none");
+        let h = &group["hooks"][0];
+        assert_eq!(h["command"], "myc hook-prompt 2>/dev/null || true");
+        assert_eq!(h["timeout"], 5);
+        assert!(h.get("onFailure").is_none());
+        assert_eq!(prompt(false), None);
 
         let start = groups.iter().find(|(e, _)| *e == "SessionStart").unwrap();
         let h = &start.1["hooks"][0];
@@ -1106,13 +1189,13 @@ mod tests {
         assert!(is_myceliums_hook_command(h["command"].as_str().unwrap()));
     }
 
-    /// Exit code 2 from a PreToolUse hook blocks the tool call. Whatever the
-    /// `myc` on the machine does (old version without `hook-grep` exiting 2
-    /// on the unknown subcommand, a crash, no binary at all), the installed
-    /// command must exit 0.
+    /// Exit code 2 from a PreToolUse hook blocks the tool call, from a
+    /// UserPromptSubmit hook the prompt. Whatever the `myc` on the machine does
+    /// (old version without the subcommand exiting 2, a crash, no binary at
+    /// all), the installed command must exit 0.
     #[cfg(unix)]
     #[test]
-    fn installed_grep_hook_command_never_exits_non_zero() {
+    fn installed_hook_commands_never_exit_non_zero() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let mut fakes = Vec::new();
@@ -1139,10 +1222,10 @@ mod tests {
         );
 
         for myc in &fakes {
-            for (event, group) in hook_groups(myc, Layers::ALL) {
-                // PreToolUse exit 2 blocks the tool call; SessionStart must
-                // never put a hook error into the session (#152).
-                if event != "PreToolUse" && event != "SessionStart" {
+            for (event, group) in hook_groups(myc, Layers::ALL, true) {
+                // SessionStart must never put a hook error into the session
+                // (#152). A formatter that fails leaves the result as it is.
+                if event == "PostToolUse" {
                     continue;
                 }
                 for h in group["hooks"].as_array().unwrap() {
@@ -1541,6 +1624,45 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_hook_is_there_from_its_request_to_its_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Targets::project(dir.path());
+        // One of the user's own does not count.
+        let own = json!({"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": "./log-prompt.sh"}]}
+        ]}});
+        std::fs::create_dir_all(t.settings.parent().unwrap()).unwrap();
+        std::fs::write(&t.settings, own.to_string()).unwrap();
+        for (asked, there) in [
+            (PromptHook::AsItIs, false),
+            (PromptHook::Install, true),
+            (PromptHook::AsItIs, true),
+            (PromptHook::Remove, false),
+            (PromptHook::AsItIs, false),
+        ] {
+            let layers = Layers {
+                prompt_hook: asked,
+                ..Layers::ALL
+            };
+            let report = install(&t, "/new/myc", layers, McpRegistrar::File).unwrap();
+            let groups = read(&t.settings)["hooks"]["UserPromptSubmit"].clone();
+            let commands: Vec<&str> = groups
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|group| group["hooks"][0]["command"].as_str())
+                .collect();
+            let mut expected = vec!["./log-prompt.sh"];
+            if there {
+                expected.push("/new/myc hook-prompt 2>/dev/null || true");
+            }
+            assert_eq!(commands, expected, "{asked:?}");
+            let hooks = report.lines.iter().find(|(layer, _)| layer == "Hooks");
+            assert_eq!(hooks.unwrap().1.contains("UserPromptSubmit"), there);
+        }
+    }
+
+    #[test]
     fn opt_outs_skip_and_remove_layers() {
         let dir = tempfile::tempdir().unwrap();
         let t = Targets::project(dir.path());
@@ -1548,6 +1670,7 @@ mod tests {
         let none = Layers {
             routing: false,
             redirect_hook: false,
+            prompt_hook: PromptHook::Remove,
             agent: false,
             tool_loading: ToolLoading::Deferred,
         };
@@ -1559,6 +1682,7 @@ mod tests {
         assert!(!t.agent.exists());
         let settings = read(&t.settings);
         assert!(settings["hooks"].get("PreToolUse").is_none());
+        assert!(settings["hooks"].get("UserPromptSubmit").is_none());
         assert!(settings["hooks"].get("SessionStart").is_some());
         assert!(read(&t.mcp_config)["mcpServers"].get("myceliums").is_some());
     }

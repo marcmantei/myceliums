@@ -38,6 +38,7 @@ from . import config
 from .editgrade import apply_gold, changed_files, gold_paths, grade_edit, representative, run_test, snapshot, wrapper_problem
 from . import isolation
 from .prep import strip_history
+from .report_commit import spend
 from .grading import Grade, extract_answer, grade, is_success
 from .stream import MCP_PREFIX, check_isolation, parse_transcript
 from .searchaudit import audit as search_audit
@@ -127,6 +128,11 @@ def is_edit_task(task: dict) -> bool:
     return task.get("answer_kind") == "diff"
 
 
+def is_explanation_task(task: dict) -> bool:
+    """#218: the prompt is the question alone, as a user types it; the answer is prose."""
+    return task.get("answer_kind") == "explanation"
+
+
 def nosearch_git_env(tmp: Path) -> dict[str, str]:
     """Git settings for arm D, set by the harness in the session's environment
     (the agent cannot change it: the allowlist refuses assignments and
@@ -169,6 +175,10 @@ def build_prompt(task: dict, repo: dict, budget_turns: int | None = None, extra:
             budget = "\n" + repo["build_note"] + "\n" + budget
         return EDIT_PROMPT_TEMPLATE.format(repo=repo["display_name"], language=repo["language_name"],
                                            question=task["question"], budget=budget, extra=f" {extra}" if extra else "")
+    if is_explanation_task(task):
+        if budget_turns:
+            raise ValueError(f"{task['id']}: a question as a user types it states no budget")
+        return task["question"]
     rules = FORMAT_RULES[task["answer_kind"]]
     if budget_turns:
         rules += "\n\n" + BUDGET_RULES.format(max_turns=budget_turns, tool_turns=budget_turns - 1)
@@ -209,12 +219,13 @@ class RunConfig:
     mock_api: bool = False  # #182: every session against the scripted mock API (pipeline check, no model)
     hook_cd: bool = False  # #183: the isolated hook lets `cd` through, as it did for the 20 sessions of arm none
     plan: tuple = ()  # #183: the sessions, in order, as (task, condition, rep); empty: the schedule decides
+    max_cost_usd: float | None = None  # #218: start no session once the run's sessions cost this much
 
     def comparable(self) -> dict:
         """Fields that must not change when a run is resumed."""
         d = asdict(self)
         for k in ("concurrency", "max_retries", "max_utilization", "max_sessions", "claude", "extra_env",
-                  "stop_after_s"):
+                  "stop_after_s", "max_cost_usd"):
             d.pop(k)
         # Fields added after the pilot stay out of its config when unset, so
         # the pilot's config.json still compares equal.
@@ -367,6 +378,12 @@ class Runner:
                         done.add(row["run_id"])
         return done
 
+    def spent_usd(self) -> float:
+        """What the run's sessions cost so far, retried ones included (the CLI's estimate)."""
+        with self.lock:
+            lines = self.results_path.read_text().splitlines() if self.results_path.exists() else []
+        return sum(spend(json.loads(x))[1] for x in lines if x.strip())
+
     def _append(self, path: Path, row: dict) -> None:
         with self.lock:
             with open(path, "a", encoding="utf-8") as fh:
@@ -470,7 +487,7 @@ class Runner:
         script = f"""#!/bin/sh
 export {exports}
 case "$1" in
-  hook-grep|session|format-hook)
+  hook-grep|hook-prompt|session|format-hook)
     f={shlex.quote(str(log_dir))}/"$1-$$"
     cat > "$f.in"
     MYC_HOOK_DEBUG=1 {shlex.quote(self.cfg.myc)} "$@" < "$f.in" > "$f.out" 2> "$f.err"
@@ -493,6 +510,8 @@ exec {shlex.quote(self.cfg.myc)} "$@"
         cmd = [str(bin_dir / "myc"), "setup-claude", "--scope", "project", "--project", str(workdir)]
         if not variant.agent:
             cmd.append("--no-agent")
+        if not variant.prompt_hook:
+            cmd.append("--no-prompt-hook")
         claude_md = (workdir / "CLAUDE.md").exists()
         res = subprocess.run(cmd, env={**env, "PATH": f"{bin_dir}:{config.SYSTEM_PATH}"},
                              capture_output=True, text=True, timeout=120)
@@ -652,6 +671,7 @@ exec {shlex.quote(self.cfg.myc)} "$@"
                               config.VARIANTS[item.condition].prompt_extra)
         out_dir = self.run_dir / "sessions" / item.run_id
         out_dir.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(out_dir / "hooks", ignore_errors=True)  # a failed attempt's logs are not this one's
         transcript = out_dir / f"attempt{attempt}.jsonl"
         stderr_path = out_dir / f"attempt{attempt}.stderr"
         (out_dir / "prompt.txt").write_text(prompt)
@@ -793,6 +813,10 @@ exec {shlex.quote(self.cfg.myc)} "$@"
         if edit is not None:  # #178: graded from the working copy, not from an answer list
             answer = None
             g = None
+        elif is_explanation_task(item.task):
+            # What a session said last before a limit ended it is no answer.
+            answer = text.strip() or None if res.get("subtype") == "success" else None
+            g = grade(item.task, answer, self.cfg.success_threshold)
         else:
             answer = extract_answer(text) or extract_answer("\n".join(t.texts[-3:]))
             g = grade(item.task, answer, self.cfg.success_threshold)
@@ -930,6 +954,8 @@ exec {shlex.quote(self.cfg.myc)} "$@"
         for attempt in range(1, self.cfg.max_retries + 2):
             if sched.stop_reason:
                 return
+            if self.cfg.max_cost_usd is not None and (spent := self.spent_usd()) >= self.cfg.max_cost_usd:
+                raise StopRun(f"the run's sessions cost ${spent:.2f}, its limit is ${self.cfg.max_cost_usd:.2f}")
             row = self._session(item, attempt)
             self._append(self.results_path, row)
             print(f"[{row['finished_at'][11:19]}] {item.run_id:<52} {row['status']:<10} "
@@ -1023,9 +1049,10 @@ def hook_stats(log_dir: Path) -> dict:
     Grep call), ``hook_grep_hints`` the runs that added a hint to the agent's
     context; ``hook_grep_silent_reasons`` tallies why the others stayed silent
     (``MYC_HOOK_DEBUG``). ``session_hook`` is the SessionStart hook's output.
+    ``hook_prompt_answers`` counts the prompts that came with source (#218).
     """
     out = {"hook_grep_calls": 0, "hook_grep_hints": 0, "hook_grep_silent_reasons": {},
-           "session_hook": None, "format_hook_calls": 0}
+           "session_hook": None, "format_hook_calls": 0, "hook_prompt_calls": 0, "hook_prompt_answers": 0}
     if not log_dir.is_dir():
         return out
     reasons: dict[str, int] = {}
@@ -1043,6 +1070,9 @@ def hook_stats(log_dir: Path) -> dict:
     if sessions:
         out["session_hook"] = sessions[0].read_text().strip()[:200]
     out["format_hook_calls"] = len(list(log_dir.glob("format-hook-*.out")))
+    prompts = list(log_dir.glob("hook-prompt-*.out"))
+    out["hook_prompt_calls"] = len(prompts)
+    out["hook_prompt_answers"] = sum(1 for f in prompts if f.read_text().strip())
     return out
 
 

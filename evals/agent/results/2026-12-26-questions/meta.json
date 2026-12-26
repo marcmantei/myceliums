@@ -1,0 +1,244 @@
+{
+  "attempts_total": 74,
+  "bash": true,
+  "claude_version": "2.1.358",
+  "conditions": [
+    "none",
+    "C",
+    "C-no-prompt-hook"
+  ],
+  "date": "2026-12-26",
+  "effort": "medium",
+  "index": {
+    "flask": {
+      "commit": "22d924701a6ae2e4cd01e9a15bbaf3946094af65",
+      "communities": 44,
+      "disk_bytes": 9232364,
+      "embedded": 1592,
+      "files": 93,
+      "index_exclude_extra": [],
+      "index_seconds": 531.0,
+      "indexed_at": "2026-12-26T03:49:03.926929+00:00",
+      "myc_sha256": "571c8b274819405b2ff0b7417b2656c92308917fffcffd6fcec64f7495d6c597",
+      "myc_version": "myc 0.3.2",
+      "peak_rss_bytes": 3576020992,
+      "phases_s": {
+        "communities": 0.0,
+        "discover": 0.0,
+        "embed": 530.3,
+        "parse": 0.1,
+        "processes": 0.0,
+        "resolve": 0.2
+      },
+      "processes": 580,
+      "relationships": 3371,
+      "repo": "flask",
+      "repo_id": "flask-e40c3244",
+      "symbols": 1592,
+      "work_path": "/private/tmp/aeval218/flask"
+    },
+    "gin": {
+      "commit": "73726dc606796a025971fe451f0aa6f1b9b847f6",
+      "communities": 44,
+      "disk_bytes": 12604229,
+      "embedded": 2161,
+      "files": 108,
+      "index_exclude_extra": [],
+      "index_seconds": 697.3,
+      "indexed_at": "2026-12-26T04:00:41.688002+00:00",
+      "myc_sha256": "571c8b274819405b2ff0b7417b2656c92308917fffcffd6fcec64f7495d6c597",
+      "myc_version": "myc 0.3.2",
+      "peak_rss_bytes": 3670507520,
+      "phases_s": {
+        "communities": 0.1,
+        "discover": 0.0,
+        "embed": 696.7,
+        "parse": 0.2,
+        "processes": 0.0,
+        "resolve": 0.1
+      },
+      "processes": 667,
+      "relationships": 4921,
+      "repo": "gin",
+      "repo_id": "gin-1414f256",
+      "symbols": 2161,
+      "work_path": "/private/tmp/aeval218/gin"
+    },
+    "hono": {
+      "commit": "f6fbaf0299c48eea9e656e03e2ffe7ac755e8823",
+      "communities": 262,
+      "disk_bytes": 48301231,
+      "embedded": 10588,
+      "files": 447,
+      "index_exclude_extra": [],
+      "index_seconds": 1410.9,
+      "indexed_at": "2026-12-26T04:24:13.200962+00:00",
+      "myc_sha256": "571c8b274819405b2ff0b7417b2656c92308917fffcffd6fcec64f7495d6c597",
+      "myc_version": "myc 0.3.2",
+      "peak_rss_bytes": 3633201152,
+      "phases_s": {
+        "communities": 0.0,
+        "discover": 0.0,
+        "embed": 1409.6,
+        "parse": 0.5,
+        "processes": 0.0,
+        "resolve": 0.3
+      },
+      "processes": 438,
+      "relationships": 12365,
+      "repo": "hono",
+      "repo_id": "hono-b897ed4f",
+      "symbols": 10588,
+      "work_path": "/private/tmp/aeval218/hono"
+    },
+    "requests": {
+      "commit": "6e83187b8feb273ed4c6cdab5efd8d54901dfab3",
+      "communities": 31,
+      "disk_bytes": 6667444,
+      "embedded": 822,
+      "files": 43,
+      "index_exclude_extra": [],
+      "index_seconds": 415.3,
+      "indexed_at": "2026-12-26T03:40:11.869590+00:00",
+      "myc_sha256": "571c8b274819405b2ff0b7417b2656c92308917fffcffd6fcec64f7495d6c597",
+      "myc_version": "myc 0.3.2",
+      "peak_rss_bytes": 3247194112,
+      "phases_s": {
+        "communities": 0.0,
+        "discover": 0.2,
+        "embed": 414.1,
+        "parse": 0.1,
+        "processes": 0.1,
+        "resolve": 0.1
+      },
+      "processes": 389,
+      "relationships": 2350,
+      "repo": "requests",
+      "repo_id": "requests-a7f764b3",
+      "symbols": 822,
+      "work_path": "/private/tmp/aeval218/requests"
+    }
+  },
+  "label": "2026-12-26-questions",
+  "max_turns": 40,
+  "mcp_tools_offered": 10,
+  "model": "claude-sonnet-5-6",
+  "model_alias": "claude-sonnet-5-6",
+  "myc_commit": "f986e7f",
+  "myc_sha256": "74f3c7f06e2ac54686b043cfae8402a6066a96b5769c2223c0cd613f444eedc0",
+  "myc_version": "myc 0.3.2",
+  "notes": [],
+  "planned_sessions": 74,
+  "repos": {
+    "django": {
+      "commit": "2d4add11fd57b05f7ea48e8b3e89e743c9871aa3",
+      "display_name": "Django",
+      "index_exclude_extra": [
+        "tests/**",
+        "docs/**",
+        "js_tests/**",
+        "scripts/**",
+        "extras/**"
+      ],
+      "index_note": "Only the django/ package is indexed (12,443 symbols, 828 files): with tests/ and docs/ included, `myc analyze` produced 41,842 symbols and 328,884 relationships and its community detection had not finished after 9 minutes on the benchmark machine. The agent still sees the whole checkout; every #153 question is about the django/ package.",
+      "language": "python",
+      "language_name": "Python",
+      "name": "django",
+      "ref": "5.1.4",
+      "url": "https://github.com/django/django.git"
+    },
+    "fastapi": {
+      "commit": "5add7a458d629b07311d48261f696b5ac2bb9a5f",
+      "display_name": "FastAPI",
+      "index_exclude_extra": [
+        "docs/**"
+      ],
+      "index_note": "docs/ (1,709 Markdown files in 13 languages) is excluded from the index: with it, `myc analyze` produced 23,941 symbols and its community detection had not finished after 13 minutes on the benchmark machine, before any embedding. The agent still sees docs/.",
+      "language": "python",
+      "language_name": "Python",
+      "name": "fastapi",
+      "ref": "0.162.5",
+      "url": "https://github.com/fastapi/fastapi.git"
+    },
+    "flask": {
+      "commit": "22d924701a6ae2e4cd01e9a15bbaf3946094af65",
+      "display_name": "flask",
+      "language": "python",
+      "language_name": "Python",
+      "name": "flask",
+      "ref": "3.1.3",
+      "url": "https://github.com/pallets/flask"
+    },
+    "fzf": {
+      "commit": "c7bf2b8eea25952dd257a466c0afa72faae206fb",
+      "display_name": "fzf",
+      "language": "go",
+      "language_name": "Go",
+      "name": "fzf",
+      "ref": "v0.75.0",
+      "url": "https://github.com/junegunn/fzf.git"
+    },
+    "gin": {
+      "commit": "73726dc606796a025971fe451f0aa6f1b9b847f6",
+      "display_name": "gin",
+      "language": "go",
+      "language_name": "Go",
+      "name": "gin",
+      "ref": "v1.12.0",
+      "url": "https://github.com/gin-gonic/gin"
+    },
+    "hono": {
+      "commit": "f6fbaf0299c48eea9e656e03e2ffe7ac755e8823",
+      "display_name": "hono",
+      "language": "typescript",
+      "language_name": "TypeScript",
+      "name": "hono",
+      "ref": "v4.13.18",
+      "url": "https://github.com/honojs/hono.git"
+    },
+    "requests": {
+      "commit": "6e83187b8feb273ed4c6cdab5efd8d54901dfab3",
+      "display_name": "requests",
+      "language": "python",
+      "language_name": "Python",
+      "name": "requests",
+      "ref": "v2.34.2",
+      "url": "https://github.com/psf/requests"
+    },
+    "spring-framework": {
+      "commit": "f2e4863de60e6a20e827a0aa3c524ffb3ae96ad4",
+      "display_name": "Spring Framework",
+      "index_exclude_extra": [],
+      "index_note": "Indexed in myceliums' default configuration: production sources, tests, Kotlin, the reference docs (framework-docs/) and the config files the name references read (#179). The agent sees the same checkout.",
+      "language": "java",
+      "language_name": "Java",
+      "name": "spring-framework",
+      "ref": "v7.1.0",
+      "url": "https://github.com/spring-projects/spring-framework.git"
+    },
+    "vue": {
+      "commit": "7de9e41b61b2d890fd4be408068da75cbeb05709",
+      "display_name": "Vue",
+      "index_exclude_extra": [
+        "packages-private/**",
+        "changelogs/**",
+        "CHANGELOG.md"
+      ],
+      "index_note": "packages-private/ (playgrounds and type-only tests) and the changelogs are not indexed; every #163 question is about packages/*/src or packages/*/__tests__, which are. The agent still sees the whole checkout.",
+      "language": "typescript",
+      "language_name": "TypeScript",
+      "name": "vue",
+      "ref": "v3.5.46",
+      "url": "https://github.com/vuejs/core.git"
+    }
+  },
+  "reps": 2,
+  "retried_runs": [],
+  "runs_final": 74,
+  "sessions_launched_ledger": 74,
+  "success_threshold": 0.8,
+  "tasks_file": "tasks/tasks-questions.json",
+  "tasks_sha256": "252ce8e001e8b6174b7cd1269bd9bfd863b1af6c85c987ce33bfc399a4614172",
+  "timeout_s": 900,
+  "tool_search": null
+}

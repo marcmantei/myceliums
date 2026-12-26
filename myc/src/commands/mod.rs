@@ -2,9 +2,10 @@
 //!
 //! `main.rs` only parses the command line and dispatches here. The agent
 //! integration kit (#126) lives here too: one-shot graph navigation for
-//! agents and hooks ([`nav`]), the Claude Code grep-redirect hook
-//! ([`hook_grep`]), the routing block for CLAUDE.md / AGENTS.md
-//! ([`routing`]) and the layered Claude Code installer ([`setup_claude`]).
+//! agents and hooks ([`nav`]), the Claude Code hooks that answer a grep
+//! ([`hook_grep`]) and a prompt ([`hook_prompt`]), the routing block for
+//! CLAUDE.md / AGENTS.md ([`routing`]) and the layered Claude Code installer
+//! ([`setup_claude`]).
 
 pub mod analyze;
 pub mod communities;
@@ -16,6 +17,8 @@ pub mod export;
 pub mod format_hook;
 pub mod git_hook;
 pub mod hook_grep;
+mod hook_input;
+pub mod hook_prompt;
 pub mod impact;
 pub mod init;
 pub mod instructions;
@@ -103,6 +106,8 @@ mod tests {
             scope,
             no_routing,
             no_redirect_hook,
+            prompt_hook,
+            no_prompt_hook,
             no_agent,
             uninstall,
             ..
@@ -112,6 +117,9 @@ mod tests {
         };
         assert_eq!(scope, super::setup_claude::Scope::Project);
         assert!(!(no_routing || no_redirect_hook || no_agent || uninstall));
+        // Neither installed nor removed: it is there only on request (#218).
+        assert!(!(prompt_hook || no_prompt_hook));
+        assert!(parse(&["myc", "setup-claude", "--prompt-hook", "--no-prompt-hook"]).is_err());
         assert!(matches!(
             parse(&["myc", "setup-claude", "--scope", "user", "--no-agent"]).unwrap(),
             Commands::SetupClaude {
@@ -123,6 +131,10 @@ mod tests {
         assert!(matches!(
             parse(&["myc", "hook-grep"]).unwrap(),
             Commands::HookGrep
+        ));
+        assert!(matches!(
+            parse(&["myc", "hook-prompt"]).unwrap(),
+            Commands::HookPrompt
         ));
     }
 }

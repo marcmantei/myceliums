@@ -302,6 +302,10 @@ myc explore --budget 6000 "Session.send and the adapters"
 
 Claude Code PreToolUse hook installed by `myc setup-claude`. Reads the hook JSON from stdin; when a Grep call or a grep/rg/git grep command searches for a function, method or type the index defines, prints `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "..."}}` naming the matching `myc` command. Prints nothing otherwise. Never blocks, always exits 0.
 
+### `myc hook-prompt`
+
+Claude Code UserPromptSubmit hook installed by `myc setup-claude --prompt-hook`. Reads the hook JSON from stdin; when the prompt asks about code that the index covering `cwd` has, prints `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "..."}}` with what `myc explore` answers, in under 10,000 characters. Prints nothing otherwise, or when the answer takes longer than 1.5 s (`MYC_HOOK_DEADLINE_MS`). Never blocks, always exits 0. `MYC_HOOK_DEBUG=1` says on stderr why it stayed silent. [Which prompts get source](../guides/agent-integration.md#3-prompt-hook).
+
 ### `myc path`
 
 Find the shortest path between two symbols in the knowledge graph using BFS across all relationship types.
@@ -420,6 +424,8 @@ Each editor also has a dedicated setup command. These are equivalent to `myc set
 | `--scope project\|user` | `project` | `project`: `.mcp.json`, `.claude/settings.json`, `.claude/rules/myceliums.md`, `.claude/agents/` in the repository; `user`: `~/.claude.json`, `~/.claude/` (what `myc setup --editor claude` does) |
 | `--project <dir>` | git top level of the cwd | Project root for `--scope project` |
 | `--no-routing` | | Skip (and remove) the routing block |
+| `--prompt-hook` | | Install the UserPromptSubmit hook that adds the [source a prompt asks about](../guides/agent-integration.md#3-prompt-hook); later runs keep it |
+| `--no-prompt-hook` | | Remove that hook |
 | `--no-redirect-hook` | | Skip (and remove) the PreToolUse grep-redirect hook |
 | `--no-agent` | | Skip (and remove) the `code-explorer` subagent |
 | `--no-always-load` | | User scope: write `"alwaysLoad": false`, so every myceliums tool stays behind Claude Code's tool search. Without it the user entry gets `"alwaysLoad": true` when `mcp.toolsets` is the default (core only), and no `alwaysLoad` when it adds groups (the core tools still load up front through their `_meta`). Project scope never writes the key into the shared `.mcp.json`; see [Claude Code](../editors/claude-code.md#mcp-server) for a personal local-scope override |

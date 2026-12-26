@@ -28,7 +28,8 @@ RESULTS_DIR = EVAL_DIR / "results"  # compact, committed results
 # put there; see VARIANTS. #178 adds `D`, "myceliums only": the MCP server and
 # `Read`, with every way to search denied.
 # `none-docs` (#183) is `none` with one more sentence in the prompt of an edit task.
-CONDITIONS = ("with", "without", "none", "A", "C", "D", "E", "none-docs")
+# `C-no-prompt-hook` (#218) is `C` without the hook that answers a prompt with source.
+CONDITIONS = ("with", "without", "none", "A", "C", "D", "E", "none-docs", "C-no-prompt-hook")
 DOCS_SENTENCE = "Also update existing documentation and tests that the change makes wrong or incomplete."
 
 
@@ -42,6 +43,7 @@ class Variant:
     legacy: bool = False  # the pilot's flags: no setting sources, CLAUDE.md disabled
     no_search: bool = False  # #178: Grep and Glob denied, search commands in Bash blocked by a hook
     prompt_extra: str = ""  # #183: a sentence this arm's prompt has and no other (edit tasks only)
+    prompt_hook: bool = True  # #218: with setup_claude, its UserPromptSubmit hook too
 
 
 VARIANTS = {
@@ -53,6 +55,7 @@ VARIANTS = {
     "D": Variant(mcp=True, no_search=True),
     "E": Variant(mcp=True, setup_claude=True, agent=True),
     "none-docs": Variant(mcp=False, prompt_extra=DOCS_SENTENCE),
+    "C-no-prompt-hook": Variant(mcp=True, setup_claude=True, prompt_hook=False),
 }
 
 # Claude Code's built-in subagents (2.1.329). Variant E denies them, so the

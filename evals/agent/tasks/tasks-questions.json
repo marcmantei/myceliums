@@ -1,0 +1,802 @@
+{
+ "description": "Questions about code as a user types them (#218), answered in prose. Written by groundtruth/code_questions.py: the held-out queries of the retrieval benchmark (#95) that are worded as questions. The gold symbols are its labels, what to read first for an answer; an answer is graded by the share of them it names.",
+ "repos": [
+  {
+   "name": "requests",
+   "display_name": "requests",
+   "language": "python",
+   "language_name": "Python",
+   "url": "https://github.com/psf/requests",
+   "ref": "v2.34.2",
+   "commit": "6e83187b8feb273ed4c6cdab5efd8d54901dfab3"
+  },
+  {
+   "name": "flask",
+   "display_name": "flask",
+   "language": "python",
+   "language_name": "Python",
+   "url": "https://github.com/pallets/flask",
+   "ref": "3.1.3",
+   "commit": "22d924701a6ae2e4cd01e9a15bbaf3946094af65"
+  },
+  {
+   "name": "gin",
+   "display_name": "gin",
+   "language": "go",
+   "language_name": "Go",
+   "url": "https://github.com/gin-gonic/gin",
+   "ref": "v1.12.0",
+   "commit": "73726dc606796a025971fe451f0aa6f1b9b847f6"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "requests-behavioural-content-length-for-request-body",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where is the Content-Length header set for an outgoing request body?",
+   "gold": [
+    {
+     "name": "PreparedRequest.prepare_content_length",
+     "evidence": [
+      {
+       "file": "src/requests/models.py",
+       "contains": "prepare_content_length"
+      }
+     ]
+    },
+    {
+     "name": "PreparedRequest.prepare_body",
+     "evidence": [
+      {
+       "file": "src/requests/models.py",
+       "contains": "prepare_body"
+      }
+     ]
+    }
+   ],
+   "rationale": "These two methods write the header. super_len only measures objects, prepare_auth only calls prepare_content_length again, and HTTPAdapter.send only reads the header to choose chunked mode, so they were not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-behavioural-invalid-json-response-error",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "what exception is raised when a response body is not valid JSON?",
+   "gold": [
+    {
+     "name": "Response.json",
+     "evidence": [
+      {
+       "file": "src/requests/models.py",
+       "contains": "json"
+      }
+     ]
+    },
+    {
+     "name": "JSONDecodeError",
+     "evidence": [
+      {
+       "file": "src/requests/exceptions.py",
+       "contains": "JSONDecodeError"
+      }
+     ]
+    }
+   ],
+   "rationale": "Response.json shows when the error is raised and JSONDecodeError defines what it is. InvalidJSONError is the parent class, and prepare_body raises it for request bodies that cannot be serialised, not when parsing a response, so it was not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 2× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-behavioural-guess-text-encoding-without-charset",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how is the text encoding guessed when Content-Type has no charset?",
+   "gold": [
+    {
+     "name": "get_encoding_from_headers",
+     "evidence": [
+      {
+       "file": "src/requests/utils.py",
+       "contains": "get_encoding_from_headers"
+      }
+     ]
+    },
+    {
+     "name": "Response.apparent_encoding",
+     "evidence": [
+      {
+       "file": "src/requests/models.py",
+       "contains": "apparent_encoding"
+      }
+     ]
+    },
+    {
+     "name": "Response.text",
+     "evidence": [
+      {
+       "file": "src/requests/models.py",
+       "contains": "text"
+      }
+     ]
+    }
+   ],
+   "rationale": "The header defaults, the detection and the fallback decision are split across these three symbols. HTTPAdapter.build_response only assigns the header-derived encoding, and the deprecated get_unicode_from_response and get_encodings_from_content helpers are not on the normal code path, so they were not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 3× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-behavioural-ca-bundle-env-var",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where does the session pick up REQUESTS_CA_BUNDLE from the environment?",
+   "gold": [
+    {
+     "name": "Session.merge_environment_settings",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "merge_environment_settings"
+      }
+     ]
+    }
+   ],
+   "rationale": "Only this method reads the CA bundle variables. HTTPAdapter.cert_verify uses the resulting verify path and Session.request calls the method. Neither was labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 1× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-behavioural-request-line-url-via-http-proxy",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "which URL goes on the request line when sending through an HTTP proxy?",
+   "gold": [
+    {
+     "name": "HTTPAdapter.request_url",
+     "evidence": [
+      {
+       "file": "src/requests/adapters.py",
+       "contains": "request_url"
+      }
+     ]
+    }
+   ],
+   "rationale": "request_url decides between the path and the absolute URL. urldefragauth is a generic URL-trimming helper and RequestEncodingMixin.path_url only builds the path, so neither was labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 1× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-behavioural-import-time-dependency-version-checks",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where does importing requests assert supported urllib3 and chardet versions?",
+   "gold": [
+    {
+     "name": "check_compatibility",
+     "evidence": [
+      {
+       "file": "src/requests/__init__.py",
+       "contains": "check_compatibility"
+      }
+     ]
+    }
+   ],
+   "rationale": "_check_cryptography only warns about old cryptography versions and help.info only reports versions, so neither was labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-conceptual-proxy-configuration-and-selection",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how proxies are configured, selected and bypassed?",
+   "gold": [
+    {
+     "name": "resolve_proxies",
+     "evidence": [
+      {
+       "file": "src/requests/utils.py",
+       "contains": "resolve_proxies"
+      }
+     ]
+    },
+    {
+     "name": "select_proxy",
+     "evidence": [
+      {
+       "file": "src/requests/utils.py",
+       "contains": "select_proxy"
+      }
+     ]
+    },
+    {
+     "name": "should_bypass_proxies",
+     "evidence": [
+      {
+       "file": "src/requests/utils.py",
+       "contains": "should_bypass_proxies"
+      }
+     ]
+    },
+    {
+     "name": "get_environ_proxies",
+     "evidence": [
+      {
+       "file": "src/requests/utils.py",
+       "contains": "get_environ_proxies"
+      }
+     ]
+    },
+    {
+     "name": "Session.merge_environment_settings",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "merge_environment_settings"
+      }
+     ]
+    },
+    {
+     "name": "HTTPAdapter.proxy_manager_for",
+     "evidence": [
+      {
+       "file": "src/requests/adapters.py",
+       "contains": "proxy_manager_for"
+      }
+     ]
+    },
+    {
+     "name": "HTTPAdapter.proxy_headers",
+     "evidence": [
+      {
+       "file": "src/requests/adapters.py",
+       "contains": "proxy_headers"
+      }
+     ]
+    },
+    {
+     "name": "SessionRedirectMixin.rebuild_proxies",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "rebuild_proxies"
+      }
+     ]
+    }
+   ],
+   "rationale": "These make up the proxy pipeline from environment variables to the connection. HTTPAdapter.request_url only touches proxies when choosing the URL form, and HTTPProxyAuth is an auth handler, so they were not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 4× human:marc; 5× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "requests-conceptual-redirect-following",
+   "repo": "requests",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how redirects are followed and the request rewritten between hops?",
+   "gold": [
+    {
+     "name": "SessionRedirectMixin.resolve_redirects",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "resolve_redirects"
+      }
+     ]
+    },
+    {
+     "name": "SessionRedirectMixin.get_redirect_target",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "get_redirect_target"
+      }
+     ]
+    },
+    {
+     "name": "SessionRedirectMixin.rebuild_method",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "rebuild_method"
+      }
+     ]
+    },
+    {
+     "name": "SessionRedirectMixin.rebuild_auth",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "rebuild_auth"
+      }
+     ]
+    },
+    {
+     "name": "SessionRedirectMixin.should_strip_auth",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "should_strip_auth"
+      }
+     ]
+    },
+    {
+     "name": "SessionRedirectMixin.rebuild_proxies",
+     "evidence": [
+      {
+       "file": "src/requests/sessions.py",
+       "contains": "rebuild_proxies"
+      }
+     ]
+    },
+    {
+     "name": "Response.is_redirect",
+     "evidence": [
+      {
+       "file": "src/requests/models.py",
+       "contains": "is_redirect"
+      }
+     ]
+    }
+   ],
+   "rationale": "These are the redirect mechanics. Session.send only starts resolve_redirects, rewind_body is a generic body helper, and the many redirect tests were not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "flask-behavioural-error-handler-selection",
+   "repo": "flask",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how is the right error handler chosen for a raised exception?",
+   "gold": [
+    {
+     "name": "App._find_error_handler",
+     "evidence": [
+      {
+       "file": "src/flask/sansio/app.py",
+       "contains": "_find_error_handler"
+      }
+     ]
+    }
+   ],
+   "rationale": "The lookup order lives only in _find_error_handler. Flask.handle_user_exception and handle_http_exception call it, and Scaffold._get_exc_class_and_code only maps a class to (class, code); tests/test_basic.py::test_errorhandler_precedence is a test distractor. None of them is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "human:marc"
+  },
+  {
+   "id": "flask-behavioural-after-request-and-session-save",
+   "repo": "flask",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where do after-request functions run and the session get saved?",
+   "gold": [
+    {
+     "name": "Flask.process_response",
+     "evidence": [
+      {
+       "file": "src/flask/app.py",
+       "contains": "process_response"
+      }
+     ]
+    }
+   ],
+   "rationale": "Both steps happen in process_response. Scaffold.after_request only registers functions, and SecureCookieSessionInterface.save_session is the cookie writer, not the place where after-request code runs, so neither is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 1× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "flask-behavioural-template-context-processors-run",
+   "repo": "flask",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where are context processors run to fill template variables before rendering?",
+   "gold": [
+    {
+     "name": "Flask.update_template_context",
+     "evidence": [
+      {
+       "file": "src/flask/app.py",
+       "contains": "update_template_context"
+      }
+     ]
+    },
+    {
+     "name": "_default_template_ctx_processor",
+     "evidence": [
+      {
+       "file": "src/flask/templating.py",
+       "contains": "_default_template_ctx_processor"
+      }
+     ]
+    }
+   ],
+   "rationale": "These are the runner and the default processor. templating._render/_stream only call update_template_context, and Scaffold.context_processor only registers functions, so none of them is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "flask-behavioural-async-views-under-wsgi",
+   "repo": "flask",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how async def view functions are run under a sync WSGI worker?",
+   "gold": [
+    {
+     "name": "Flask.ensure_sync",
+     "evidence": [
+      {
+       "file": "src/flask/app.py",
+       "contains": "ensure_sync"
+      }
+     ]
+    },
+    {
+     "name": "Flask.async_to_sync",
+     "evidence": [
+      {
+       "file": "src/flask/app.py",
+       "contains": "async_to_sync"
+      }
+     ]
+    }
+   ],
+   "rationale": "Both methods do the conversion. Callers such as Flask.dispatch_request and View.as_view only call ensure_sync, and tests/test_async.py::* are test distractors, so none of them is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "flask-behavioural-request-body-size-limit",
+   "repo": "flask",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where is the maximum allowed request body size determined?",
+   "gold": [
+    {
+     "name": "Request.max_content_length",
+     "evidence": [
+      {
+       "file": "src/flask/wrappers.py",
+       "contains": "max_content_length"
+      }
+     ]
+    }
+   ],
+   "rationale": "The getter and setter share one name, so one label covers both. Request.max_form_memory_size and max_form_parts limit multipart form fields rather than the whole body, so they are not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 1× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "gin-behavioural-match-path-capture-params",
+   "repo": "gin",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "where does the router match a request path and capture wildcard parameters?",
+   "gold": [
+    {
+     "name": "node.getValue",
+     "evidence": [
+      {
+       "file": "tree.go",
+       "contains": "getValue"
+      }
+     ]
+    }
+   ],
+   "rationale": "getValue is the lookup routine. Engine.handleHTTPRequest only calls it for the right method tree, and Params.ByName/Context.Param only read the captured values afterwards, so they are not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "gin-behavioural-trailing-slash-redirect",
+   "repo": "gin",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how does a request with an extra trailing slash get redirected?",
+   "gold": [
+    {
+     "name": "redirectTrailingSlash",
+     "evidence": [
+      {
+       "file": "gin.go",
+       "contains": "redirectTrailingSlash"
+      }
+     ]
+    },
+    {
+     "name": "redirectRequest",
+     "evidence": [
+      {
+       "file": "gin.go",
+       "contains": "redirectRequest"
+      }
+     ]
+    }
+   ],
+   "rationale": "These two functions perform the redirect. node.getValue only sets the tsr hint, and handleHTTPRequest only decides to call redirectTrailingSlash, so neither is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "gin-behavioural-context-pool-reuse",
+   "repo": "gin",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how are Context objects pooled and reset between requests?",
+   "gold": [
+    {
+     "name": "Engine.ServeHTTP",
+     "evidence": [
+      {
+       "file": "gin.go",
+       "contains": "ServeHTTP"
+      }
+     ]
+    },
+    {
+     "name": "Engine.allocateContext",
+     "evidence": [
+      {
+       "file": "gin.go",
+       "contains": "allocateContext"
+      }
+     ]
+    },
+    {
+     "name": "Context.reset",
+     "evidence": [
+      {
+       "file": "context.go",
+       "contains": "reset"
+      }
+     ]
+    }
+   ],
+   "rationale": "These three cover get/put, allocation and clearing. New only installs pool.New, and CreateTestContext is a test helper that reuses allocateContext, so neither is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "gin-behavioural-client-ip-behind-proxies",
+   "repo": "gin",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how is the real client IP worked out behind trusted proxies?",
+   "gold": [
+    {
+     "name": "Context.ClientIP",
+     "evidence": [
+      {
+       "file": "context.go",
+       "contains": "ClientIP"
+      }
+     ]
+    },
+    {
+     "name": "Engine.validateHeader",
+     "evidence": [
+      {
+       "file": "gin.go",
+       "contains": "validateHeader"
+      }
+     ]
+    },
+    {
+     "name": "Engine.isTrustedProxy",
+     "evidence": [
+      {
+       "file": "gin.go",
+       "contains": "isTrustedProxy"
+      }
+     ]
+    }
+   ],
+   "rationale": "These three hold the resolution logic. SetTrustedProxies/prepareTrustedCIDRs only configure the CIDR list, and RemoteIP just splits RemoteAddr, so they are not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "gin-behavioural-broken-pipe-no-stack-trace",
+   "repo": "gin",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "why is no stack trace logged when the client connection is broken?",
+   "gold": [
+    {
+     "name": "CustomRecoveryWithWriter",
+     "evidence": [
+      {
+       "file": "recovery.go",
+       "contains": "CustomRecoveryWithWriter"
+      }
+     ]
+    }
+   ],
+   "rationale": "The broken-pipe branch lives only in CustomRecoveryWithWriter. Recovery/RecoveryWithWriter/CustomRecovery are wrappers, and stack() is the trace it skips, so they are not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 1× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "gin-behavioural-default-listen-port",
+   "repo": "gin",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how is the listen port chosen when Run is called without an address?",
+   "gold": [
+    {
+     "name": "resolveAddress",
+     "evidence": [
+      {
+       "file": "utils.go",
+       "contains": "resolveAddress"
+      }
+     ]
+    }
+   ],
+   "rationale": "The defaulting logic sits in a helper whose name does not suggest it. Engine.Run only calls resolveAddress, and ginS.Run wraps Engine.Run, so neither is labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "hono-behavioural-head-request-without-head-route",
+   "repo": "hono",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how are HEAD requests answered when only a GET route exists?",
+   "gold": [
+    {
+     "name": "Hono.#dispatch",
+     "evidence": [
+      {
+       "file": "src/hono-base.ts",
+       "contains": "#dispatch"
+      }
+     ]
+    }
+   ],
+   "rationale": "The HEAD handling is the first branch of #dispatch. methodNotAllowed only adds HEAD to the Allow header, and etag, cache and compress only test for HEAD, so they were not labelled.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 1× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "hono-behavioural-headers-kept-when-response-replaced",
+   "repo": "hono",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how do headers set by middleware survive when the response object is replaced?",
+   "gold": [
+    {
+     "name": "Context.res",
+     "evidence": [
+      {
+       "file": "src/context.ts",
+       "contains": "res"
+      }
+     ]
+    }
+   ],
+   "rationale": "The headers are merged in the Context.res setter; one label covers the getter and setter rows. Context.#newResponse also starts from the existing headers, but only on the c.body/c.json path, not when c.res is replaced.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "hono-behavioural-default-router-selection",
+   "repo": "hono",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how does the default app decide which router to use?",
+   "gold": [
+    {
+     "name": "Hono.constructor",
+     "evidence": [
+      {
+       "file": "src/hono.ts",
+       "contains": "constructor"
+      }
+     ]
+    },
+    {
+     "name": "SmartRouter.match",
+     "evidence": [
+      {
+       "file": "src/router/smart-router/router.ts",
+       "contains": "match"
+      }
+     ]
+    }
+   ],
+   "rationale": "The constructor sets the candidates and SmartRouter.match makes the choice. The quick and tiny preset constructors choose other routers but are not the default app. The RegExpRouter and TrieRouter internals do not make the decision.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 2× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "hono-behavioural-when-304-not-modified-sent",
+   "repo": "hono",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "when does the server reply 304 Not Modified instead of the body?",
+   "gold": [
+    {
+     "name": "etag",
+     "evidence": [
+      {
+       "file": "src/middleware/etag/index.ts",
+       "contains": "etag"
+      }
+     ]
+    },
+    {
+     "name": "etagMatches",
+     "evidence": [
+      {
+       "file": "src/middleware/etag/index.ts",
+       "contains": "etagMatches"
+      }
+     ]
+    }
+   ],
+   "rationale": "These two functions contain the 304 decision. generateDigest only hashes the body to make the ETag and does not decide about the 304.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "hono-behavioural-sse-message-wire-format",
+   "repo": "hono",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how is a server-sent event message formatted before it is written?",
+   "gold": [
+    {
+     "name": "SSEStreamingApi.writeSSE",
+     "evidence": [
+      {
+       "file": "src/helper/streaming/sse.ts",
+       "contains": "writeSSE"
+      }
+     ]
+    }
+   ],
+   "rationale": "The wire format is only in writeSSE. streamSSE sets the text/event-stream headers and runs the callback, and StreamingApi.write only encodes bytes.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  },
+  {
+   "id": "hono-behavioural-dotted-form-fields-nested-objects",
+   "repo": "hono",
+   "type": "question",
+   "answer_kind": "explanation",
+   "question": "how are dotted form field names like user.name turned into nested objects?",
+   "gold": [
+    {
+     "name": "handleParsingNestedValues",
+     "evidence": [
+      {
+       "file": "src/utils/body.ts",
+       "contains": "handleParsingNestedValues"
+      }
+     ]
+    },
+    {
+     "name": "convertFormDataToBodyData",
+     "evidence": [
+      {
+       "file": "src/utils/body.ts",
+       "contains": "convertFormDataToBodyData"
+      }
+     ]
+    }
+   ],
+   "rationale": "These two functions do the nesting. parseBody and parseFormData only send the request to them, and handleParsingAllValues handles repeated and [] keys, not dots.",
+   "verified_with": "the labels of real-repos/queries.json, checked in #164",
+   "reviewed_by": "mixed, policy owner-2026-11-22: 1× human:marc; 2× agent:prescreen, accepted by marc's policy (owner-2026-11-22); human sample in this dataset: 94 checked, 0 errors"
+  }
+ ]
+}
