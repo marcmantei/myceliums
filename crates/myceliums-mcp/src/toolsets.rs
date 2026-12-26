@@ -76,7 +76,7 @@ impl Toolset {
     /// One line on what the group holds.
     pub fn summary(self) -> &'static str {
         match self {
-            Toolset::Core => "search, callers/callees, impact, symbol context, call chains, dead code, index (always on)",
+            Toolset::Core => "search, how things work with their source, callers/callees, impact, symbol context, call chains, dead code, index (always on)",
             Toolset::Graph => "file outlines, paths over any edge, Cypher, execution flows, communities, stats, schema",
             Toolset::Review => "review summaries of a diff, review questions, rename previews",
             Toolset::Architecture => "centrality, cycles, coupling, hotspots, lint, diagrams, drift, ownership, git history, API contracts, service names",
@@ -179,6 +179,7 @@ pub(crate) const CATALOG: &[(&str, Toolset)] = &[
     // Core: one tool per common structural question, named the way the
     // question is asked.
     ("search_code", Toolset::Core),
+    ("explore_code", Toolset::Core),
     ("explain_symbol", Toolset::Core),
     ("find_callers", Toolset::Core),
     ("find_callees", Toolset::Core),

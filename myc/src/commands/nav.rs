@@ -1,5 +1,6 @@
 //! One-shot graph navigation for agents and hooks: `myc callers`,
-//! `myc callees`, `myc impact <symbol|file>` and `myc context` (#126).
+//! `myc callees`, `myc impact <symbol|file>`, `myc context` (#126) and
+//! `myc explore` (#217).
 //!
 //! Each command prints compact, token-budgeted text (or `--json`) and ends
 //! with the index freshness, so an agent calling it through a shell gets a
@@ -13,6 +14,7 @@
 use std::io::Write as _;
 
 use anyhow::{Context as _, Result};
+use myceliums_core::explore::{ExploreOptions, Explorer, WorkingTree};
 use myceliums_core::gaps::Gaps;
 use myceliums_core::navigation::{
     blast_radius, build_context_pack, build_context_pack_ranked, dependents_bounded, fit_to_budget,
@@ -24,8 +26,14 @@ use myceliums_storage::{CodeSymbol, Relationship, RepoInfo, RepoRegistry, Store}
 use serde_json::json;
 use std::sync::Arc;
 
-/// Default output budget, in estimated tokens, for every navigation command.
+/// Default output budget, in estimated tokens, for every navigation command
+/// that prints locations.
 pub const DEFAULT_BUDGET: usize = 2000;
+/// Default size, in estimated tokens, of a `myc explore` answer, which quotes
+/// source: [`ExploreOptions::default`].
+pub const DEFAULT_EXPLORE_BUDGET: usize = 3000;
+/// Characters per estimated token.
+const CHARS_PER_TOKEN: usize = 4;
 
 /// Output format shared by the navigation commands.
 #[derive(Debug, Clone, Copy)]
@@ -564,6 +572,57 @@ pub async fn cmd_context(
         pack.estimated_tokens
     );
     print!("{}", pack.render_text());
+    println!("{}", freshness.summary());
+    Ok(())
+}
+
+/// `myc explore`: the source that answers `question`, with the calls between
+/// the functions and what else depends on them (#217).
+///
+/// Starts from keyword search by default: no model load. `hybrid` adds vector
+/// search, as for [`cmd_context`].
+pub async fn cmd_explore(
+    question: &str,
+    repo: Option<&str>,
+    hybrid: bool,
+    opts: OutputOptions,
+) -> Result<()> {
+    if question.trim().is_empty() {
+        anyhow::bail!("Give the question as text, e.g. myc explore how are sessions refreshed");
+    }
+    let graph = load_graph(repo).await?;
+    let nearest = if hybrid {
+        let embedder = myceliums_core::embedder_for_index(&graph.store).await?;
+        let vector = embedder.embed_query(question).await?;
+        myceliums_core::semantic_search(
+            &*graph.store,
+            &vector,
+            myceliums_core::DEFAULT_VECTOR_CANDIDATES,
+            &myceliums_core::TestPolicy::include(),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let here = std::env::current_dir().ok();
+    let registry = RepoRegistry::load(&crate::repo::registry_path())?;
+    let answer = Explorer::new(&graph.symbols, &graph.relationships).explore(
+        question,
+        &nearest,
+        &WorkingTree::around(here.as_deref(), &graph.info, &graph.symbols, &registry),
+        &ExploreOptions::with_max_chars(opts.budget.saturating_mul(CHARS_PER_TOKEN)),
+    );
+    let freshness = index_freshness(&graph.info);
+    if opts.json {
+        let mut value = serde_json::to_value(&answer)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("repo".into(), json!(graph.info.name));
+            obj.insert("freshness".into(), freshness_json(&freshness));
+        }
+        println!("{value}");
+        return Ok(());
+    }
+    print!("{}", answer.render_text());
     println!("{}", freshness.summary());
     Ok(())
 }

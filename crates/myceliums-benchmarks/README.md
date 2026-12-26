@@ -15,6 +15,9 @@ Two kinds of measurement live in this crate:
   parameters on a development split and confirms them on a held-out split. The
   labels are agent drafts awaiting human review (`real-repo-review`); see
   [`real-repos/README.md`](real-repos/README.md). Weekly in CI, report-only.
+- **Answers with source** — `explore-eval` checks on the same queries whether
+  one `explore_code` answer of limited size quotes the labelled symbols
+  ([method and numbers](benchmarks/METHODOLOGY.md#explore_code-217)).
 - **Timings** — Criterion benchmarks for indexing, parsing and queries on
   synthetic fixtures, described below.
 
@@ -23,6 +26,7 @@ cargo run -p myceliums-benchmarks --bin retrieval-eval                          
 cargo run -p myceliums-benchmarks --bin retrieval-eval -- --allow-model-download # all four modes
 crates/myceliums-benchmarks/real-repos/fetch.sh && \
   cargo run -p myceliums-benchmarks --bin real-repo-eval                        # real repos + sweep
+cargo run -p myceliums-benchmarks --release --bin explore-eval                   # explore_code, dev split
 cargo run -p myceliums-benchmarks --release --bin ann-recall                     # exact production search vs the old index, synthetic
 cargo run -p myceliums-benchmarks --release --bin ann-recall -- --sweep --sizes 5000,20000,50000
 cargo run -p myceliums-benchmarks --release --bin ann-recall -- --sweep \

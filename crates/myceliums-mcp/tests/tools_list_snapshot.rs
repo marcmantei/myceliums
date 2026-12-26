@@ -94,12 +94,12 @@ fn check(toolsets: &Toolsets, profile: &str) {
 
 /// What the default profile adds to every model call (#181): the core tool
 /// definitions as Claude Code sends them (name with its `mcp__myceliums__`
-/// prefix, description, input schema; compact JSON), measured at 6,697
-/// characters, and the server instructions, measured at 1,778. Each budget
-/// is that size plus 10 %: a change that grows them past it must cut
+/// prefix, description, input schema; compact JSON), measured at 7,355
+/// characters with `explore_code` (#217), and the server instructions,
+/// measured at 1,983. A change that grows them past the budget must cut
 /// something else or raise the budget on purpose.
 const CORE_DEFINITIONS_BUDGET: usize = 7_366;
-const INSTRUCTIONS_BUDGET: usize = 1_955;
+const INSTRUCTIONS_BUDGET: usize = 2_000;
 
 #[test]
 fn core_definitions_and_instructions_stay_within_budget() {

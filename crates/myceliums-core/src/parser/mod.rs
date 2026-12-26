@@ -14,9 +14,9 @@ use crate::error::Result;
 use anyhow::Context;
 use myceliums_storage::{CodeSymbol, SymbolKind, SymbolMetadata};
 use std::borrow::Cow;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::time::{Duration, Instant};
-use tree_sitter::{Language, ParseOptions, ParseState, Parser, Tree};
+use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Point, Tree};
 use uuid::Uuid;
 
 mod c;
@@ -706,7 +706,7 @@ impl SourceParser {
     /// Run the DSL engine with `rules` over a parsed tree.
     fn extract_with_dsl(
         rules: &crate::dsl::LanguageRules,
-        root: tree_sitter::Node,
+        root: Node,
         source_bytes: &[u8],
     ) -> ParseResult {
         let engine = crate::dsl::DslEngine::new(rules, source_bytes);
@@ -752,8 +752,39 @@ impl SourceParser {
         Ok(result)
     }
 
+    /// Where the comments and string literals of `source` are, in its order.
+    /// What reads like a definition in one of them is none.
+    ///
+    /// `None` when `source` has a syntax error: behind a quote that is not
+    /// closed, code looks like a string and a string like code.
+    pub(crate) fn comments_and_strings(&mut self, source: &str) -> Option<Vec<Range<Point>>> {
+        let parse_source = self.effective_source(source);
+        let tree = self.parse_tree(&parse_source).ok()?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+        let mut cursor = tree.walk();
+        let mut found = Vec::new();
+        loop {
+            let node = cursor.node();
+            if ["comment", "string"]
+                .iter()
+                .any(|k| node.kind().contains(k))
+            {
+                found.push(node.start_position()..node.end_position());
+            } else if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
     /// Run the hand-coded extractors for this language over a parsed tree.
-    fn extract(&self, root: tree_sitter::Node, source_bytes: &[u8]) -> ParseResult {
+    fn extract(&self, root: Node, source_bytes: &[u8]) -> ParseResult {
         let mut symbols = Vec::new();
         let mut calls = Vec::new();
         let mut imports = Vec::new();
@@ -901,6 +932,12 @@ impl SourceParser {
             declared,
         }
     }
+}
+
+/// The siblings before `node`, the nearest first. To list the children of its
+/// parent for each of many definitions takes quadratic time.
+fn siblings_before(node: Node) -> impl Iterator<Item = Node> {
+    std::iter::successors(node.prev_sibling(), Node::prev_sibling)
 }
 
 /// Maximum depth of `tree` (the root is depth 0), found without recursion.

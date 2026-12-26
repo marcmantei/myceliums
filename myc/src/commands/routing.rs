@@ -21,7 +21,7 @@ pub const BEGIN: &str = myceliums_core::index_scope::MANAGED_BLOCK_BEGIN;
 /// Last line of the managed block.
 pub const END: &str = myceliums_core::index_scope::MANAGED_BLOCK_END;
 /// Version of the block's wording; bump it when the text changes.
-pub const ROUTING_VERSION: u32 = 4;
+pub const ROUTING_VERSION: u32 = 5;
 
 /// Which agent the block is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,14 @@ fn render(version: u32, flavor: Flavor) -> String {
             "The myceliums MCP tools and the `code-explorer` subagent answer the same questions."
         }
         _ if version < 2 => "The myceliums MCP tools (`get_callers`, `get_callees`, `context_search`) answer the same questions.",
-        _ => "The myceliums MCP tools (`find_callers`, `find_callees`, `impact_of_change`, `search_code`) answer the same questions.",
+        _ if version < 5 => "The myceliums MCP tools (`find_callers`, `find_callees`, `impact_of_change`, `search_code`) answer the same questions.",
+        _ => "The myceliums MCP tools (`explore_code`, `find_callers`, `find_callees`, `impact_of_change`, `search_code`) answer the same questions.",
+    };
+    let implementation = if version < 5 {
+        "- where or how something is implemented: `myc context \"<question>\"`\n"
+    } else {
+        "- how something works: `myc explore \"<question>\"` (quotes the source as it is now: no need to open the files)\n\
+         - where something is implemented: `myc context \"<question>\"`\n"
     };
     let heuristic = if version < 3 {
         ""
@@ -73,7 +80,7 @@ fn render(version: u32, flavor: Flavor) -> String {
          Structural questions go to the myceliums code graph first, not grep/rg:\n\
          - callers / callees of X: `myc callers X`, `myc callees X` (`--depth 3` for chains)\n\
          - what breaks if X or a file changes: `myc impact X`, `myc impact path/to/file`\n\
-         - where or how something is implemented: `myc context \"<question>\"`\n\
+         {implementation}\
          {also}\n\
          {heuristic}\
          grep/rg stay right for string literals, config values, log messages and non-code files.\n\
@@ -408,6 +415,7 @@ mod tests {
             assert_eq!(lines.last().copied(), Some(END));
             assert!(b.contains(&format!("v{ROUTING_VERSION}")));
             assert!(b.contains("myc callers") && b.contains("grep/rg"));
+            assert!(b.contains("myc explore"));
         }
         assert!(routing_block(Flavor::Claude { subagent: true }).contains("code-explorer"));
         assert!(!routing_block(Flavor::Agents).contains("code-explorer"));
@@ -520,6 +528,11 @@ mod tests {
         // As `myc setup-claude` at f472dae wrote it, copied.
         let v3 = include_str!("../../tests/data/routing_block_v3.md");
         assert_eq!(render(3, Flavor::Claude { subagent: true }), v3);
+        // As 170c59a wrote them.
+        let v4 = include_str!("../../tests/data/routing_block_v4.md");
+        assert_eq!(render(4, Flavor::Claude { subagent: true }), v4);
+        let v4 = include_str!("../../tests/data/routing_block_v4_agents.md");
+        assert_eq!(render(4, Flavor::Agents), v4);
     }
 
     #[test]

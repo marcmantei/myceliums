@@ -2,8 +2,8 @@
 //! `<script>` block that is parsed as TypeScript.
 
 use super::{
-    BindingValue, CallForm, CallReference, ExpressionStep, ImportInfo, ParsedSymbol, SourceParser,
-    TypeBinding, FILE_SCOPE,
+    siblings_before, BindingValue, CallForm, CallReference, ExpressionStep, ImportInfo,
+    ParsedSymbol, SourceParser, TypeBinding, FILE_SCOPE,
 };
 use myceliums_storage::{SymbolKind, SymbolMetadata};
 use tree_sitter::Node;
@@ -870,8 +870,9 @@ impl SourceParser {
 
     // ── Vue / Svelte script block extraction ─────────────────────────
 
-    /// Extract the content of the first `<script>` block from a Vue or Svelte file.
-    /// Falls back to the full source if no script block is found.
+    /// The content of the first `<script>` block of a Vue or Svelte file,
+    /// behind as many empty lines as there are lines before it: its symbols
+    /// are on the lines they have in the file. Empty without a script block.
     pub(super) fn extract_script_block(source: &str) -> String {
         // Match <script ...> (with optional attributes like lang="ts", setup, etc.)
         // ASCII-only lowercasing keeps every byte offset identical to `source`;
@@ -884,39 +885,29 @@ impl SourceParser {
                 let content_start = tag_start + content_start + 1;
                 // Find the closing </script>
                 if let Some(end) = lower[content_start..].find("</script>") {
-                    return source[content_start..content_start + end].to_string();
+                    let lines_before = source[..content_start].matches('\n').count();
+                    let mut script = "\n".repeat(lines_before);
+                    script.push_str(&source[content_start..content_start + end]);
+                    return script;
                 }
             }
         }
-        // No script block found — return empty string (will produce no symbols)
         String::new()
     }
 
     /// Extract TypeScript/JavaScript metadata: decorators, return type, extends/implements.
     fn extract_ts_metadata(&self, node: Node, source: &[u8]) -> Option<SymbolMetadata> {
-        let mut meta = SymbolMetadata::default();
-
-        // Decorators: look at preceding siblings
-        if let Some(parent) = node.parent() {
-            let cursor = &mut parent.walk();
-            let children: Vec<_> = parent.children(cursor).collect();
-            let mut idx = children.len();
-            for (i, child) in children.iter().enumerate() {
-                if child.id() == node.id() {
-                    idx = i;
-                    break;
-                }
-            }
-            for i in (0..idx).rev() {
-                if children[i].kind() == "decorator" {
-                    let text = self.node_text(children[i], source).trim().to_string();
-                    meta.decorators.push(text);
-                } else if children[i].kind() != "comment" {
-                    break;
-                }
-            }
-            meta.decorators.reverse();
-        }
+        // Comments can stand between them.
+        let mut decorators: Vec<String> = siblings_before(node)
+            .filter(|sibling| sibling.kind() != "comment")
+            .take_while(|sibling| sibling.kind() == "decorator")
+            .map(|decorator| self.node_text(decorator, source).trim().to_string())
+            .collect();
+        decorators.reverse();
+        let mut meta = SymbolMetadata {
+            decorators,
+            ..SymbolMetadata::default()
+        };
 
         // Return type annotation
         if matches!(
@@ -999,6 +990,21 @@ mod tests {
         let src = "<p>İstanbul</p><SCRIPT lang=\"ts\">let x = 2;</SCRIPT>";
         assert_eq!(SourceParser::extract_script_block(src), "let x = 2;");
         assert_eq!(SourceParser::extract_script_block("\u{212A} no script"), "");
+    }
+
+    /// A template before the script moved every symbol up by its lines (#217).
+    #[test]
+    fn symbols_of_a_component_are_on_the_lines_of_its_file() {
+        let component = "<template>\n  <p>{{ total }}</p>\n</template>\n\n\
+                         <script lang=\"ts\">\nimport { sum } from './sum';\n\n\
+                         export function total() {\n  return sum();\n}\n</script>\n";
+        for language in [SourceLanguage::Vue, SourceLanguage::Svelte] {
+            let mut parser = SourceParser::new(language).unwrap();
+            let parsed = parser.parse(component).unwrap();
+            let total = parsed.symbols.iter().find(|s| s.name == "total").unwrap();
+            assert_eq!((total.start_line, total.end_line), (8, 10));
+            assert_eq!(parsed.calls[0].line, 9);
+        }
     }
 
     #[test]

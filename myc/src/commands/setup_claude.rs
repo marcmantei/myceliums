@@ -203,7 +203,7 @@ pub const RULES_FILE: &str = "myceliums.md";
 /// Subagent file name.
 pub const AGENT_FILE: &str = "code-explorer.md";
 /// Version of the subagent template; bump it when the text changes.
-pub const AGENT_VERSION: u32 = 3;
+pub const AGENT_VERSION: u32 = 4;
 /// Marker line in the subagent's frontmatter. A file without it is not ours.
 const AGENT_MARKER: &str = "# myceliums code-explorer";
 
@@ -218,14 +218,14 @@ pub fn agent_definition() -> String {
         "---\n\
 name: code-explorer\n\
 {AGENT_MARKER} v{AGENT_VERSION}, written by `myc setup-claude`. Delete this line to keep your edits: `myc setup-claude` then neither overwrites nor removes the file.\n\
-description: Answers structural questions about this codebase from the myceliums code graph - who calls a function, what it calls, what a change would break, where something is implemented, how a flow gets from A to B. Use proactively for these instead of grep; returns symbols with file:line.\n\
+description: Answers structural questions about this codebase from the myceliums code graph - how something works, who calls a function, what it calls, what a change would break, where something is implemented, how a flow gets from A to B. Use proactively for these instead of grep; returns symbols with file:line.\n\
 tools: mcp__myceliums__*, Read, ToolSearch\n\
 ---\n\
 \n\
 You answer questions about the structure of this repository with the myceliums code graph, then confirm with Read.\n\
 \n\
 0. Without `repo_id` the myceliums tools use the index covering the working directory; when none covers it they say so, and `list_repos` lists the indexed repositories to pass as `repo_id`.\n\
-1. Locate: `search_code` for a name or for a description of what the code does; `explain_symbol` shows a symbol's source, callers and callees.\n\
+1. Locate: `explore_code` answers how something works with the source of all functions involved, as it is on disk now, and the calls between them; `search_code` finds a name or a description of what the code does; `explain_symbol` shows one symbol's source, callers and callees.\n\
 2. Follow edges: `find_callers` / `find_callees` (`depth` for transitive chains), `impact_of_change` for what a change to a symbol, a file or the uncommitted diff would break, `trace_flow` for how A reaches B, `find_dead_code` for functions nothing calls.\n\
 3. Ambiguous names: the error lists `file:qualified_name` candidates; pick one by file or qualified name, and say which one you used.\n\
 4. Read only the lines needed to confirm a result. The graph reflects the last `myc analyze`; when it disagrees with the code, trust the code and say so. A result that says `Incomplete` (depth limit, calls without an edge) is partial: follow its `Next` step or read the source before calling an answer complete.\n\

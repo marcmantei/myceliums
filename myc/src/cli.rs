@@ -221,6 +221,31 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = commands::nav::DEFAULT_BUDGET)]
         budget: usize,
     },
+    /// Answer "how does X work?" in one call: the source of the functions
+    /// involved, how they call each other and what else depends on them
+    ///
+    /// The lines are read from disk now, so they are current even when the
+    /// index is older. `myc context` lists signatures and neighbours without
+    /// source.
+    Explore {
+        /// The question in plain words, or names of symbols and files (quotes
+        /// optional)
+        #[arg(required = true, num_args = 1..)]
+        question: Vec<String>,
+        /// Repository ID or path (default: the index covering the working directory)
+        #[arg(short, long)]
+        repo: Option<String>,
+        /// Also start from vector search (needs embeddings; loads the
+        /// embedding model, so it takes seconds)
+        #[arg(long)]
+        hybrid: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+        /// Size of the answer in estimated tokens (1 token ~ 4 characters)
+        #[arg(long, default_value_t = commands::nav::DEFAULT_EXPLORE_BUDGET)]
+        budget: usize,
+    },
     /// Semantic search for symbols using vector embeddings
     SemanticSearch {
         /// Search query (natural language)

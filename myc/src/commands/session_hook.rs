@@ -158,7 +158,7 @@ pub(crate) fn context_line(repo_id: &str, state: IndexState<'_>, tools_hint: boo
     };
     if tools_hint {
         line.push_str(
-            " MCP tools find_callers, impact_of_change and search_code answer structural questions.",
+            " MCP tools for code questions: explore_code, find_callers, impact_of_change, search_code.",
         );
     }
     // A very long repository name must not blow the per-session budget.
@@ -438,7 +438,12 @@ mod tests {
             );
             assert!(line.contains(repo), "{line}");
             assert!(!line.ends_with('\u{2026}'), "truncated: {line}");
-            for tool in ["find_callers", "impact_of_change", "search_code"] {
+            for tool in [
+                "explore_code",
+                "find_callers",
+                "impact_of_change",
+                "search_code",
+            ] {
                 assert!(line.contains(tool), "{line}");
             }
         }

@@ -1049,6 +1049,71 @@ By repository, all 168 queries, nDCG@10 / MRR@10, tests included → weight
 - **One platform.** The recorded run is `linux-x86_64`; model arithmetic can
   differ in the last bits elsewhere (see Determinism).
 
+## explore_code (#217)
+
+`explore_code` answers a question with source instead of locations. So the
+question is not how high a symbol ranks, but whether one answer of limited size
+holds it.
+
+```bash
+crates/myceliums-benchmarks/real-repos/fetch.sh
+cargo run -p myceliums-benchmarks --release --bin explore-eval                      # dev split
+cargo run -p myceliums-benchmarks --release --bin explore-eval -- --split held-out  # confirms a finished change
+```
+
+**What is counted.** For each query of the
+[real-repository set](#real-repository-held-out-set-95): which labelled
+symbols the answer quotes (it names the definition above its source, or holds
+at least 80 % of its lines), and the share of the lines of all labelled
+symbols. The `search_code` rows are what an agent gets from a search instead:
+the locations of its first ten hits, without source. `--embeddings` adds the
+rows of an index with embeddings (default model), where `search_code` is a
+hybrid search. The sizes are those of the answer alone; the MCP tool takes 400
+characters of its limit for the lines around it.
+
+**Tuning.** The weights of the explorer were chosen on the dev split. The
+held-out split was run with the finished code, and once more after the fixes
+of a code review, which changed no weight.
+
+| Split, answer | At least one label | Labels | All labels | Their lines | Characters, mean |
+|---|---:|---:|---:|---:|---:|
+| dev (96), `search_code`, 10 locations | 0.667 | 0.546 | 0.448 | – | 586 |
+| dev, `explore_code`, 8,000 | 0.875 | 0.723 | 0.594 | 0.591 | 6,569 |
+| dev, `explore_code`, 12,000 (default) | 0.906 | 0.773 | 0.635 | 0.656 | 9,199 |
+| dev, `explore_code`, 16,000 | 0.906 | 0.786 | 0.656 | 0.671 | 11,322 |
+| **held-out (72)**, `search_code`, 10 locations | 0.764 | 0.635 | 0.528 | – | 589 |
+| held-out, `explore_code`, 8,000 | 0.833 | 0.695 | 0.583 | 0.601 | 6,627 |
+| **held-out, `explore_code`, 12,000 (default)** | 0.861 | 0.734 | 0.611 | 0.643 | 9,320 |
+| held-out, `explore_code`, 16,000 | 0.889 | 0.793 | 0.694 | 0.688 | 11,436 |
+
+With embeddings, measured before those fixes, which moved no share in the table
+above by more than 0.003:
+
+| Split, answer | At least one label | Labels | All labels | Their lines | Characters, mean |
+|---|---:|---:|---:|---:|---:|
+| dev (96), `search_code`, 10 locations | 0.896 | 0.760 | 0.615 | – | 594 |
+| dev, `explore_code`, 8,000 | 0.938 | 0.798 | 0.656 | 0.683 | 6,346 |
+| dev, `explore_code`, 12,000 (default) | 0.948 | 0.839 | 0.719 | 0.723 | 8,659 |
+| dev, `explore_code`, 16,000 | 0.948 | 0.856 | 0.729 | 0.744 | 10,248 |
+| **held-out (72)**, `search_code`, 10 locations | 0.931 | 0.818 | 0.653 | – | 603 |
+| held-out, `explore_code`, 8,000 | 0.931 | 0.808 | 0.681 | 0.718 | 6,328 |
+| **held-out, `explore_code`, 12,000 (default)** | 0.958 | 0.855 | 0.722 | 0.767 | 8,532 |
+| held-out, `explore_code`, 16,000 | 0.972 | 0.877 | 0.736 | 0.782 | 10,068 |
+
+**What the numbers say, and do not.** With the default size an answer quotes a
+labelled symbol for 86 % of the held-out questions (96 % with embeddings); a
+search lists one among its first ten hits for 76 % (93 %). So with embeddings
+the gain is not that more is found, but that the source comes with it: 77 % of
+the labelled lines, in an answer fourteen times as long. The labels were
+drafted by an agent and checked in #164 under an owner policy, mostly not by a
+human ([labels](../real-repos/README.md#review-of-the-labels-164)). The
+repositories have between 801 and 10,420 symbols; in a larger one more symbols
+say the question's words. With 75,000 symbols of two other repositories mixed
+into each index, the dev figures for at least one label fell to 0.531
+(`search_code`) and 0.760 (`explore_code`, 12,000; a state of the code shortly
+before the finished one). Whether an agent then needs fewer steps is a question
+for the [agent benchmark](../../../evals/agent/README.md), not for this one.
+
 ## Embedding model, document template and chunking (#157)
 
 Until #157 the semantic leg was one vector per symbol from

@@ -4,7 +4,7 @@ Complete reference for all tools available via the Myceliums MCP server (`myc mc
 
 ## Toolsets
 
-By default the server exposes only the **core** toolset: nine tools named after
+By default the server exposes only the **core** toolset: ten tools named after
 the questions agents ask about code. Everything else is opt-in, by group:
 
 ```bash
@@ -20,7 +20,7 @@ ones.
 
 | Toolset | Tools |
 |---|---|
-| `core` | `search_code`, `explain_symbol`, `find_callers`, `find_callees`, `impact_of_change`, `trace_flow`, `find_dead_code`, `list_repos`, `analyze` |
+| `core` | `search_code`, `explore_code`, `explain_symbol`, `find_callers`, `find_callees`, `impact_of_change`, `trace_flow`, `find_dead_code`, `list_repos`, `analyze` |
 | `graph` | `get_file_symbols`, `find_path`, `cypher_query`, `get_processes`, `get_communities`, `get_community_detail`, `get_stats`, `get_schema` |
 | `review` | `get_review_context`, `get_suggested_questions`, `rename_symbol` |
 | `architecture` | `get_god_nodes`, `get_centrality_report`, `get_community_metrics`, `detect_circular_dependencies`, `get_dependencies`, `get_module_coupling`, `get_surprising_connections`, `quality_hotspots`, `architecture_lint`, `architecture_view`, `export_mermaid`, `detect_architecture_drift`, `get_ownership`, `get_git_context`, `get_contracts`, `map_service`, `get_service_map` |
@@ -45,7 +45,7 @@ the key: the installer's `mcp.toolsets` says nothing about a teammate's, so
 there the per-tool `_meta` does the work (see
 [Claude Code integration](../editors/claude-code.md#mcp-server) for a
 personal local-scope override). Do not set `"alwaysLoad": true` on the server
-entry together with `--toolsets all`: that loads all 62 tools up front.
+entry together with `--toolsets all`: that loads all 63 tools up front.
 
 The core tools resolve names and walk the graph through
 `myceliums_core::navigation`, like `myc callers`, `myc callees` and
@@ -111,8 +111,9 @@ tool definitions). Input schemas carry no `$schema`, `title`, `format`, a
 profile this cut the tool definitions an agent receives from 11,847 to 6,697
 characters (2,807 to 1,592 tokens in `o200k_base`, an OpenAI tokenizer
 used for the ratio, not Claude's; the server instructions grew from 1,548 to
-1,778 characters). `tests/tools_list_snapshot.rs` fails when either grows
-more than 10 % past these sizes.
+1,778 characters). With `explore_code` (#217) they are 7,355 and 1,983
+characters. `tests/tools_list_snapshot.rs` fails when they grow past 7,366 or
+2,000.
 
 **Symbols.** Every symbol parameter accepts a short name, a qualified name, or
 `file_path:qualified_name`. When a name matches several symbols — two files
@@ -260,6 +261,78 @@ plain ranking. The CLI (`myc search`) and the library rank docs like code.
 loads a model for an index built with `skip_embeddings`. An explicit
 `semantic` or `hybrid` on such an index is an `isError` result that suggests
 `mode=keyword`. Scores: see [Search modes and scores](#search-modes-and-scores).
+
+### `explore_code`
+
+How does X work? One answer instead of a search followed by opening files:
+the source of the functions involved, how they call each other and what else
+depends on them (#217). Text result. The CLI twin is
+[`myc explore`](commands.md#myc-explore), which starts from keywords alone
+unless it is called with `--hybrid`.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | | The question in plain words ("how are redirects followed"), or names of symbols and files (`Session.send`, `src/auth.py`) |
+| `repo_id` | string | no | working directory | Repository ID |
+| `max_chars` | integer | no | `12000` | Size of the answer in characters (2,000 to 40,000). Above 40,000 Claude Code would move a result to a file |
+
+```text
+Calls between these symbols:
+SessionRedirectMixin.resolve_redirects src/requests/sessions.py:186
+  SessionRedirectMixin.get_redirect_target src/requests/sessions.py:134, called at line 202
+  TooManyRedirects src/requests/exceptions.py:106, called at line 217
+
+Source in /home/you/requests, as it is on disk now; no need to open these files again:
+<<<UNTRUSTED 3fa9c2d1 source code
+## src/requests/sessions.py: SessionRedirectMixin (127-392), SessionRedirectMixin.get_redirect_target (134-152), …
+127	class SessionRedirectMixin:
+…
+>>>END 3fa9c2d1
+
+Also depend on them:
+  SessionRedirectMixin.resolve_redirects: callers Session.send src/requests/sessions.py:752; tests …, +3 more
+Documented in: HISTORY.md:1
+Related, not shown: Response.text src/requests/models.py:1050, …
+```
+
+- **Where it starts.** Symbols and files the question names come first, then
+  symbols whose name, path or doc comment says its words (words in code are
+  split: `resolve_redirects` says "redirects"), then the hits of keyword
+  search and, in an index with embeddings, of vector search. When the
+  embeddings cannot be used, the answer says so and rests on keywords. From
+  there it spreads over the call graph, so a helper the found functions share
+  is included although the question does not mention it. Tests are left out
+  unless the question is about tests or names them.
+- **What it quotes.** The most relevant definitions, short ones whole, long
+  ones in part (the first lines and the lines about the question), until
+  `max_chars` is reached. What does not fit is listed with its location.
+- **The lines are those on disk.** The index says which definitions to quote;
+  their text and line numbers come from the files at the time of the call,
+  which are parsed again to find them. A file that defines something else than
+  it did when it was analyzed is marked `[changed since analysis]`. A
+  definition that is gone, or whose file is, is listed under `In the index,
+  but no longer on disk` and not quoted. The members of a type that was renamed
+  have its new name. The source of a notebook, and of a file that cannot be
+  read or parsed, comes from the index, marked `[from the index]`.
+- **Which checkout.** The line above the source names it. A linked git
+  worktree without an index of its own shares that of the main checkout: when
+  the server runs in one, its files are read, and the line also names the
+  checkout the index is of. (A worktree in a directory that was analyzed with
+  the checkout, such as `worktrees/feature`, is in the index itself.) Calls and
+  callers are always those of the analysis.
+- **A long question** is read in part: of more than 2,000 characters the first
+  and the last 1,000, since a log or a file pasted between them says little
+  about what is asked. The answer then ends with a line that says so.
+- **What is cut is marked** with `...`: between two parts of a file, behind a
+  definition that goes on, and at the end of a line of more than 400
+  characters. `[whole file]` means that nothing is missing.
+- **Marks on calls.** `(matched by name)` is a call whose target was picked by
+  its name only (see call-edge confidence above); `via I.m` one that reaches
+  an implementation through the method it overrides.
+
+How often it shows the wanted source, compared with the locations of
+`search_code`, is measured on the real-repository query set
+([measurements](../../crates/myceliums-benchmarks/benchmarks/METHODOLOGY.md#explore_code-217)).
 
 ### `explain_symbol`
 

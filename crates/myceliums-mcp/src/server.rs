@@ -17,6 +17,7 @@ use tracing::info;
 /// It names core tools only: they are exposed in every toolset selection.
 pub(crate) const INSTRUCTIONS: &str = "Myceliums is a code knowledge graph of the current codebase: symbols, calls, imports, with exact file:line locations. One call answers what takes many grep/read rounds.\n\n\
 USE IT FIRST FOR:\n\
+- How does X work? → explore_code: the source of all functions involved, in one answer\n\
 - Where is X implemented / which function does Y? → search_code\n\
 - What calls X? → find_callers. What does X call? → find_callees\n\
 - What breaks if I change X (a symbol, a file, or my uncommitted diff)? → impact_of_change\n\
@@ -24,7 +25,7 @@ USE IT FIRST FOR:\n\
 - How does control get from A to B? → trace_flow\n\
 - Which functions are never called? → find_dead_code\n\
 - No index yet, or a stale Index line → analyze\n\n\
-USE grep/read INSTEAD for string literals, comments, config files, exact line ranges, and editing (myceliums never writes to your project).\n\n\
+USE grep/read INSTEAD for string literals, comments, config files, exact line ranges, and editing.\n\n\
 READING RESULTS:\n\
 - Graph results start with an `Index:` line; if it says stale or edited since indexing, run analyze before trusting them.\n\
 - Lists are compact: one line per hit under its file. `path/to/file.py:Class.method` names one hit exactly wherever a symbol is asked for; explain_symbol shows its source and signature.\n\

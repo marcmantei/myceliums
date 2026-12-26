@@ -414,6 +414,40 @@
     "name": "explain_symbol"
   },
   {
+    "_meta": {
+      "anthropic/alwaysLoad": true
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "How does X work? One answer with the source of the functions involved (the lines on disk now: no need to open the files), how they call each other and what else depends on them.",
+    "inputSchema": {
+      "properties": {
+        "max_chars": {
+          "description": "Answer size (default 12000)",
+          "maximum": 40000,
+          "minimum": 2000,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Plain words, or names of symbols and files",
+          "type": "string"
+        },
+        "repo_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "explore_code"
+  },
+  {
     "annotations": {
       "destructiveHint": false,
       "idempotentHint": true,

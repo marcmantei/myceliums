@@ -74,6 +74,7 @@ Not all features require the embedding model (a one-time download of a few hundr
 
 **No embeddings needed:**
 - BM25 text search (keyword matching)
+- `explore_code` / `myc explore` (how something works, with the source of the functions involved)
 - Cypher graph queries
 - `get_review_context` (structural summaries)
 - Community detection

@@ -1,8 +1,8 @@
 //! Rust extraction.
 
 use super::{
-    classify, BindingValue, CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo,
-    ParsedSymbol, SourceParser, TypeBinding, FILE_SCOPE,
+    classify, siblings_before, BindingValue, CallForm, CallReference, DeclaredTypes,
+    ExpressionStep, ImportInfo, ParsedSymbol, SourceParser, TypeBinding, FILE_SCOPE,
 };
 use myceliums_storage::{SymbolKind, SymbolMetadata, Visibility};
 use tree_sitter::Node;
@@ -956,23 +956,11 @@ impl SourceParser {
     /// The attributes written directly above `node` (`#[...]`, comments
     /// between them skipped), in source order.
     fn rust_attributes(&self, node: Node, source: &[u8]) -> Vec<String> {
-        let mut attributes = Vec::new();
-        let Some(parent) = node.parent() else {
-            return attributes;
-        };
-        let cursor = &mut parent.walk();
-        let children: Vec<_> = parent.children(cursor).collect();
-        let idx = children
-            .iter()
-            .position(|child| child.id() == node.id())
-            .unwrap_or(children.len());
-        for child in children[..idx].iter().rev() {
-            if child.kind() == "attribute_item" {
-                attributes.push(self.node_text(*child, source).trim().to_string());
-            } else if child.kind() != "line_comment" && child.kind() != "block_comment" {
-                break;
-            }
-        }
+        let mut attributes: Vec<String> = siblings_before(node)
+            .filter(|sibling| !matches!(sibling.kind(), "line_comment" | "block_comment"))
+            .take_while(|sibling| sibling.kind() == "attribute_item")
+            .map(|attribute| self.node_text(attribute, source).trim().to_string())
+            .collect();
         attributes.reverse();
         attributes
     }

@@ -131,7 +131,7 @@ hard, and what `myc setup-claude` installs for each.
 | Layer | What | Measured (#125, Claude Code 2.1.329) | Cost | Status |
 |---|---|---|---|---|
 | 1. Instructions | Routing rules in `.claude/rules/myceliums.md` / AGENTS.md (CLAUDE.md when measured): structural questions (callers, impact, flows) go to myceliums, grep stays for literals, config and logs | together with layer 3 (variant C): myceliums used in 100 % of sessions instead of 80 %, first call a graph query; not measured alone | +348 tokens per request | `myc setup-claude`, `myc setup-codex` |
-| 2. Tool surface | 9 task-named core tools, loaded up front instead of deferred; the other 51 opt-in by group | variant A: myceliums used in 80 % of sessions (pilot with 54 deferred tools: 0 %; not a controlled comparison) | the schemas are in every request (A's first prompt: 10,162 tokens) | `myc mcp` default; `myc setup-claude` (`alwaysLoad`) |
+| 2. Tool surface | 10 task-named core tools (9 when measured, without `explore_code`), loaded up front instead of deferred; the others opt-in by group | variant A: myceliums used in 80 % of sessions (pilot with 54 deferred tools: 0 %; not a controlled comparison) | the schemas are in every request (A's first prompt: 10,162 tokens) | `myc mcp` default; `myc setup-claude` (`alwaysLoad`) |
 | 3. Hooks | A PreToolUse hook spots a grep for a known symbol and adds the matching `myc` call to the agent's context | ran on 175 Grep calls in C, hint added to 120 (69 %); the SessionStart status line was then a `systemMessage` the model did not see. Since #152 it adds a context line: in #153 it reached the model in 11 of 11 C sessions, and the grep hook added a hint to 14 of 17 Grep calls; in #163 (with Bash) the context line reached 90 of 90 C sessions and the hook added a hint to 205 of 341 Grep or Bash `grep` calls, but the agent never ran the suggested `myc` command; in the #171 re-run: 60 of 60 sessions, hints on 172 of 266 calls, again no `myc` run from Bash | a few ms per Grep (400 ms cap) | `myc setup-claude` |
 | 4. Subagent | A `code-explorer` agent with only the myceliums tools, Read and ToolSearch; the main agent delegates structural questions | never called (0 of 38 sessions): with the tools in the main context the agent queries them itself | about 1,860 tokens per request more than C (Agent tool and its agent list) | `myc setup-claude` |
 | 5. Custom harness | Your own agent loop prefetches a context pack (`myc context --json`) and injects it before the model call | not measured | you maintain it | [`examples/agent-sdk-prefetch/`](../../examples/agent-sdk-prefetch/) |
@@ -144,10 +144,11 @@ agent with a shell can call:
 | Who calls X? | `myc callers X` (`--depth 3` for transitive callers) |
 | What does X call? | `myc callees X` |
 | What breaks if X or a file changes? | `myc impact X`, `myc impact src/file.rs` |
-| Where/how is something implemented? | `myc context how are sessions refreshed` |
+| How does something work? | `myc explore how are sessions refreshed` (with the source) |
+| Where is something implemented? | `myc context how are sessions refreshed` (locations and signatures) |
 
 They print compact text (or `--json`), keep the text within `--budget`
-estimated tokens (default 2000; one token is estimated as four characters;
+estimated tokens (default 2000, `myc explore` 3000; one token is estimated as four characters;
 `--json` returns the same items, which are larger because of the field
 names), and end
 with the index freshness (`index: abc1234 = HEAD`, or a warning when HEAD has
@@ -336,7 +337,7 @@ object on stdout in the shape the
 documents:
 
 ```json
-{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"myceliums code graph of repo flask-3735c01f (index: 22d9247 = HEAD). MCP tools find_callers, impact_of_change and search_code answer structural questions."},"systemMessage":"[myceliums] flask ready | 93 files · 1592 symbols"}
+{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"myceliums code graph of repo flask-3735c01f (index: 22d9247 = HEAD). MCP tools for code questions: explore_code, find_callers, impact_of_change, search_code."},"systemMessage":"[myceliums] flask ready | 93 files · 1592 symbols"}
 ```
 
 - `additionalContext` goes into the model's context before the first prompt:
@@ -446,13 +447,15 @@ the file yours: `myc setup-claude` then neither overwrites nor removes it.
 
 ## 2. Core toolset
 
-`myc mcp` exposes nine tools by default, each named after a question agents
-ask: `search_code` (where is X implemented), `explain_symbol` (X with its
-source, callers and callees), `find_callers`, `find_callees`,
+`myc mcp` exposes ten tools by default, each named after a question agents
+ask: `search_code` (where is X implemented), `explore_code` (how does X work,
+answered with the source), `explain_symbol` (X with its source, callers and
+callees), `find_callers`, `find_callees`,
 `impact_of_change` (what breaks if this symbol, file or diff changes),
 `trace_flow` (how control gets from A to B), `find_dead_code`, `list_repos`
 and `analyze`. They answer through the same `myceliums_core::navigation`
-functions as `myc callers`, `myc callees` and `myc impact`, so the CLI, the
+functions as `myc callers`, `myc callees` and `myc impact`, and `explore_code`
+answers like `myc explore`, so the CLI, the
 grep hook's hints and the MCP tools agree. The other 51 tools are opt-in by
 group (`myc mcp --toolsets core,architecture`, or the `mcp.toolsets` config
 key; `all` for everything); see [Toolsets](../reference/mcp-tools.md#toolsets).
@@ -472,8 +475,8 @@ search ([Claude Code docs](https://code.claude.com/docs/en/mcp)):
   myceliums tool deferred. A project's `.mcp.json` never gets the key (see
   Team mode).
 
-In the #125 matrix all nine were sent with their full schemas in every
-session (none deferred), and the agent called a myceliums tool in 80 % of the
+In the #125 matrix all nine tools of that time were sent with their full
+schemas in every session (none deferred), and the agent called a myceliums tool in 80 % of the
 sessions that had only the server; `find_callers`, `find_callees` and
 `trace_flow` took most of the calls.
 

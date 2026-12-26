@@ -124,6 +124,16 @@ fn format_hook_message(
                 format!("[myceliums] Search: \"{}\"", truncate(query, 40))
             }
         }
+        "explore_code" => {
+            let query = truncate(tool_input["query"].as_str().unwrap_or("?"), 60);
+            // Source lines are numbered: only a file's heading starts so.
+            let files = result_text.lines().filter(|l| l.starts_with("## ")).count();
+            match files {
+                0 => format!("[myceliums] Explored: \"{query}\""),
+                1 => format!("[myceliums] Explored: \"{query}\" (1 file)"),
+                n => format!("[myceliums] Explored: \"{query}\" ({n} files)"),
+            }
+        }
         "hybrid_search" => {
             if first_line.starts_with("Found") || first_line.starts_with("No results") {
                 format!("[myceliums] {}", first_line)
@@ -190,6 +200,20 @@ mod tests {
         let result = "😀".repeat(500);
         // Must not panic on multi-byte content.
         let _ = format_hook_message("context_search", &input, &result);
+    }
+
+    #[test]
+    fn an_explored_question_says_how_many_files_it_quotes() {
+        let input = serde_json::json!({ "query": "how do sessions expire" });
+        let message = |text| format_hook_message("explore_code", &input, text);
+        assert_eq!(
+            message("Index: x.\n\n<<<UNTRUSTED ab source code\n## a.ts: f (1-2)\n1\t## no heading\n\n## b.ts: g (3-4)\n>>>END ab"),
+            "[myceliums] Explored: \"how do sessions expire\" (2 files)"
+        );
+        assert_eq!(
+            message("Index: x.\n\nNothing in the index fits this question."),
+            "[myceliums] Explored: \"how do sessions expire\""
+        );
     }
 
     #[test]
