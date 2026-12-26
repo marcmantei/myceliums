@@ -2341,11 +2341,11 @@ whether every sentence in it is true.
 |---|---|---:|
 | `none` | Claude Code's own tools | 25 |
 | `C` | what `myc setup-claude --no-agent` installs: MCP server, routing block, hooks | 25 |
-| `C-no-prompt-hook` | `C` with `--no-prompt-hook` | 10 |
+| `C-no-prompt-hook` | `C` with `--no-prompt-hook` | 8 |
 
-`C-no-prompt-hook` runs on the 10 questions that the hook answers; on the other
-15 it is the same setup as `C`. Because these are few, `C` and
-`C-no-prompt-hook` run twice there; all else runs once: 80 sessions.
+`C-no-prompt-hook` runs on the 8 questions that the hook answers; on the other
+17 it is the same setup as `C`. Because these are few, `C` and
+`C-no-prompt-hook` run twice there; all else runs once: 74 sessions.
 `claude-sonnet-5-6` at medium effort; `Bash` in every arm; at most 40 turns;
 three sessions at a time. The sessions of one question follow each other, the
 arms take turns in being first, and the second round comes last
@@ -2362,7 +2362,7 @@ intervals are 95 % paired-bootstrap intervals over the questions.
 2. *The hook*: `C` against `C-no-prompt-hook`, the questions it answers. It is
    installed **by default** when the mean share of named symbols is lower by at
    most 5 points and the mean cost ratio is at most 1.00, else **only on
-   request**. These are point estimates: 10 questions give no narrow interval,
+   request**. These are point estimates: 8 questions give no narrow interval,
    and a default needs a decision either way.
 
 A session that ends without an answer names nothing, whatever it said on the
@@ -2376,8 +2376,9 @@ its turn limit or by time was graded by the last sentence it had said, and one
 cut off by time counted as free; a missing session could change a verdict; the
 cost limit did not hold when a run was started again; a silent hook could pass
 as an answer when an earlier attempt's log was left. The hook's trigger changed
-too, so the plan was made again; the questions, the arms and the rules did not
-change.
+too, so the plan was made again: the hook answers 8 of the questions instead of
+10, which makes 74 sessions instead of 80. The questions, the arms and the rules
+did not change.
 
 ```bash
 export AEVAL_TASKS=$PWD/evals/agent/tasks/tasks-questions.json
