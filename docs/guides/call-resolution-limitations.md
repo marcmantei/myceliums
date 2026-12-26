@@ -293,6 +293,8 @@ An answer says how the code uses the target and in which line, `(value, line 8)`
 | `component` | renders it: `<UserCard />` | TypeScript/JavaScript with JSX |
 | `decorator` | is decorated with it: `@cached`, `@app.route("/")` | Python, TypeScript |
 | `top-level` | calls it, but outside every function: in a script, a test block, the initializer of a field | all |
+| `route` | answers requests with it: `app.get("/users/:id", showUser)`, `@GetMapping("/users/{id}")` | [see below](#routes-and-events) |
+| `event` | sends an event that it listens to: `bus.emit("user.created")` | [see below](#routes-and-events) |
 
 The edge starts at the function around the use, else at the class whose body it is in, else at the **file**. A file in a caller list has the kind `File`, and its line is that of the use: `board.test.ts File :4 (top-level, line 4)`. That is how the tests of a function show up in projects whose test blocks are no functions (Jest, Vitest, Mocha, RSpec).
 
@@ -300,7 +302,28 @@ The edge starts at the function around the use, else at the class whose body it 
 
 **Measured** (precision only; what is missed is not counted). Two random samples of 110 edges with fixed seeds, drawn in turn from 22 public repositories so that no large one fills them, 198 different edges, each read in the source: 87 `value` in 19 repositories, 30 `component` in 2, 28 `decorator` in 1, 53 `top-level` in 18. All 198 lead to the right definition. (Earlier samples of about 260 edges found three wrong ones, whose causes are fixed: a C# `nameof` of a class linked to its constructor, and `tasks.register(…)` in two Gradle files linked to a function `register` of the project. The second sample was drawn after the last fix.) One edge starts at the file though the use is in a function: the C parser does not see that function. Spring Framework gets 3,802 such edges beside 160,114 calls; finding them takes 0.08 s of an analysis of 5.6 s.
 
-Not modelled: components in the templates of Vue and Svelte files; a function given to a parameter and called there (the edge ends at the function that hands it over); uses inside a function that is no symbol of its own (one nested in an arrow component, an arrow function in a class field) start at the definition or file around it; Python properties read in a value position count as `value`; Swift, Dart, Lua, Zig, PowerShell, Elixir, Scala and Objective-C have `top-level` only.
+#### Routes and events
+
+**A route is a symbol** of the kind `Route`, named as the code registers it: `GET /users/:id`. It leads to everything that runs for it: middleware, the handler, and what a handler written in place calls. So `myc callees "GET /users/:id"` names the handler, `myc impact createUser` ends at the route, a traced process starts there, and a search for `POST /login` finds it.
+
+| language | routes |
+|---|---|
+| TypeScript, JavaScript | a router or app of Express, Koa, Fastify (also `route({ … })`, as in hapi), Hono, Elysia, polka, restify; the decorators of NestJS; the files of Next.js (`route.ts`, `pages/api`) and SvelteKit (`+server.ts`) |
+| Python | Flask and FastAPI decorators, `add_url_rule`, Django's `path`, `re_path` and `url`, the routers of Django REST framework, Starlette, aiohttp |
+| Java, Kotlin | Spring MVC and WebFlux, JAX-RS, Micronaut; Ktor, Javalin, Spark |
+| Go | `net/http`, gorilla/mux, gin, echo, chi, fiber, iris |
+| Ruby | Rails (`resources` as `rails routes` lists them, `namespace`, `scope`, `member`, `collection`), Sinatra |
+| PHP | Laravel, Slim, Symfony attributes |
+| C# | ASP.NET Core controllers and `MapGet` with `MapGroup` |
+| Rust | axum, actix-web, Rocket |
+
+The name joins the prefixes that the file knows: `app.group("/v1")`, `Blueprint(url_prefix="/auth")`, `@Controller("articles")`, a nested `scope`. A prefix from another file (`app.use("/api", users)`, `include_router(users, prefix="/users")`) is missing in the name. Test files register no routes.
+
+**An event** has no symbol: the code that sends it leads to the listeners registered for that name anywhere in the project, `bus.on("user.created", sendWelcome)`, `@OnEvent("user.created")`. The name is all that connects the two sides, so a name of one word (`data`, `close`, `change`) counts for nothing, nor does an event with more than 8 listeners; listeners in test files are left out. Spring's `publishEvent(new OrderPaid(…))` leads to the `@EventListener` methods that take an `OrderPaid`. In Electron, `ipcRenderer.send` leads to `ipcMain.on` and `webContents.send` to `ipcRenderer.on`, not to an emitter of the same name inside one process. A listener with an annotation is reached from its file, also when no code of the project sends the event.
+
+**Measured.** 13 public applications implement the same API ([RealWorld](https://github.com/gothinkster/realworld)) with actix, ASP.NET Core, axum, Django, Express, FastAPI, Flask, gin, Laravel, NestJS, Rails, Slim and Spring: 239 of their 245 routes lead to a handler. In Discourse, 1,365 of 1,670 do. A handler written in place that calls nothing of the project leads nowhere: 86 of the 92 routes of the Ktor samples. Precision: 160 route edges drawn at random from 23 repositories and read in the source had one wrong one, a filter of WebFlux (`accept(…)`) taken for a handler, whose cause is fixed. Four repositories have 360 edges from code that sends an event, most of them MarkText, an Electron application; the 53 that were read are right. The analysis of spring-framework takes as long as before (8.9 s).
+
+Not modelled: a handler that is a member of an object built elsewhere (`http(api.posts.browse)`); paths and event names in constants; the event classes of Laravel; Phoenix, Play, Vapor and Tornado; components in the templates of Vue and Svelte files; a function given to a parameter and called there (the edge ends at the function that hands it over); uses inside a function that is no symbol of its own (one nested in an arrow component, an arrow function in a class field) start at the definition or file around it; Python properties read in a value position count as `value`; Swift, Dart, Lua, Zig, PowerShell, Elixir, Scala and Objective-C have `top-level` only.
 
 ### References by name (#179)
 

@@ -989,6 +989,7 @@ fn is_code_symbol(kind: &SymbolKind) -> bool {
             | SymbolKind::TypeAlias
             | SymbolKind::Enum
             | SymbolKind::Module
+            | SymbolKind::Route
             | SymbolKind::Constant
             | SymbolKind::Variable
     )

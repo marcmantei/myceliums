@@ -297,7 +297,7 @@ fn build_search_terms(endpoint: &ContractEndpoint) -> Vec<String> {
     terms
 }
 
-fn to_snake_case(s: &str) -> String {
+pub(crate) fn to_snake_case(s: &str) -> String {
     let mut result = String::new();
     for (i, c) in s.chars().enumerate() {
         if c.is_uppercase() && i > 0 {

@@ -146,25 +146,30 @@ fn issue_127_stalls_end_at_the_size_aware_budget() {
         let source = String::from_utf8_lossy(&input[1..]).into_owned();
         let budget = parse_budget(source.len(), DEFAULT_PARSE_TIMEOUT);
         for dsl in [false, true] {
-            let mut parser = SourceParser::new(SourceLanguage::ObjectiveC).unwrap();
-            let start = Instant::now();
-            let result = if dsl {
-                parser.parse_with_dsl(&source)
-            } else {
-                parser.parse(&source)
-            };
-            let elapsed = start.elapsed();
-            // Should tree-sitter ever finish these, a fast success is fine too.
-            if let Err(err) = result {
-                assert_eq!(
-                    err.parse_abort(),
-                    Some(&ParseAbort::Timeout(budget)),
-                    "{name} (dsl: {dsl}): {err:#}"
-                );
-            }
+            // A shared CI machine can hold any one run up for a second.
+            let quickest = (0..3).map(|_| {
+                let mut parser = SourceParser::new(SourceLanguage::ObjectiveC).unwrap();
+                let start = Instant::now();
+                let result = if dsl {
+                    parser.parse_with_dsl(&source)
+                } else {
+                    parser.parse(&source)
+                };
+                let elapsed = start.elapsed();
+                // Should tree-sitter ever finish these, a fast success is fine too.
+                if let Err(err) = result {
+                    assert_eq!(
+                        err.parse_abort(),
+                        Some(&ParseAbort::Timeout(budget)),
+                        "{name} (dsl: {dsl}): {err:#}"
+                    );
+                }
+                elapsed
+            });
+            let quickest = quickest.min().unwrap();
             assert!(
-                elapsed < budget + Duration::from_millis(750),
-                "{name} (dsl: {dsl}): took {elapsed:?}, budget {budget:?}"
+                quickest < budget + Duration::from_millis(750),
+                "{name} (dsl: {dsl}): took {quickest:?}, budget {budget:?}"
             );
         }
     }

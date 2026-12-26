@@ -899,13 +899,19 @@ impl SourceParser {
 
     /// Extract TypeScript/JavaScript metadata: decorators, return type, extends/implements.
     fn extract_ts_metadata(&self, node: Node, source: &[u8]) -> Option<SymbolMetadata> {
-        // Comments can stand between them.
+        // Those of a member stand before it, those of a class before its
+        // `export` or in it. Comments can stand between them.
+        let is_between = |node: &Node| matches!(node.kind(), "comment" | "export" | "default");
+        let text = |decorator: Node| self.node_text(decorator, source).trim().to_string();
         let mut decorators: Vec<String> = siblings_before(node)
-            .filter(|sibling| sibling.kind() != "comment")
+            .filter(|sibling| !is_between(sibling))
             .take_while(|sibling| sibling.kind() == "decorator")
-            .map(|decorator| self.node_text(decorator, source).trim().to_string())
+            .map(text)
             .collect();
         decorators.reverse();
+        let cursor = &mut node.walk();
+        let own = node.children(cursor).filter(|child| !is_between(child));
+        decorators.extend(own.take_while(|c| c.kind() == "decorator").map(text));
         let mut meta = SymbolMetadata {
             decorators,
             ..SymbolMetadata::default()

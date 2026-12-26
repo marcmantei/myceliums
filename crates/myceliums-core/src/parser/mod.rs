@@ -30,10 +30,12 @@ mod dart;
 mod docs;
 mod dotnet;
 mod elixir;
+mod frameworks;
 mod go;
 mod jvm;
 mod lua;
 mod name_uses;
+pub use frameworks::with_routes_of;
 pub use name_uses::NameUse;
 mod php;
 mod python;
@@ -948,10 +950,17 @@ impl SourceParser {
 
         // Extract rationale comments from the AST (language-agnostic)
         let rationales = Self::extract_rationales(root, source_bytes);
-        let (calls, outside) = calls
+        let (calls, outside): (Vec<_>, Vec<_>) = calls
             .into_iter()
             .partition(|call: &CallReference| Some(call.caller_name.as_str()) != OUTSIDE);
-        let name_uses = self.extract_name_uses(root, source_bytes, &bindings, outside);
+        let mut name_uses = self.extract_name_uses(root, source_bytes, &bindings, &outside);
+        self.extract_registrations(
+            root,
+            source_bytes,
+            (&bindings, &imports, &calls),
+            &mut symbols,
+            &mut name_uses,
+        );
 
         ParseResult {
             symbols,

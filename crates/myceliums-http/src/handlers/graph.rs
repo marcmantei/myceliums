@@ -137,6 +137,7 @@ pub(crate) fn symbol_kind_display(kind: &str) -> String {
         "Enum" => "Enum",
         "Module" => "Module",
         "Import" => "Import",
+        "Route" => "Route",
         "Section" => "Section",
         "Document" => "Document",
         "Rationale" => "Rationale",
@@ -186,6 +187,7 @@ pub(crate) fn color_for_kind(kind: &str) -> String {
         "Enum" => "#F87171",         // red
         "Module" => "#14B8A6",       // teal
         "Import" => "#64748B",       // slate
+        "Route" => "#F472B6",        // pink-400
         "Section" => "#A78BFA",      // purple
         "Document" => "#60A5FA",     // blue
         "Rationale" => "#FBBF24",    // yellow

@@ -1029,7 +1029,7 @@ impl Analyzer {
                                 Ok(result) => Ok(FileParseResult {
                                     rel_path: rel_path.clone(),
                                     language: *lang,
-                                    parse_result: result,
+                                    parse_result: parser::with_routes_of(rel_path, result),
                                     names: crate::name_refs::file_candidates(
                                         rel_path, *lang, source,
                                     ),
@@ -1177,6 +1177,7 @@ impl Analyzer {
                 .unwrap_or(path)
                 .to_string_lossy()
                 .to_string();
+            let result = parser::with_routes_of(&rel_path, result);
             let symbols = parser::to_code_symbols(&result.symbols, &rel_path, self.store.repo_id());
             for sym in &symbols {
                 resolver.register_symbol(sym);
@@ -1238,6 +1239,7 @@ impl Analyzer {
                     .unwrap_or(path)
                     .to_string_lossy()
                     .to_string();
+                let result = parser::with_routes_of(&rel_path, result);
                 let symbols =
                     parser::to_code_symbols(&result.symbols, &rel_path, self.store.repo_id());
                 let file_node = FileNode {
@@ -1885,6 +1887,7 @@ impl Analyzer {
                     .unwrap_or(path)
                     .to_string_lossy()
                     .to_string();
+                let result = parser::with_routes_of(&rel_path, result);
                 let symbols =
                     parser::to_code_symbols(&result.symbols, &rel_path, self.store.repo_id());
                 let file_node = FileNode {
@@ -1935,6 +1938,7 @@ impl Analyzer {
                     .unwrap_or(path)
                     .to_string_lossy()
                     .to_string();
+                let result = parser::with_routes_of(&rel_path, result);
                 let symbols =
                     parser::to_code_symbols(&result.symbols, &rel_path, self.store.repo_id());
                 for sym in &symbols {
@@ -2137,6 +2141,7 @@ impl Analyzer {
                 .to_string_lossy()
                 .to_string();
 
+            let result = parser::with_routes_of(&rel_path, result);
             let symbols = parser::to_code_symbols(&result.symbols, &rel_path, self.store.repo_id());
 
             for sym in &symbols {
