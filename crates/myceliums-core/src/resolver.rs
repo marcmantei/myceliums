@@ -1683,6 +1683,47 @@ mod tests {
         );
     }
 
+    /// NestJS and Angular name files by their role, `user.service.ts`. The dot
+    /// starts no extension, and neither file stands for the other.
+    #[test]
+    fn typescript_imports_find_files_with_a_dot_in_the_name() {
+        let mut resolver = resolver(&[
+            function("src/user.controller.ts", "show", (1, 9)),
+            function("src/user.service.ts", "find", (1, 2)),
+            function("src/user.model.ts", "find", (1, 2)),
+            function("src/user.ts", "find", (1, 2)),
+        ]);
+        resolver.register_file(
+            "src/user.controller.ts",
+            &[
+                import("find", "./user.service", Some("find")),
+                import("load", "@/user.model.js", Some("find")),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let calls = [
+            call("src/user.controller.ts", 2, "show", "find", CallForm::Bare),
+            call("src/user.controller.ts", 3, "show", "load", CallForm::Bare),
+        ];
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [
+                edge(
+                    "src/user.controller.ts::show",
+                    "src/user.model.ts::find",
+                    "import"
+                ),
+                edge(
+                    "src/user.controller.ts::show",
+                    "src/user.service.ts::find",
+                    "import"
+                ),
+            ]
+        );
+    }
+
     /// TypeScript: relative specifiers resolve against the importer's
     /// directory; a namespace import is a module; a package is a library.
     #[test]

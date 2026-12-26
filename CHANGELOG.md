@@ -124,6 +124,7 @@ pull requests.
 
 ### Fixed
 - **Analyses that end at the same time no longer lose each other's entry in `repos.json` (#184).** Each wrote back the whole list it had read at its start. Now it is updated under a lock, and replaced in one step.
+- **Calls into TypeScript and JavaScript files with a dot in the name have edges (#234).** `import { find } from "./user.service"` was looked up as `./user`, so projects that name files by their role, as NestJS and Angular do, had almost no calls between files of plain functions.
 - **`myc analyze --watch` sees changes made while its first analysis runs (#198)**, as well as new directories, `.myceliums.toml` and configured SCIP indexes. A question notices files in a new directory that git does not track yet.
 - **In a project inside another one, commands use the index of the inner one (#184).** Some took the first that contained the working directory.
 - **A project may lie in a directory of any name (#184).** The names the analysis leaves out (hidden ones, `build`, `vendor`, `dist`, `target`, …) also applied to the project's own directory, so `myc analyze ~/.dotfiles` built an empty index, and `--watch` ignored every change below such a directory, for example in `.claude/worktrees/feature`. Now they apply only to what is inside the project.
