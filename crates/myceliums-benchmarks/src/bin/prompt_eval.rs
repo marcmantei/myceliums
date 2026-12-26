@@ -154,11 +154,14 @@ fn is_long(prompt: &LabelledPrompt) -> bool {
     prompt.prompt.chars().count() > 100
 }
 
+/// A row of the table: its name and which prompts it counts.
+type Group = (&'static str, fn(&LabelledPrompt) -> bool);
+
 /// The prompts in the index of the repository they were typed in.
 fn print_at_home(outcomes: &[Outcome]) {
     println!("| prompts, in their own repository | asked | got source | precision | recall |");
     println!("|---|---:|---:|---:|---:|");
-    let groups: [(&str, fn(&LabelledPrompt) -> bool); 5] = [
+    let groups: [Group; 5] = [
         ("English", |p| p.lang == "en"),
         ("German", |p| p.lang == "de"),
         ("up to 100 characters", |p| !is_long(p)),

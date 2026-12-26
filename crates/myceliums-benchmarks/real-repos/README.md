@@ -34,9 +34,10 @@ indexes one repository; vector search is exact at every size (#117), so hono's
   has an `id` (`<repo>-<intent>-<slug>`), the `query` text, its `intent`, the
   `relevant` symbols — each with the `why` that justifies it — a `rationale`
   for the label set as a whole, `labelled_by` and `reviewed_by`.
-- `prompts.json` — prompts to a coding agent for `prompt-eval` (#218): the
+- `prompts.json` — 416 prompts to a coding agent for `prompt-eval` (#218): the
   `split`, the `repo` it is typed in, its `lang`, whether it is `about_code` of
-  that repository, and the `prompt`. The labels are an agent's.
+  that repository, and the `prompt`; some say `why` they are. Every repository
+  and language has the same part in a split. The labels are an agent's.
 - `fetch.sh` — checks every repository out at its pinned commit into
   `$MYC_EVAL_REPOS_DIR` (default `~/.cache/myceliums-eval-repos`). The sources
   are fetched, never vendored. Needs `git` and `jq`.
