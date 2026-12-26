@@ -152,6 +152,7 @@ pull requests.
 - The `verified_metrics` and `agent_tasks` benches and the hard-coded scenario estimates behind them, which measured nothing (#92).
 
 ### Security
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649, RUSTSEC-2026-0650 (untrusted JSON could overflow the stack past the nesting limit) and RUSTSEC-2026-0659 (#222).
 - The composite GitHub Action passes inputs to its scripts through environment variables instead of interpolating them into shell code (#90).
 - Dependencies updated for RustSec advisories in `h2`, `rustls`, `rustls-webpki`, `webpki-roots`, `tokio`, `zstd`, `crossbeam-epoch`, `arrow-data` and `anyhow` (#90).
 
