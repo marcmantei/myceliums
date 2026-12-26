@@ -164,6 +164,7 @@ Search symbols in a repository using BM25 text matching. Finds functions, classe
 |------|------|---------|-------------|
 | `<query>` | positional, required | | Search query string |
 | `-r, --repo` | string, optional | most recent | Repository ID or path |
+| `--all-repos` | bool | `false` | Search every analyzed repository by keywords. Every hit names its repository; of several checkouts of a project one is searched. The indexes are read as they are, one after the other. Not with `--repo`, `--hybrid`, `--rerank` or `--explain` |
 | `-l, --limit` | integer | `20` | Maximum results to show |
 | `--hybrid` | bool | `false` | Use hybrid search (BM25 + vector with RRF) |
 | `--rerank` | bool | `false` | Apply cross-encoder reranking to hybrid search results |
@@ -179,6 +180,9 @@ myc search "parse config" --hybrid --rerank --explain --limit 10
 
 # Search in a specific repo
 myc search "database connection" --repo my-project
+
+# Which of my projects has done this before?
+myc search "verify webhook signature" --all-repos
 ```
 
 ### `myc semantic-search`

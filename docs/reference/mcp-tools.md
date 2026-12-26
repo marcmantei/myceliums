@@ -253,13 +253,26 @@ and line range.
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `query` | string | yes | | A name or a description of what the code does |
-| `repo_id` | string | no | working directory | Repository ID |
+| `repo_id` | string | no | working directory | Repository ID, or `*` for [all repositories](#all-repositories) |
 | `mode` | enum | no | `auto` | `auto`: hybrid when the index has embeddings, else keyword (the result says so). `keyword`: names, qualified names and signatures, no model. `semantic`: vector similarity only. `hybrid`: keyword and vector rankings fused |
 | `limit` / `offset` | integer | no | `20` / `0` | Page (max 100) |
 | `rerank` | bool | no | `false` | Rerank the top 50 hybrid results with a cross-encoder |
 | `explain` | bool | no | `false` | Show the scoring breakdown of each result |
 | `tests` | enum | no | `demote` | Test code: `demote` ranks it below product code, `include` ranks it like product code, `prefer` ranks it first. See [Test code](#test-code) |
 | `docs` | enum | no | `demote` | Doc sections and documents (Markdown, MDX, AsciiDoc, plain text): `demote` ranks them below code by the test-code weight, `include` ranks them like code (#180) |
+
+#### All repositories
+
+With `repo_id: "*"` the search covers every indexed repository (#221): "which of
+the projects has done this before?". Each line starts with the id of the
+repository, to pass on as `repo_id`. It ranks by keywords, so `mode`, `rerank`
+and `explain` do not go with it. A word counts as rare or common for all
+repositories together; ranked on its own, a repository about cookies would find
+the word "cookie" common and score lower than one that mentions it once. Of
+several checkouts of a project (worktrees, clones) one is searched, and the
+indexes are read as they are, without bringing them up to date. They are read one
+after the other beside the graph cache, so a search needs the memory of one more
+repository, however many there are.
 
 Docs rank below code by default (#180) because a doc page that repeats a
 query's words would push code out of a code search. On spring-framework

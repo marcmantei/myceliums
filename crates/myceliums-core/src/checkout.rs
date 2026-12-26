@@ -45,7 +45,7 @@ impl Checkout {
 
     /// Where the project of this checkout is kept: in its repository, and
     /// where that was cloned from.
-    fn places(&self) -> Vec<Place> {
+    pub(crate) fn places(&self) -> Vec<Place> {
         let origin = config_value(&self.repository, "remote \"origin\"", "url")
             .and_then(|url| Place::of(&url, &self.top));
         [Some(Place::Here(self.repository.clone())), origin]
@@ -100,7 +100,7 @@ fn repository_at(top: &Path) -> Option<(PathBuf, bool)> {
 
 /// Where a git repository is.
 #[derive(Debug, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     /// On this machine: its git directory.
     Here(PathBuf),
     /// On a server: host and path, without what differs between clones of one

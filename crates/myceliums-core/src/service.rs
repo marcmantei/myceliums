@@ -883,7 +883,7 @@ impl GraphService {
     }
 
     /// Loads the repository registry from disk.
-    fn load_registry(&self) -> Result<RepoRegistry> {
+    pub(crate) fn load_registry(&self) -> Result<RepoRegistry> {
         Ok(RepoRegistry::load(&self.registry_path())?)
     }
 

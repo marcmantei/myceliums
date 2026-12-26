@@ -498,7 +498,7 @@
           "type": "string"
         },
         "explain": {
-          "description": "Show each result's score breakdown",
+          "description": "Show the score breakdown",
           "type": "boolean"
         },
         "limit": {
@@ -525,14 +525,15 @@
           "type": "string"
         },
         "repo_id": {
+          "description": "* = all repositories",
           "type": "string"
         },
         "rerank": {
-          "description": "Cross-encoder rerank of the hybrid top 50: slower, more precise",
+          "description": "Rerank the hybrid top 50: slower, more precise",
           "type": "boolean"
         },
         "tests": {
-          "description": "Test code: demote (default), include, or prefer (to find tests)",
+          "description": "Test code: demote (default), include or prefer",
           "enum": [
             "demote",
             "include",

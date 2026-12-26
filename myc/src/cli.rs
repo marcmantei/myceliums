@@ -92,6 +92,10 @@ pub(crate) enum Commands {
         /// Repository ID or path (uses most recent if omitted)
         #[arg(short, long)]
         repo: Option<String>,
+        /// Search every analyzed repository by keywords, their indexes as
+        /// they are
+        #[arg(long, conflicts_with_all = ["repo", "hybrid", "rerank", "explain"])]
+        all_repos: bool,
         /// Maximum results to show
         #[arg(short, long, default_value = "20")]
         limit: usize,

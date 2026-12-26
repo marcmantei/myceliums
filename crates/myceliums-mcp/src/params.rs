@@ -251,6 +251,7 @@ pub enum Detail {
 pub struct SearchCodeParams {
     /// A name (parseConfig, Item.AsString) or what the code does
     pub query: String,
+    /// * = all repositories
     pub repo_id: Option<String>,
     /// auto (default): hybrid with embeddings, else keyword
     pub mode: Option<SearchMode>,
@@ -258,11 +259,11 @@ pub struct SearchCodeParams {
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<usize>,
     pub offset: Option<usize>,
-    /// Cross-encoder rerank of the hybrid top 50: slower, more precise
+    /// Rerank the hybrid top 50: slower, more precise
     pub rerank: Option<bool>,
-    /// Show each result's score breakdown
+    /// Show the score breakdown
     pub explain: Option<bool>,
-    /// Test code: demote (default), include, or prefer (to find tests)
+    /// Test code: demote (default), include or prefer
     pub tests: Option<TestsParam>,
     /// Doc sections: demote (default) or include
     pub docs: Option<DocsParam>,

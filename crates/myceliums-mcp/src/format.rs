@@ -574,6 +574,47 @@ pub fn framed_results<T>(query: &str, items: &[T], render: fn(&str, &[T]) -> Str
     }
 }
 
+/// The hits of a search over several repositories, one line each. In front is
+/// the repository id, which the next call needs.
+pub fn repo_hits(
+    query: &str,
+    hits: &[myceliums_core::RepoHit],
+    searched: usize,
+    unreadable: &[String],
+) -> String {
+    let mut out = format!(
+        "Searched {searched} repositories by keywords, their indexes as they are{}.\n\n",
+        if unreadable.is_empty() {
+            String::new()
+        } else {
+            format!(" (not readable: {})", unreadable.join(", "))
+        }
+    );
+    if hits.is_empty() {
+        out.push_str(&format!("No results for \"{query}\"."));
+        return out;
+    }
+    let lines: Vec<String> = hits
+        .iter()
+        .map(|hit| {
+            let symbol = &hit.symbol;
+            format!(
+                "{}  {}:{}-{}  {} {}  {:.1}",
+                hit.repo.id,
+                symbol.file_path,
+                symbol.start_line,
+                symbol.end_line,
+                symbol.kind,
+                symbol.qualified_name,
+                hit.score
+            )
+        })
+        .collect();
+    out.push_str(&untrusted("search results", &lines.join("\n")));
+    out.push_str("\n\nTo go on, pass the first word of a line as repo_id.");
+    out
+}
+
 /// Frames indexed text (source, docs, email) as data, not instructions.
 ///
 /// The closing line repeats a random per-block id, so the framed text cannot
