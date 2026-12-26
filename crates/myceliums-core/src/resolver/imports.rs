@@ -465,8 +465,9 @@ impl CallResolver {
                 .or_else(|| specifier.strip_prefix("~/"))?
                 .to_string()
         };
-        // `./models.js` may name `models.ts`.
-        let key = stem(&key).to_string();
+        // `./models.js` may name `models.ts`; in `./user.service` the dot is
+        // part of the name.
+        let key = js_stem(&key).to_string();
         let relative = specifier.starts_with('.');
         let files: Vec<String> = self
             .index
