@@ -15,9 +15,11 @@ use anyhow::Context;
 use myceliums_storage::{CodeSymbol, SymbolKind, SymbolMetadata};
 use std::borrow::Cow;
 use std::ops::{ControlFlow, Range};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Point, Tree};
 use uuid::Uuid;
+
+use thread_timer::ThreadTimer;
 
 mod c;
 pub mod classify;
@@ -35,6 +37,7 @@ mod python;
 mod ruby;
 mod rust;
 mod swift;
+mod thread_timer;
 mod typescript;
 mod zig;
 
@@ -249,13 +252,13 @@ impl SourceLanguage {
     }
 }
 
-/// Default cap on the wall-clock budget for one tree-sitter parse, matching
+/// Default cap on the processor time for one tree-sitter parse, matching
 /// the `analysis.parse_timeout_secs` default. See [`parse_budget`].
 pub const DEFAULT_PARSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Fixed part of the per-file parse budget (see [`parse_budget`]): what a
 /// file of a few bytes gets. Parsing a small file takes well under a
-/// millisecond even unoptimized; the rest is headroom for a loaded machine.
+/// millisecond even unoptimized; the rest is headroom for a slow machine.
 pub const PARSE_BUDGET_BASE: Duration = Duration::from_millis(500);
 
 /// Per-KiB part of the per-file parse budget (see [`parse_budget`]). Real
@@ -264,14 +267,16 @@ pub const PARSE_BUDGET_BASE: Duration = Duration::from_millis(500);
 /// faster optimized, so this leaves a margin of over 15x.
 pub const PARSE_BUDGET_PER_KIB: Duration = Duration::from_millis(20);
 
-/// Wall-clock budget for parsing a source of `source_len` bytes:
+/// Budget of processor time for parsing a source of `source_len` bytes:
 /// [`PARSE_BUDGET_BASE`] plus [`PARSE_BUDGET_PER_KIB`] per started KiB,
 /// capped at `cap` (`analysis.parse_timeout_secs`).
 ///
 /// The budget grows with the file because parse time does: a tiny file gets a
 /// tiny budget, so tree-sitter's error recovery cannot stall the indexer for
 /// the full cap on 100 bytes of garbage (#127), while a large real file still
-/// gets the time it needs.
+/// gets the time it needs. The time in which the parsing thread waits does
+/// not count: a machine that stalls must not lose files from the index
+/// (#227).
 pub fn parse_budget(source_len: usize, cap: Duration) -> Duration {
     let kib = u32::try_from(source_len.div_ceil(1024)).unwrap_or(u32::MAX);
     PARSE_BUDGET_BASE
@@ -603,8 +608,8 @@ impl SourceParser {
         })
     }
 
-    /// Set the cap on the wall-clock budget of each tree-sitter parse
-    /// (`None`: no limit; default [`DEFAULT_PARSE_TIMEOUT`]). Each parse gets
+    /// Set the cap on the processor time of each tree-sitter parse (`None`:
+    /// no limit; default [`DEFAULT_PARSE_TIMEOUT`]). Each parse gets
     /// [`parse_budget`] for its source size, at most `timeout`; a parse that
     /// runs over fails with [`ParseAbort::Timeout`].
     ///
@@ -634,10 +639,10 @@ impl SourceParser {
         };
         let budget = parse_budget(source.len(), cap);
         let bytes = source.as_bytes();
-        let start = Instant::now();
+        let timer = ThreadTimer::start();
         let mut timed_out = false;
         let mut progress = |_: &ParseState| {
-            if start.elapsed() > budget {
+            if timer.exceeds(budget) {
                 timed_out = true;
                 ControlFlow::Break(())
             } else {
