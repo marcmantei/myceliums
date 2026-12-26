@@ -96,12 +96,12 @@ pub fn export_mermaid_with_communities(
         out.push_str(&format!("  {}[\"{}\"]\n", id, name));
     }
 
-    // Emit edges (only CALLS and IMPORTS)
+    // Emit edges (only CALLS, LEADS_TO and IMPORTS)
     let valid_uids: BTreeSet<&str> = symbols.iter().map(|s| s.uid.as_str()).collect();
     for rel in relationships {
         if !matches!(
             rel.kind,
-            RelationshipKind::Calls | RelationshipKind::Imports
+            RelationshipKind::Calls | RelationshipKind::LeadsTo | RelationshipKind::Imports
         ) {
             continue;
         }
@@ -127,11 +127,11 @@ fn export_flowchart(symbols: &[CodeSymbol], relationships: &[Relationship]) -> S
         .map(|s| (s.uid.as_str(), s.name.as_str()))
         .collect();
 
-    // Collect all UIDs that participate in CALLS edges
+    // Collect all UIDs that participate in CALLS and LEADS_TO edges
     let mut referenced_uids: BTreeSet<&str> = BTreeSet::new();
     let calls: Vec<&Relationship> = relationships
         .iter()
-        .filter(|r| r.kind == RelationshipKind::Calls)
+        .filter(|r| crate::navigation::FLOW.contains(&r.kind))
         .filter(|r| {
             uid_to_name.contains_key(r.source_uid.as_str())
                 && uid_to_name.contains_key(r.target_uid.as_str())
@@ -252,12 +252,12 @@ fn export_graph(symbols: &[CodeSymbol], relationships: &[Relationship]) -> Strin
         out.push_str(&format!("  {}[\"{}\"]\n", id, name));
     }
 
-    // Emit edges (CALLS and IMPORTS only)
+    // Emit edges (CALLS, LEADS_TO and IMPORTS only)
     let valid_uids: BTreeSet<&str> = symbols.iter().map(|s| s.uid.as_str()).collect();
     for rel in relationships {
         if !matches!(
             rel.kind,
-            RelationshipKind::Calls | RelationshipKind::Imports
+            RelationshipKind::Calls | RelationshipKind::LeadsTo | RelationshipKind::Imports
         ) {
             continue;
         }

@@ -201,6 +201,16 @@ calls do not dispatch. `impact_of_change`, `trace_flow` and `find_dead_code`
 follow dispatch too; `explain_symbol` lists what a method overrides and its
 implementations. See [dispatch](../guides/call-resolution-limitations.md#dispatch-190).
 
+**Uses without a call (#220).** A function handed over as a value, a component
+in JSX, a decorator, and code outside every function (a script, a test block)
+lead to a definition without a call. The analysis records them as LEADS_TO
+edges, and the walks follow them like calls. Such a hit is marked
+`(value, line 8)`, `(component, …)`, `(decorator, …)` or `(top-level, …)`;
+with `detail: "full"` the word is its `resolved` and the line its `used_line`.
+Code outside every definition is listed as its file, with the kind `File` and
+the line of the use. See
+[uses without a call](../guides/call-resolution-limitations.md#uses-without-a-call-220).
+
 **Untrusted content.** Indexed text — source code, documents, email, code
 comments, Cypher rows, and search result tables (whose names and signatures
 can be email subjects or Markdown headings) — is framed as data:
@@ -402,7 +412,8 @@ by an end-to-end test).
 
 What does this function or method call? Same parameters and shape as
 `find_callers` (`N callees of <name>`; with `detail: "full"`,
-`CalleesOutput` with list `callees`), following CALLS edges forwards. Its
+`CalleesOutput` with list `callees`), following CALLS and LEADS_TO edges
+forwards. Its
 `Incomplete` block names the calls the walked symbols make that got no CALLS
 edge though they may reach project code (through a variable or callback,
 more than two candidates, a name not bound in scope), each with file and
@@ -543,9 +554,10 @@ and what does not:
 ### `find_dead_code`
 
 Which functions and methods are never called? Lists the functions and methods
-with no incoming CALLS edge that implement no called method (dispatch, #190).
-A candidate list, not proof: entry points, callbacks, implementations of
-library interfaces and calls the resolver missed look unused too. Structured result (`DeadCodeOutput`).
+that nothing calls or uses without a call (#220) and that implement no called
+method (dispatch, #190). A candidate list, not proof: entry points,
+implementations of library interfaces and calls the resolver missed look
+unused too. Structured result (`DeadCodeOutput`).
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|

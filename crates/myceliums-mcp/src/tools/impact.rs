@@ -2,6 +2,7 @@
 //! review context, review questions; the deprecated graph-diff aliases.
 
 use super::prelude::*;
+use myceliums_core::navigation::lead_of;
 
 /// The diff to analyze: the caller's, or `git diff HEAD` in the repo.
 fn diff_or_git(diff: Option<String>, repo_id: &str) -> Result<String, ToolError> {
@@ -127,14 +128,13 @@ impl MyceliumsMcp {
             symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
         let labels = crate::repo::CallLabels::new(&symbols);
 
-        // Build caller/callee maps (with the CALLS edge, for its resolution)
-        use myceliums_storage::RelationshipKind;
+        // Build caller/callee maps (with the edge, for its mark)
         let mut callers_of: HashMap<&str, Vec<(&str, &myceliums_storage::Relationship)>> =
             HashMap::new();
         let mut callees_of: HashMap<&str, Vec<(&str, &myceliums_storage::Relationship)>> =
             HashMap::new();
         for rel in &relationships {
-            if rel.kind == RelationshipKind::Calls {
+            if myceliums_core::navigation::FLOW.contains(&rel.kind) {
                 callers_of
                     .entry(rel.target_uid.as_str())
                     .or_default()
@@ -157,7 +157,7 @@ impl MyceliumsMcp {
                 start_line: sym.start_line,
                 kind: sym.kind.to_string(),
                 source,
-                resolved: None,
+                mark: String::new(),
             }
         };
 
@@ -200,8 +200,21 @@ impl MyceliumsMcp {
                         };
                         let label = labels.label(rel, target_name);
                         let mut e = entry(sym, None);
-                        e.resolved = crate::repo::CallLabels::is_heuristic(label).then_some(label);
+                        e.mark = navigation::edge_mark(rel, None, Some(label));
                         entries.push(e);
+                    } else if let Some((lead, file)) = lead_of(rel)
+                        .filter(|_| !target_is_neighbour)
+                        .and_then(|lead| Some((lead.clone(), lead.file?)))
+                    {
+                        // Code outside every definition: a test block (#220).
+                        entries.push(format::ReviewSymbolEntry {
+                            signature: file.rsplit('/').next().unwrap_or(&file).to_string(),
+                            start_line: lead.line,
+                            kind: "File".to_string(),
+                            source: None,
+                            mark: format!(" ({})", lead.how.label()),
+                            file_path: file,
+                        });
                     }
                 }
             }
@@ -526,8 +539,7 @@ fn with_gaps(body: String, block: &str) -> String {
 /// dependents short of the depth limit (their callers are what it lists).
 fn impact_gaps<'a>(
     roots: &[&'a myceliums_storage::CodeSymbol],
-    hits: &[navigation::Hit<'a>],
-    cut: navigation::DepthCut<'a>,
+    found: &navigation::Walked<'a>,
     depth: u32,
     stats: Option<&myceliums_core::CallResolutionStats>,
     repo_id: &str,
@@ -535,7 +547,7 @@ fn impact_gaps<'a>(
 ) -> String {
     let mut gaps = crate::incomplete::Gaps::default();
     let mut next = Vec::new();
-    gaps.depth_cut(depth, cut);
+    gaps.depth_cut(depth, found.cut.clone());
     if gaps.depth.is_some() {
         next.push(if depth < 10 {
             format!("{again}depth={})", depth + 1)
@@ -543,10 +555,13 @@ fn impact_gaps<'a>(
             format!("impact_of_change on the symbols at depth {depth}")
         });
     }
-    let walked = roots
-        .iter()
-        .copied()
-        .chain(hits.iter().filter(|h| h.depth < depth).map(|h| h.symbol));
+    let walked = roots.iter().copied().chain(
+        found
+            .hits
+            .iter()
+            .filter(|h| h.depth < depth)
+            .map(|h| h.symbol),
+    );
     gaps.unlinked_into(stats, walked);
     if gaps.needs_full_analysis() {
         next.push(super::graph::full_analysis(repo_id));
@@ -638,10 +653,9 @@ impl MyceliumsMcp {
                             })
                         })
                         .collect();
-                    let (hits, cut) =
-                        navigation::dependents_bounded(&symbols, &relationships, &roots, depth);
+                    let found = navigation::dependents(&symbols, &relationships, &roots, depth);
                     let block =
-                        impact_gaps(&roots, &hits, cut, depth, stats.as_ref(), &repo_id, &again);
+                        impact_gaps(&roots, &found, depth, stats.as_ref(), &repo_id, &again);
                     let docs = crate::docs::section(
                         &graph.store(),
                         &symbols,
@@ -656,8 +670,8 @@ impl MyceliumsMcp {
                 return self.graph_text(&graph, body).await;
             }
         };
-        let (hits, cut) = navigation::dependents_bounded(&symbols, &relationships, &roots, depth);
-        let block = impact_gaps(&roots, &hits, cut, depth, stats.as_ref(), &repo_id, &again);
+        let found = navigation::dependents(&symbols, &relationships, &roots, depth);
+        let block = impact_gaps(&roots, &found, depth, stats.as_ref(), &repo_id, &again);
         // The docs that name what changes (#180).
         let docs_label = match (roots.first(), &params_file) {
             (Some(first), Some(_)) => first.file_path.as_str(),
@@ -677,7 +691,7 @@ impl MyceliumsMcp {
         )
         .await;
         let body = with_gaps(
-            format::format_dependents(&subject, &hits, depth, page),
+            format::format_dependents(&subject, &found, depth, page),
             &block,
         ) + &docs;
         self.graph_text(&graph, body).await

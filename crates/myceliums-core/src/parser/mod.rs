@@ -33,6 +33,8 @@ mod elixir;
 mod go;
 mod jvm;
 mod lua;
+mod name_uses;
+pub use name_uses::NameUse;
 mod php;
 mod python;
 mod ruby;
@@ -309,7 +311,7 @@ const INLINE_TREE_DEPTH: usize = 64;
 /// [`INLINE_TREE_DEPTH`]). The worst language, Linux x86_64 and macOS
 /// aarch64:
 ///
-/// - unoptimized: ~11.9 KiB (C++ nested calls), so 32 KiB leaves 2.8x;
+/// - unoptimized: ~13 KiB (C++ nested calls), so 32 KiB leaves 2.5x;
 /// - optimized: ~1 KiB (966 B, TypeScript/JavaScript nested calls), so 8 KiB
 ///   leaves 8x — more than the 2x the probe enforces, because the probe's
 ///   five input shapes cannot cover every recursion path real code takes.
@@ -451,8 +453,8 @@ pub struct CallReference {
     /// Number of arguments, where the extractor counts them (selects among
     /// overloads).
     pub arg_count: Option<u32>,
-    /// Where the called name starts, in the languages that have SCIP
-    /// indexers ([`crate::scip`]).
+    /// Where the called name starts: how a SCIP index knows the call
+    /// ([`crate::scip`]).
     pub name_at: Option<NamePosition>,
 }
 
@@ -525,6 +527,9 @@ pub struct DeclaredTypes {
     pub elsewhere: bool,
 }
 
+/// The caller of a call that is in no function, while a file is read.
+const OUTSIDE: Option<&str> = Some("");
+
 /// The whole file, as a [`TypeBinding::scope`].
 pub const FILE_SCOPE: (u32, u32) = (0, u32::MAX);
 
@@ -587,6 +592,8 @@ pub struct ParseResult {
     pub symbols: Vec<ParsedSymbol>,
     /// Call references found in the file.
     pub calls: Vec<CallReference>,
+    /// Names the code uses without calling them from a function (#220).
+    pub name_uses: Vec<NameUse>,
     /// Import statements found in the file.
     pub imports: Vec<ImportInfo>,
     /// Rationale comments found in the file.
@@ -752,6 +759,7 @@ impl SourceParser {
             imports,
             rationales,
             aliases: vec![],
+            name_uses: vec![],
             bindings: vec![],
             declared: vec![],
         }
@@ -818,107 +826,107 @@ impl SourceParser {
             | SourceLanguage::Vue
             | SourceLanguage::Svelte => {
                 self.extract_ts_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_ts_calls(root, source_bytes, &mut calls, None);
+                self.extract_ts_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_ts_imports(root, source_bytes, &mut imports);
                 self.extract_ts_aliases(root, source_bytes, &mut aliases);
                 self.extract_ts_bindings(root, source_bytes, &mut bindings, None, None);
             }
             SourceLanguage::Python => {
                 self.extract_py_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_py_calls(root, source_bytes, &mut calls, None);
+                self.extract_py_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_py_imports(root, source_bytes, &mut imports);
                 self.extract_py_aliases(root, source_bytes, &mut aliases);
                 self.extract_py_bindings(root, source_bytes, &mut bindings, None, None);
             }
             SourceLanguage::Go => {
                 self.extract_go_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_go_calls(root, source_bytes, &mut calls, None);
+                self.extract_go_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_go_imports(root, source_bytes, &mut imports);
                 self.extract_go_bindings(root, source_bytes, &mut bindings, None);
                 self.extract_go_declared_types(root, source_bytes, &mut declared);
             }
             SourceLanguage::Rust => {
                 self.extract_rust_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_rust_calls(root, source_bytes, &mut calls, None);
+                self.extract_rust_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_rust_imports(root, source_bytes, &mut imports);
                 self.extract_rust_bindings(root, source_bytes, &mut bindings, None);
                 self.extract_rust_trait_impls(root, source_bytes, &mut declared);
             }
             SourceLanguage::Java => {
                 self.extract_java_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_java_calls(root, source_bytes, &mut calls, None);
+                self.extract_java_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_java_imports(root, source_bytes, &mut imports);
                 self.extract_java_bindings(root, source_bytes, &mut bindings, None, None);
                 self.extract_java_declared_types(root, source_bytes, &mut declared);
             }
             SourceLanguage::CSharp => {
                 self.extract_csharp_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_csharp_calls(root, source_bytes, &mut calls, None);
+                self.extract_csharp_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_csharp_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::C => {
                 self.extract_c_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_c_calls(root, source_bytes, &mut calls, None);
+                self.extract_c_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_c_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Cpp => {
                 self.extract_cpp_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_cpp_calls(root, source_bytes, &mut calls, None);
+                self.extract_cpp_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_cpp_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Ruby => {
                 self.extract_ruby_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_ruby_calls(root, source_bytes, &mut calls, None);
+                self.extract_ruby_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_ruby_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Kotlin => {
                 self.extract_kotlin_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_kotlin_calls(root, source_bytes, &mut calls, None);
+                self.extract_kotlin_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_kotlin_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Swift => {
                 self.extract_swift_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_swift_calls(root, source_bytes, &mut calls, None);
+                self.extract_swift_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_swift_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Php => {
                 self.extract_php_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_php_calls(root, source_bytes, &mut calls, None);
+                self.extract_php_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_php_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Lua => {
                 self.extract_lua_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_lua_calls(root, source_bytes, &mut calls, None);
+                self.extract_lua_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_lua_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Zig => {
                 self.extract_zig_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_zig_calls(root, source_bytes, &mut calls, None);
+                self.extract_zig_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_zig_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::PowerShell => {
                 self.extract_powershell_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_powershell_calls(root, source_bytes, &mut calls, None);
+                self.extract_powershell_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_powershell_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Elixir => {
                 self.extract_elixir_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_elixir_calls(root, source_bytes, &mut calls, None);
+                self.extract_elixir_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_elixir_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Scala => {
                 self.extract_scala_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_scala_calls(root, source_bytes, &mut calls, None);
+                self.extract_scala_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_scala_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::ObjectiveC => {
                 self.extract_objc_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_objc_calls(root, source_bytes, &mut calls, None);
+                self.extract_objc_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_objc_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Dart => {
                 self.extract_dart_symbols(root, source_bytes, &mut symbols, None);
-                self.extract_dart_calls(root, source_bytes, &mut calls, None);
+                self.extract_dart_calls(root, source_bytes, &mut calls, OUTSIDE);
                 self.extract_dart_imports(root, source_bytes, &mut imports);
             }
             SourceLanguage::Markdown
@@ -940,10 +948,15 @@ impl SourceParser {
 
         // Extract rationale comments from the AST (language-agnostic)
         let rationales = Self::extract_rationales(root, source_bytes);
+        let (calls, outside) = calls
+            .into_iter()
+            .partition(|call: &CallReference| Some(call.caller_name.as_str()) != OUTSIDE);
+        let name_uses = self.extract_name_uses(root, source_bytes, &bindings, outside);
 
         ParseResult {
             symbols,
             calls,
+            name_uses,
             imports,
             rationales,
             aliases,

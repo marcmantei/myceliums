@@ -805,7 +805,7 @@
               "type": "string"
             },
             "resolved": {
-              "description": "How the CALLS edge reaching this symbol was resolved:\nexact | import | name-match | ambiguous | dispatch.",
+              "description": "How the CALLS edge reaching this symbol was resolved:\nexact | import | name-match | ambiguous | dispatch; or how it is used\nwithout a call: value | component | decorator | top-level.",
               "type": "string"
             },
             "signature": {
@@ -819,6 +819,15 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "used_line": {
+              "description": "The line of a use without a call.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "via": {
               "description": "For depth > 1: the name of the symbol one step closer to the one\nasked about.",
@@ -1000,7 +1009,7 @@
               "type": "string"
             },
             "resolved": {
-              "description": "How the CALLS edge reaching this symbol was resolved:\nexact | import | name-match | ambiguous | dispatch.",
+              "description": "How the CALLS edge reaching this symbol was resolved:\nexact | import | name-match | ambiguous | dispatch; or how it is used\nwithout a call: value | component | decorator | top-level.",
               "type": "string"
             },
             "signature": {
@@ -1014,6 +1023,15 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "used_line": {
+              "description": "The line of a use without a call.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "via": {
               "description": "For depth > 1: the name of the symbol one step closer to the one\nasked about.",

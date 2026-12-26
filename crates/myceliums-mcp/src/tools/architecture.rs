@@ -878,12 +878,11 @@ impl MyceliumsMcp {
             None => PathScope::All,
         };
 
-        use myceliums_storage::RelationshipKind;
-
-        // Pre-build set of UIDs that are call targets — O(R) instead of O(S*R)
+        // Pre-build set of UIDs that are called or used without a call (#220)
+        // — O(R) instead of O(S*R)
         let mut called_uids: std::collections::HashSet<&str> = relationships
             .iter()
-            .filter(|r| r.kind == RelationshipKind::Calls)
+            .filter(|r| myceliums_core::navigation::FLOW.contains(&r.kind))
             .map(|r| r.target_uid.as_str())
             .collect();
         // An implementation of a called interface or base method is called

@@ -280,7 +280,7 @@ impl CallResolver {
 
     /// Families whose extractor reports parameters and locals: a name
     /// bound nowhere is a global or a built-in.
-    fn binds_names(&self, family: &str) -> bool {
+    pub(super) fn binds_names(&self, family: &str) -> bool {
         matches!(family, "python" | "js" | "go" | "rs" | "jvm")
     }
 

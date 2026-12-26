@@ -5,6 +5,7 @@
 //! affected symbols up to a configurable depth.
 
 use crate::error::Result;
+use crate::navigation;
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -236,24 +237,30 @@ pub fn detect_impact(
             .push(sym);
     }
 
-    // Build adjacency from CALLS + IMPORTS relationships (both directions)
+    // Build adjacency from CALLS, LEADS_TO and IMPORTS relationships (both
+    // directions), each neighbour with the word for what it is
     let uid_to_symbol: HashMap<&str, &CodeSymbol> =
         symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
 
-    let mut callers_of: HashMap<&str, Vec<&str>> = HashMap::new(); // target -> sources (callers + importers)
-    let mut callees_of: HashMap<&str, Vec<&str>> = HashMap::new(); // source -> targets (callees + imported)
+    type Neighbours<'a> = HashMap<&'a str, Vec<(&'a str, &'static str)>>;
+    let mut callers_of: Neighbours = HashMap::new(); // target -> sources (callers + importers)
+    let mut callees_of: Neighbours = HashMap::new(); // source -> targets (callees + imported)
 
     for rel in relationships {
-        if rel.kind == RelationshipKind::Calls || rel.kind == RelationshipKind::Imports {
-            callers_of
-                .entry(rel.target_uid.as_str())
-                .or_default()
-                .push(rel.source_uid.as_str());
-            callees_of
-                .entry(rel.source_uid.as_str())
-                .or_default()
-                .push(rel.target_uid.as_str());
-        }
+        let (caller, callee) = match rel.kind {
+            RelationshipKind::Calls | RelationshipKind::Imports => ("caller", "callee"),
+            // Without a call (#220).
+            RelationshipKind::LeadsTo => ("user", "used"),
+            _ => continue,
+        };
+        callers_of
+            .entry(rel.target_uid.as_str())
+            .or_default()
+            .push((rel.source_uid.as_str(), caller));
+        callees_of
+            .entry(rel.source_uid.as_str())
+            .or_default()
+            .push((rel.target_uid.as_str(), callee));
     }
 
     // Callers through dynamic dispatch (#190): an implementation's callers
@@ -322,11 +329,9 @@ pub fn detect_impact(
     // Seed the queue with direct neighbors of changed symbols
     for uid in &directly_changed_uids {
         // Callers of this symbol (upstream impact)
-        if let Some(callers) = callers_of.get(uid.as_str()) {
-            for caller_uid in callers {
-                if !visited.contains(*caller_uid) {
-                    queue.push_back((caller_uid.to_string(), 1, "caller"));
-                }
+        for (caller_uid, label) in callers_of.get(uid.as_str()).into_iter().flatten() {
+            if !visited.contains(*caller_uid) {
+                queue.push_back((caller_uid.to_string(), 1, label));
             }
         }
         for caller_uid in dispatch_callers_of.get(uid.as_str()).into_iter().flatten() {
@@ -335,11 +340,9 @@ pub fn detect_impact(
             }
         }
         // Callees of this symbol (downstream impact)
-        if let Some(callees) = callees_of.get(uid.as_str()) {
-            for callee_uid in callees {
-                if !visited.contains(*callee_uid) {
-                    queue.push_back((callee_uid.to_string(), 1, "callee"));
-                }
+        for (callee_uid, label) in callees_of.get(uid.as_str()).into_iter().flatten() {
+            if !visited.contains(*callee_uid) {
+                queue.push_back((callee_uid.to_string(), 1, label));
             }
         }
     }
@@ -363,11 +366,9 @@ pub fn detect_impact(
 
             // Continue traversal if within depth
             if dist < depth {
-                if let Some(callers) = callers_of.get(uid.as_str()) {
-                    for caller_uid in callers {
-                        if !visited.contains(*caller_uid) {
-                            queue.push_back((caller_uid.to_string(), dist + 1, "caller"));
-                        }
+                for (caller_uid, label) in callers_of.get(uid.as_str()).into_iter().flatten() {
+                    if !visited.contains(*caller_uid) {
+                        queue.push_back((caller_uid.to_string(), dist + 1, label));
                     }
                 }
                 for caller_uid in dispatch_callers_of.get(uid.as_str()).into_iter().flatten() {
@@ -375,15 +376,32 @@ pub fn detect_impact(
                         queue.push_back((caller_uid.to_string(), dist + 1, "dispatch caller"));
                     }
                 }
-                if let Some(callees) = callees_of.get(uid.as_str()) {
-                    for callee_uid in callees {
-                        if !visited.contains(*callee_uid) {
-                            queue.push_back((callee_uid.to_string(), dist + 1, "callee"));
-                        }
+                for (callee_uid, label) in callees_of.get(uid.as_str()).into_iter().flatten() {
+                    if !visited.contains(*callee_uid) {
+                        queue.push_back((callee_uid.to_string(), dist + 1, label));
                     }
                 }
             }
         }
+    }
+
+    // The files whose code outside every definition (a script, a test block)
+    // uses a changed symbol or what depends on one (#220).
+    let changed: Vec<&CodeSymbol> = directly_changed_uids
+        .iter()
+        .filter_map(|uid| uid_to_symbol.get(uid.as_str()).copied())
+        .collect();
+    for used in navigation::dependents_bounded(symbols, relationships, &changed, depth).files {
+        let file = used.to_hit().symbol;
+        affected_files.insert(file.file.clone());
+        indirectly_affected.push(AffectedSymbol {
+            name: file.name,
+            qualified_name: file.qualified_name,
+            kind: file.kind,
+            file_path: file.file,
+            distance: used.depth,
+            relationship: "user".to_string(),
+        });
     }
 
     info!(
@@ -469,6 +487,44 @@ mod tests {
             repo_id: "test".to_string(),
             metadata: String::new(),
         }
+    }
+
+    /// #220: what hands the changed function over, and the test file that
+    /// uses it outside every function.
+    #[test]
+    fn uses_without_a_call_are_affected() {
+        let symbols = vec![
+            make_symbol("save", "save", "src/a.ts", 1, 5),
+            make_symbol("wire", "wire", "src/b.ts", 1, 5),
+        ];
+        let lead = |source: &str, metadata: &str| Relationship {
+            kind: RelationshipKind::LeadsTo,
+            metadata: metadata.to_string(),
+            ..make_call_rel(source, "save")
+        };
+        let relationships = vec![
+            lead("wire", r#"{"how":"value","line":3}"#),
+            lead(
+                "a test file",
+                r#"{"how":"top-level","line":7,"file":"src/a.test.ts"}"#,
+            ),
+        ];
+        let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n\
+                    @@ -2,1 +2,1 @@\n-  old\n+  new\n";
+        let report = detect_impact(diff, &symbols, &relationships, 1);
+        let affected: Vec<_> = report
+            .indirectly_affected
+            .iter()
+            .map(|a| (a.name.as_str(), a.kind.as_str(), a.relationship.as_str()))
+            .collect();
+        assert_eq!(
+            affected,
+            [("wire", "Function", "user"), ("a.test.ts", "File", "user")]
+        );
+        assert_eq!(
+            report.affected_files,
+            ["src/a.test.ts", "src/a.ts", "src/b.ts"]
+        );
     }
 
     #[test]

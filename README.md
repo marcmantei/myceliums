@@ -345,7 +345,7 @@ named after the questions agents ask, marked to load up front in Claude Code
 | `search_code` | Where is X implemented / which function does Y? (keyword, semantic or hybrid; `auto` picks) |
 | `explore_code` | How does X work? (the source of all functions involved and the calls between them, in one answer) |
 | `explain_symbol` | Show X with its source, signature, callers and callees |
-| `find_callers` | What calls X? (`depth` for callers of callers) |
+| `find_callers` | What calls X, or runs it without a call: as a callback, a component, from a test block? (`depth` for callers of callers) |
 | `find_callees` | What does X call? |
 | `impact_of_change` | What breaks if I change this symbol, this file, or my uncommitted diff? |
 | `trace_flow` | How does control get from A to B? (call chains) |

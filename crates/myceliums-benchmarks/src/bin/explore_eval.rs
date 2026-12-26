@@ -204,6 +204,7 @@ async fn main() -> Result<()> {
         let root = verify_checkout(&checkouts, pin)?;
         let mut extraction = extract(&root).await?;
         let mut relationships = std::mem::take(&mut extraction.calls);
+        relationships.append(&mut extraction.leads);
         relationships.append(&mut extraction.overrides);
         relationships.append(&mut extraction.mentions);
         let symbols = &extraction.symbols;

@@ -18,6 +18,7 @@ use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, SymbolKind};
 use serde::Serialize;
 
 use crate::dispatch::{Dispatch, DispatchCut, DispatchIndex, Override, MAX_LISTED_IMPLEMENTATIONS};
+use crate::leads_to::Lead;
 use crate::search::KeywordRanking;
 
 /// Approximate token count of `text`: one token per four characters.
@@ -298,7 +299,25 @@ pub struct SymbolRef {
     pub line: u32,
 }
 
+/// The kind of a [`SymbolRef`] that names a file and a line in it.
+pub const FILE_KIND: &str = "File";
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 impl SymbolRef {
+    /// A line of `path` that is in no definition (#220).
+    pub fn of_file(path: &str, line: u32) -> Self {
+        SymbolRef {
+            name: file_name(path).to_string(),
+            qualified_name: path.to_string(),
+            kind: FILE_KIND.to_string(),
+            file: path.to_string(),
+            line,
+        }
+    }
+
     /// Builds a reference from a stored symbol.
     pub fn of(symbol: &CodeSymbol) -> Self {
         Self {
@@ -332,9 +351,17 @@ pub struct GraphHit {
     /// `dispatch via Base.m, confidence 0.8`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<String>,
+    /// Set when no call leads there but another use (#220): `value, line 12`
+    /// ([`Lead::describe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
 }
 
-/// Which way to follow `Calls` edges.
+/// The edges that lead from one symbol to the next at run time: calls, and
+/// uses without a call (#220).
+pub const FLOW: [RelationshipKind; 2] = [RelationshipKind::Calls, RelationshipKind::LeadsTo];
+
+/// Which way to follow the edges of [`FLOW`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallDirection {
     /// Follow edges backwards: who calls the start symbol.
@@ -364,6 +391,11 @@ pub struct Reached<'a> {
 }
 
 impl Reached<'_> {
+    /// How the edge that reached the symbol leads on, when it is no call.
+    pub fn lead(&self) -> Option<Lead> {
+        lead_of(self.edge)
+    }
+
     /// The owned [`GraphHit`] for this hit.
     pub fn to_hit(&self) -> GraphHit {
         GraphHit {
@@ -371,6 +403,47 @@ impl Reached<'_> {
             depth: self.depth,
             via: self.via.map(|v| v.name.clone()),
             dispatch: self.dispatch.as_ref().map(Dispatch::describe),
+            how: self.lead().map(|lead| lead.describe()),
+        }
+    }
+}
+
+/// How `edge` leads on, when it is no call.
+pub fn lead_of(edge: &Relationship) -> Option<Lead> {
+    (edge.kind == RelationshipKind::LeadsTo)
+        .then(|| Lead::from_metadata(&edge.metadata))
+        .flatten()
+}
+
+/// A file whose code outside every definition uses a symbol of a walk
+/// backwards (#220): a script, a test block. Files have no users, so a walk
+/// ends there.
+#[derive(Debug, Clone)]
+pub struct FileUse<'a> {
+    /// Repository-relative path.
+    pub file: String,
+    /// How it uses the symbol, and the first line that does.
+    pub lead: Lead,
+    /// Number of edges from the nearest start symbol (1 = direct).
+    pub depth: u32,
+    /// For depth > 1: the symbol it uses.
+    pub via: Option<&'a CodeSymbol>,
+}
+
+impl FileUse<'_> {
+    /// The name of the file, without its directory.
+    pub fn name(&self) -> &str {
+        file_name(&self.file)
+    }
+
+    /// The owned [`GraphHit`] for this use: the file at that line.
+    pub fn to_hit(&self) -> GraphHit {
+        GraphHit {
+            symbol: SymbolRef::of_file(&self.file, self.lead.line),
+            depth: self.depth,
+            via: self.via.map(|v| v.name.clone()),
+            dispatch: None,
+            how: Some(self.lead.describe()),
         }
     }
 }
@@ -399,6 +472,9 @@ impl DepthCut<'_> {
 pub struct Walk<'a> {
     /// The symbols reached, ordered by depth, then file and line.
     pub hits: Vec<Reached<'a>>,
+    /// Walks backwards: the files that use a symbol of the walk outside every
+    /// definition, each once, in the same order.
+    pub files: Vec<FileUse<'a>>,
     /// What lies past the depth limit.
     pub cut: DepthCut<'a>,
     /// Calls whose implementations the walk listed only in part
@@ -406,12 +482,28 @@ pub struct Walk<'a> {
     pub dispatch_cut: Vec<DispatchCut<'a>>,
 }
 
+impl Walk<'_> {
+    /// The symbols and files reached, ordered by depth, then file and line.
+    pub fn to_hits(&self) -> Vec<GraphHit> {
+        let mut hits: Vec<GraphHit> = self
+            .hits
+            .iter()
+            .map(Reached::to_hit)
+            .chain(self.files.iter().map(FileUse::to_hit))
+            .collect();
+        hits.sort_by(|a, b| {
+            let place = |h: &GraphHit| (h.depth, h.symbol.file.clone(), h.symbol.line);
+            place(a).cmp(&place(b))
+        });
+        hits
+    }
+}
+
 /// The [`DepthCut`] of a walk whose symbols at `max_depth` are `last`, over
 /// the neighbours `next` gives, given every uid it saw.
 fn depth_cut<'a, 'n>(
     last: impl Iterator<Item = &'a CodeSymbol>,
     next: impl Fn(&str) -> Vec<&'n str>,
-    by_uid: &HashMap<&str, &'a CodeSymbol>,
     seen: &HashSet<&str>,
 ) -> DepthCut<'a> {
     let mut beyond: HashSet<&str> = HashSet::new();
@@ -419,7 +511,7 @@ fn depth_cut<'a, 'n>(
     for symbol in last {
         let mut cut = false;
         for n in next(symbol.uid.as_str()) {
-            if !seen.contains(n) && by_uid.contains_key(n) {
+            if !seen.contains(n) {
                 beyond.insert(n);
                 cut = true;
             }
@@ -537,6 +629,7 @@ fn walk<'a>(
     let mut seen: HashSet<&str> = starts.iter().map(|s| s.uid.as_str()).collect();
     let mut queue: VecDeque<(&str, u32)> = starts.iter().map(|s| (s.uid.as_str(), 0)).collect();
     let mut hits = Vec::new();
+    let mut files = Vec::new();
     let mut cut_calls: Vec<(&str, usize)> = Vec::new();
     while let Some((uid, depth)) = queue.pop_front() {
         if depth >= max_depth {
@@ -554,15 +647,24 @@ fn walk<'a>(
             if !seen.insert(n) {
                 continue;
             }
-            // Edges into nodes that are not symbols (files, unresolved
-            // targets) are not navigable and are not walked through either.
-            let Some(sym) = by_uid.get(n) else {
-                continue;
-            };
             let via = if depth > 0 {
                 by_uid.get(uid).copied()
             } else {
                 None
+            };
+            // Edges into nodes that are not symbols (files, unresolved
+            // targets) are not navigable and are not walked through either.
+            let Some(sym) = by_uid.get(n) else {
+                let lead = lead_of(edge).filter(|_| backwards);
+                if let Some((lead, file)) = lead.and_then(|l| Some((l.clone(), l.file?))) {
+                    files.push(FileUse {
+                        file,
+                        lead,
+                        depth: depth + 1,
+                        via,
+                    });
+                }
+                continue;
             };
             let dispatch = dispatched.and_then(|(base, ov)| {
                 Some(Dispatch {
@@ -588,6 +690,7 @@ fn walk<'a>(
             b.symbol.start_line,
         ))
     });
+    files.sort_by(|a, b| (a.depth, &a.file).cmp(&(b.depth, &b.file)));
     let last = hits
         .iter()
         .filter(|h| h.depth == max_depth)
@@ -595,12 +698,17 @@ fn walk<'a>(
     let cut = depth_cut(
         last,
         |uid| {
+            // What the walk would list: symbols and, backwards, files.
+            let is_listed = |n: &str, edge: &Relationship| {
+                by_uid.contains_key(n)
+                    || (backwards && lead_of(edge).is_some_and(|l| l.file.is_some()))
+            };
             neighbours_of(uid, &next, index.as_ref(), backwards, &by_uid, None)
                 .into_iter()
+                .filter(|(n, edge, _)| is_listed(n, edge))
                 .map(|(n, _, _)| n)
                 .collect()
         },
-        &by_uid,
         &seen,
     );
     let mut dispatch_cut: Vec<DispatchCut> = Vec::new();
@@ -622,12 +730,14 @@ fn walk<'a>(
     });
     Walk {
         hits,
+        files,
         cut,
         dispatch_cut,
     }
 }
 
-/// Callers or callees of `start` over `Calls` edges, up to `max_depth` hops.
+/// Callers or callees of `start` over the edges of [`FLOW`], up to `max_depth`
+/// hops, with the files among the callers.
 pub fn walk_calls(
     symbols: &[CodeSymbol],
     relationships: &[Relationship],
@@ -635,13 +745,11 @@ pub fn walk_calls(
     direction: CallDirection,
     max_depth: u32,
 ) -> Vec<GraphHit> {
-    walk_calls_reached(symbols, relationships, start, direction, max_depth)
-        .iter()
-        .map(Reached::to_hit)
-        .collect()
+    walk_calls_bounded(symbols, relationships, start, direction, max_depth).to_hits()
 }
 
-/// [`walk_calls`], by reference: each hit with its `via` symbol and edge.
+/// The symbols of [`walk_calls`], by reference: each with its `via` symbol
+/// and edge.
 pub fn walk_calls_reached<'a>(
     symbols: &'a [CodeSymbol],
     relationships: &'a [Relationship],
@@ -664,7 +772,7 @@ pub fn walk_calls_bounded<'a>(
         symbols,
         relationships,
         &[start],
-        &[RelationshipKind::Calls],
+        &FLOW,
         direction == CallDirection::Callers,
         max_depth,
     )
@@ -683,7 +791,7 @@ pub struct BlastRadius {
     pub files: Vec<String>,
 }
 
-/// Dependents of `roots` over incoming `Calls` and `Imports` edges (the same
+/// Dependents of `roots` over incoming edges of [`FLOW`] and `Imports` (the same
 /// edge kinds [`crate::impact::detect_impact`] treats as dependencies).
 pub fn blast_radius(
     symbols: &[CodeSymbol],
@@ -691,10 +799,7 @@ pub fn blast_radius(
     roots: &[&CodeSymbol],
     max_depth: u32,
 ) -> BlastRadius {
-    let dependents: Vec<GraphHit> = dependents_reached(symbols, relationships, roots, max_depth)
-        .iter()
-        .map(Reached::to_hit)
-        .collect();
+    let dependents = dependents_bounded(symbols, relationships, roots, max_depth).to_hits();
     let files: BTreeSet<String> = roots
         .iter()
         .map(|s| s.file_path.clone())
@@ -731,7 +836,11 @@ pub fn dependents_bounded<'a>(
         symbols,
         relationships,
         roots,
-        &[RelationshipKind::Calls, RelationshipKind::Imports],
+        &[
+            RelationshipKind::Calls,
+            RelationshipKind::LeadsTo,
+            RelationshipKind::Imports,
+        ],
         true,
         max_depth,
     )
@@ -800,7 +909,7 @@ type Distances<'a> = HashMap<&'a str, (u32, Option<(&'a str, &'a Relationship)>)
 /// dispatch that reached it, if any.
 type ChainEdge<'a> = (&'a str, &'a Relationship, Option<Dispatch<'a>>);
 
-/// Call chains from `from` to `to`, following `Calls` edges forwards, or
+/// Call chains from `from` to `to`, following the edges of [`FLOW`] forwards, or
 /// what the search reached when `to` is not reachable within `max_depth`
 /// calls. `extra` widens [`CallChains::on_chains`] to chains up to that many
 /// calls longer than the shortest (still at most `max_depth`).
@@ -818,10 +927,7 @@ pub fn call_chains<'a>(
     let index = DispatchIndex::new(relationships);
     let mut forward: HashMap<&str, Vec<ChainEdge>> = HashMap::new();
     let mut backward: HashMap<&str, Vec<&str>> = HashMap::new();
-    for rel in relationships
-        .iter()
-        .filter(|r| r.kind == RelationshipKind::Calls)
-    {
+    for rel in relationships.iter().filter(|r| FLOW.contains(&r.kind)) {
         let (s, t) = (rel.source_uid.as_str(), rel.target_uid.as_str());
         let (Some(_), Some(&base)) = (by_uid.get(s), by_uid.get(t)) else {
             continue;
@@ -902,7 +1008,6 @@ pub fn call_chains<'a>(
                     .map(|edges| edges.iter().map(|&(n, _, _)| n).collect())
                     .unwrap_or_default()
             },
-            &by_uid,
             &seen,
         );
         return Err(NoChain { reached, cut });
@@ -1378,6 +1483,84 @@ mod tests {
             repo_id: "r".to_string(),
             metadata: String::new(),
         }
+    }
+
+    fn lead(source: &str, target: &str, metadata: &str) -> Relationship {
+        Relationship {
+            metadata: metadata.to_string(),
+            ..rel(source, target, RelationshipKind::LeadsTo)
+        }
+    }
+
+    /// [`fixture`], where `run` and a test block use `a::parse` without
+    /// calling it (#220).
+    fn fixture_with_leads() -> (Vec<CodeSymbol>, Vec<Relationship>) {
+        let (s, mut r) = fixture();
+        r.push(lead("run", "pa", r#"{"how":"value","line":12}"#));
+        r.push(lead(
+            "a test file",
+            "pa",
+            r#"{"how":"top-level","line":3,"file":"tests/parse.rs"}"#,
+        ));
+        (s, r)
+    }
+
+    #[test]
+    fn walks_follow_uses_without_a_call() {
+        let (s, r) = fixture_with_leads();
+        let get = |uid: &str| s.iter().find(|s| s.uid == uid).unwrap();
+        let shown = |hits: Vec<GraphHit>| -> Vec<String> {
+            let shown = |h: GraphHit| {
+                let how = h.how.map(|how| format!(" ({how})")).unwrap_or_default();
+                format!("{} {}{how}", h.depth, h.symbol.location())
+            };
+            hits.into_iter().map(shown).collect()
+        };
+        let callers = |depth| shown(walk_calls(&s, &r, get("pa"), CallDirection::Callers, depth));
+        let direct = [
+            "1 src/main.rs:10 (value, line 12)",
+            "1 tests/parse.rs:3 (top-level, line 3)",
+        ];
+        assert_eq!(callers(1), direct);
+        assert_eq!(callers(2), [&direct[..], &["2 src/main.rs:1"]].concat());
+
+        let callees = shown(walk_calls(&s, &r, get("run"), CallDirection::Callees, 1));
+        assert!(
+            callees.contains(&"1 src/a.rs:5 (value, line 12)".to_string()),
+            "{callees:?}"
+        );
+
+        let radius = blast_radius(&s, &r, &[get("pa")], 2);
+        assert_eq!(radius.dependents.len(), 3);
+        assert!(radius.files.contains(&"tests/parse.rs".to_string()));
+
+        let chains = call_chains(&s, &r, get("main"), get("pa"), 3, 0).unwrap();
+        let names: Vec<&str> = chains
+            .shortest
+            .iter()
+            .map(|(s, _)| s.uid.as_str())
+            .collect();
+        assert_eq!(names, ["main", "run", "pa"]);
+    }
+
+    #[test]
+    fn a_file_past_the_depth_limit_is_not_listed() {
+        let (s, mut r) = fixture_with_leads();
+        r.push(calls("pa", "tok"));
+        let tok = s.iter().find(|s| s.uid == "tok").unwrap();
+        let files = |depth| {
+            let walk = walk_calls_bounded(&s, &r, tok, CallDirection::Callers, depth);
+            let file = |f: &FileUse| (f.file.clone(), f.depth, f.via.map(|v| v.uid.clone()));
+            walk.files.iter().map(file).collect::<Vec<_>>()
+        };
+        assert_eq!(files(1), []);
+        // The cut names `parse`, whose users are `run` and the test file.
+        let cut = walk_calls_bounded(&s, &r, tok, CallDirection::Callers, 1).cut;
+        assert!(cut.beyond >= 2, "{}", cut.beyond);
+        assert_eq!(
+            files(2),
+            [("tests/parse.rs".to_string(), 2, Some("pa".to_string()))]
+        );
     }
 
     /// main -> run -> parse_query -> tokenize; handler -> parse_query;

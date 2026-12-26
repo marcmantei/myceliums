@@ -47,8 +47,8 @@ async fn analyze_produces_exact_entity_counts() {
     assert_eq!(result.file_count, 4, "expected 4 indexed files");
     assert_eq!(result.symbol_count, 28, "expected 28 indexed symbols");
     assert_eq!(
-        result.relationship_count, 50,
-        "expected 50 indexed relationships"
+        result.relationship_count, 52,
+        "expected 52 indexed relationships"
     );
 }
 

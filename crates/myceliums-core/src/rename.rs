@@ -202,7 +202,7 @@ impl RenamePlan {
     }
 
     /// Rename edits for one already-resolved symbol: its definition plus the
-    /// callers and importers the graph links to it.
+    /// callers, other users (#220) and importers the graph links to it.
     pub fn for_symbol(
         symbols: &[CodeSymbol],
         relationships: &[Relationship],
@@ -232,7 +232,7 @@ impl RenamePlan {
         // Find callers and importers — only rename where the graph says the reference exists.
         let caller_uids: Vec<&str> = relationships
             .iter()
-            .filter(|r| r.kind == RelationshipKind::Calls && r.target_uid == target.uid)
+            .filter(|r| crate::navigation::FLOW.contains(&r.kind) && r.target_uid == target.uid)
             .map(|r| r.source_uid.as_str())
             .collect();
 

@@ -166,6 +166,7 @@ fn edge_type_display(kind: &str) -> String {
         "PART_OF_CONVERSATION" => "Part Of Conversation",
         "MENTIONS" => "Mentions",
         "OVERRIDES" => "Overrides",
+        "LEADS_TO" => "Leads To",
         _ => "Related",
     }
     .to_string()
@@ -514,7 +515,8 @@ pub(crate) async fn get_graph(
                 kind: kind_str.clone(),
                 edge_type_display: edge_type_display(&kind_str),
                 weight: match r.kind {
-                    myceliums_storage::RelationshipKind::Calls => 1.0,
+                    myceliums_storage::RelationshipKind::Calls
+                    | myceliums_storage::RelationshipKind::LeadsTo => 1.0,
                     myceliums_storage::RelationshipKind::StepInProcess => 2.0,
                     _ => 0.5,
                 },

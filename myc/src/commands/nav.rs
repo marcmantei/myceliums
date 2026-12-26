@@ -19,7 +19,7 @@ use myceliums_core::gaps::Gaps;
 use myceliums_core::navigation::{
     blast_radius, build_context_pack, build_context_pack_ranked, dependents_bounded, fit_to_budget,
     resolve_symbol, similar_names, symbols_in_file, walk_calls_bounded, CallDirection,
-    ContextOptions, GraphHit, Reached, SymbolMatch, SymbolRef,
+    ContextOptions, GraphHit, SymbolMatch, SymbolRef,
 };
 use myceliums_core::{Freshness, GraphTable};
 use myceliums_storage::{CodeSymbol, Relationship, RepoInfo, RepoRegistry, Store};
@@ -116,8 +116,8 @@ fn hit_line(h: &GraphHit, show_depth: bool) -> String {
     if let Some(via) = &h.via {
         line.push_str(&format!("  via {via}"));
     }
-    if let Some(dispatch) = &h.dispatch {
-        line.push_str(&format!("  ({dispatch})"));
+    if let Some(reached) = h.dispatch.as_ref().or(h.how.as_ref()) {
+        line.push_str(&format!("  ({reached})"));
     }
     line
 }
@@ -364,7 +364,7 @@ pub async fn cmd_calls(
         next.push(read);
     }
     let incomplete = Incomplete::new(&gaps, noun, next);
-    let hits: Vec<GraphHit> = walk.hits.iter().map(Reached::to_hit).collect();
+    let hits = walk.to_hits();
     let freshness = &graph.freshness;
     print!(
         "{}",
@@ -678,6 +678,7 @@ mod tests {
             depth,
             via: via.map(str::to_string),
             dispatch: None,
+            how: None,
         }
     }
 

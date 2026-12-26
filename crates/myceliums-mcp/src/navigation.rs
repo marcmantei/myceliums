@@ -12,13 +12,13 @@
 //!   suggests similar names when nothing matches, and falls back to symbols
 //!   that are not code definitions (documents, emails) which core does not
 //!   resolve;
-//! * every hit carries how its CALLS edge was resolved (#96), from the edge
-//!   core reports with it.
+//! * every hit carries how its CALLS edge was resolved (#96), or how a
+//!   LEADS_TO edge uses its target (#220), from the edge core reports with it.
 
 use crate::errors::ToolError;
 use crate::repo::{located_name, CallLabels};
 use myceliums_core::dispatch::{Dispatch, DispatchCut};
-use myceliums_core::navigation::{self as core_nav, Reached, Resolution};
+use myceliums_core::navigation::{self as core_nav, lead_of, FileUse, Reached, Resolution};
 pub(crate) use myceliums_core::navigation::{ChainStep, DepthCut, NoChain};
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
 
@@ -124,14 +124,16 @@ pub(crate) struct Hit<'a> {
     pub(crate) edge: &'a Relationship,
     /// For a CALLS edge: how its target was resolved (`exact`, `import`,
     /// `name-match`, `ambiguous`, or `dispatch` for a hit reached through
-    /// dynamic dispatch); `None` for other edge kinds.
+    /// dynamic dispatch); for a LEADS_TO edge how it uses its target
+    /// (`value`, `component`, …; #220); `None` for other edge kinds.
     pub(crate) resolved: Option<&'static str>,
     /// Set for a hit reached through dynamic dispatch (#190).
     pub(crate) dispatch: Option<Dispatch<'a>>,
 }
 
 impl Hit<'_> {
-    /// `name`, marked with the edge resolution when the edge is a guess.
+    /// `name`, marked when the edge is a guess or no call.
+    #[cfg(test)]
     pub(crate) fn marked_name(&self) -> String {
         format!("{}{}", self.symbol.name, self.mark())
     }
@@ -142,21 +144,79 @@ impl Hit<'_> {
         self.dispatch.as_ref().map(Dispatch::provenance)
     }
 
-    /// ` (dispatch via Base.m, confidence 0.8)` for a hit reached through
-    /// dispatch, ` (resolved: name-match)` for a name-based guess, else
-    /// nothing.
+    /// What a list says behind the name ([`edge_mark`]).
     pub(crate) fn mark(&self) -> String {
-        match (&self.dispatch, self.resolved) {
-            (Some(dispatch), _) => format!(" ({})", dispatch.describe()),
-            (None, Some(label)) if CallLabels::is_heuristic(label) => {
-                format!(" (resolved: {label})")
-            }
-            _ => String::new(),
-        }
+        edge_mark(self.edge, self.dispatch.as_ref(), self.resolved)
     }
 }
 
-/// Labels core's hits with the resolution of their CALLS edges.
+/// What a list says about the edge that reached a symbol:
+/// ` (dispatch via Base.m, confidence 0.8)` for dynamic dispatch,
+/// ` (value, line 30)` for a use without a call (#220),
+/// ` (resolved: name-match)` for a name-based guess, else nothing.
+pub(crate) fn edge_mark(
+    edge: &Relationship,
+    dispatch: Option<&Dispatch>,
+    resolved: Option<&str>,
+) -> String {
+    if let Some(dispatch) = dispatch {
+        return format!(" ({})", dispatch.describe());
+    }
+    if let Some(lead) = lead_of(edge) {
+        return format!(" ({})", lead.describe());
+    }
+    match resolved {
+        Some(label) if CallLabels::is_heuristic(label) => format!(" (resolved: {label})"),
+        _ => String::new(),
+    }
+}
+
+/// What a walk reached.
+pub(crate) struct Walked<'a> {
+    /// The symbols, ordered by depth, then file and line (core's order).
+    pub(crate) hits: Vec<Hit<'a>>,
+    /// Walks backwards: the files whose code outside every definition uses a
+    /// symbol of the walk (#220), in the same order.
+    pub(crate) files: Vec<FileUse<'a>>,
+    /// What the depth limit cut (#169).
+    pub(crate) cut: DepthCut<'a>,
+    /// The calls whose implementations are listed only in part (#190).
+    pub(crate) dispatch_cut: Vec<DispatchCut<'a>>,
+}
+
+impl<'a> Walked<'a> {
+    fn new(symbols: &'a [CodeSymbol], walk: core_nav::Walk<'a>) -> Self {
+        Walked {
+            hits: labelled(symbols, walk.hits),
+            files: walk.files,
+            cut: walk.cut,
+            dispatch_cut: walk.dispatch_cut,
+        }
+    }
+
+    /// The symbols and files as one list in core's order, each as `symbol` or
+    /// `file` shows it.
+    pub(crate) fn list<'s, T>(
+        &'s self,
+        symbol: impl Fn(&'s Hit<'a>) -> T,
+        file: impl Fn(&'s FileUse<'a>) -> T,
+    ) -> Vec<T> {
+        let symbols = self.hits.iter().map(|hit| {
+            let place = (hit.symbol.file_path.as_str(), hit.symbol.start_line);
+            ((hit.depth, place), symbol(hit))
+        });
+        let files = self.files.iter().map(|used| {
+            let place = (used.file.as_str(), used.lead.line);
+            ((used.depth, place), file(used))
+        });
+        let mut all: Vec<_> = symbols.chain(files).collect();
+        all.sort_by_key(|(place, _)| *place);
+        all.into_iter().map(|(_, shown)| shown).collect()
+    }
+}
+
+/// Labels core's hits with the resolution of their CALLS edges, or how their
+/// LEADS_TO edges use the target.
 fn labelled<'a>(symbols: &'a [CodeSymbol], reached: Vec<Reached<'a>>) -> Vec<Hit<'a>> {
     let labels = CallLabels::new(symbols);
     reached
@@ -166,9 +226,10 @@ fn labelled<'a>(symbols: &'a [CodeSymbol], reached: Vec<Reached<'a>>) -> Vec<Hit
             depth: r.depth,
             via: r.via,
             edge: r.edge,
-            resolved: match r.dispatch {
-                Some(_) => Some(DISPATCH),
-                None => (r.edge.kind == RelationshipKind::Calls)
+            resolved: match (r.dispatch, r.lead()) {
+                (Some(_), _) => Some(DISPATCH),
+                (None, Some(lead)) => Some(lead.how.label()),
+                (None, None) => (r.edge.kind == RelationshipKind::Calls)
                     .then(|| labels.label(r.edge, &edge_target(symbols, &r).name)),
             },
             dispatch: r.dispatch,
@@ -193,56 +254,30 @@ fn edge_target<'a>(symbols: &'a [CodeSymbol], r: &Reached<'a>) -> &'a CodeSymbol
     }
 }
 
-/// Callers or callees of `start` over CALLS edges, up to `max_depth` hops,
-/// ordered by depth, then file and line (core's order).
+/// Callers or callees of `start` over CALLS and LEADS_TO edges, up to
+/// `max_depth` hops.
 pub(crate) fn walk_calls<'a>(
     symbols: &'a [CodeSymbol],
     relationships: &'a [Relationship],
     start: &'a CodeSymbol,
     direction: Direction,
     max_depth: u32,
-) -> Vec<Hit<'a>> {
-    labelled(
-        symbols,
-        core_nav::walk_calls_reached(symbols, relationships, start, direction, max_depth),
-    )
-}
-
-/// [`walk_calls`], with what the depth limit cut (#169) and the calls whose
-/// implementations it lists only in part (#190).
-pub(crate) fn walk_calls_bounded<'a>(
-    symbols: &'a [CodeSymbol],
-    relationships: &'a [Relationship],
-    start: &'a CodeSymbol,
-    direction: Direction,
-    max_depth: u32,
-) -> (Vec<Hit<'a>>, DepthCut<'a>, Vec<DispatchCut<'a>>) {
+) -> Walked<'a> {
     let walk = core_nav::walk_calls_bounded(symbols, relationships, start, direction, max_depth);
-    (labelled(symbols, walk.hits), walk.cut, walk.dispatch_cut)
+    Walked::new(symbols, walk)
 }
 
-/// Symbols that call or import any of `roots`, transitively up to
+/// What calls, uses or imports any of `roots`, transitively up to
 /// `max_depth` (core's blast radius): the code a change to the roots can
 /// break. Roots themselves are not reported.
-#[cfg(test)]
 pub(crate) fn dependents<'a>(
     symbols: &'a [CodeSymbol],
     relationships: &'a [Relationship],
     roots: &[&'a CodeSymbol],
     max_depth: u32,
-) -> Vec<Hit<'a>> {
-    dependents_bounded(symbols, relationships, roots, max_depth).0
-}
-
-/// [`dependents`], with what the depth limit cut (#169).
-pub(crate) fn dependents_bounded<'a>(
-    symbols: &'a [CodeSymbol],
-    relationships: &'a [Relationship],
-    roots: &[&'a CodeSymbol],
-    max_depth: u32,
-) -> (Vec<Hit<'a>>, DepthCut<'a>) {
+) -> Walked<'a> {
     let walk = core_nav::dependents_bounded(symbols, relationships, roots, max_depth);
-    (labelled(symbols, walk.hits), walk.cut)
+    Walked::new(symbols, walk)
 }
 
 /// What `symbol` overrides and what implements it (#190), as
@@ -281,14 +316,13 @@ pub(crate) fn symbols_in_file<'a>(symbols: &'a [CodeSymbol], path: &str) -> Vec<
     core_nav::symbols_in_file(symbols, path)
 }
 
-/// How `from` reaches `to` over CALLS edges, with the shortest chain's edges
-/// labelled.
+/// How `from` reaches `to` over CALLS and LEADS_TO edges, with the shortest
+/// chain's edges marked.
 #[derive(Debug)]
 pub(crate) struct CallChains<'a> {
-    /// One shortest chain, `from` first; every later symbol comes with the
-    /// resolution of the CALLS edge that reached it (`dispatch via …` for a
-    /// call that reaches it through dynamic dispatch).
-    pub(crate) shortest: Vec<(&'a CodeSymbol, Option<String>)>,
+    /// One shortest chain, `from` first; every symbol with what to say about
+    /// the edge that reached it ([`edge_mark`]).
+    pub(crate) shortest: Vec<(&'a CodeSymbol, String)>,
     /// Every symbol strictly between the ends on a chain within the widened
     /// length (see [`core_nav::call_chains`]).
     pub(crate) on_chains: Vec<ChainStep<'a>>,
@@ -322,11 +356,11 @@ pub(crate) fn call_chains<'a>(
             .into_iter()
             .zip(chains.dispatched)
             .map(|((symbol, edge), dispatch)| {
-                let label = match dispatch {
-                    Some(dispatch) => Some(dispatch.describe()),
-                    None => edge.map(|e| labels.label(e, &symbol.name).to_string()),
-                };
-                (symbol, label)
+                let mark = edge.map(|edge| {
+                    let resolved = labels.label(edge, &symbol.name);
+                    edge_mark(edge, dispatch.as_ref(), Some(resolved))
+                });
+                (symbol, mark.unwrap_or_default())
             })
             .collect(),
         on_chains: chains.on_chains,
@@ -429,7 +463,7 @@ mod tests {
     fn hits_carry_the_resolution_of_their_calls_edge() {
         let (s, r) = graph();
         let find = &s[2];
-        let callers = walk_calls(&s, &r, find, Direction::Callers, 2);
+        let callers = walk_calls(&s, &r, find, Direction::Callers, 2).hits;
         let names: Vec<String> = callers.iter().map(Hit::marked_name).collect();
         // Edges without a recorded resolution are name matches; the shared
         // name `getUser` makes main's edge into it ambiguous (#96).
@@ -442,16 +476,16 @@ mod tests {
         );
         assert_eq!(callers[1].via.unwrap().uid, "get");
 
-        let deps = dependents(&s, &r, &[find], 1);
+        let deps = dependents(&s, &r, &[find], 1).hits;
         let main = deps.iter().find(|h| h.symbol.uid == "main").unwrap();
         assert_eq!(main.edge.kind, RelationshipKind::Imports);
         assert_eq!(main.resolved, None, "only CALLS edges carry a resolution");
 
         let chains = call_chains(&s, &r, &s[0], find, 5, 0).unwrap();
         assert_eq!(chains.len(), 2);
-        assert_eq!(chains.shortest[0].1, None);
-        assert_eq!(chains.shortest[1].1.as_deref(), Some("ambiguous"));
-        assert_eq!(chains.shortest[2].1.as_deref(), Some("name-match"));
+        assert_eq!(chains.shortest[0].1, "");
+        assert_eq!(chains.shortest[1].1, " (resolved: ambiguous)");
+        assert_eq!(chains.shortest[2].1, " (resolved: name-match)");
     }
 
     /// An interface method `Port.send` with `impls` implementations, and a
@@ -504,7 +538,7 @@ mod tests {
     fn dispatch_hits_say_through_which_method() {
         let (s, r) = dispatch_graph(2);
         let impl0 = s.iter().find(|x| x.uid == "impl0").unwrap();
-        let callers = walk_calls(&s, &r, impl0, Direction::Callers, 1);
+        let callers = walk_calls(&s, &r, impl0, Direction::Callers, 1).hits;
         let names: Vec<String> = callers.iter().map(Hit::marked_name).collect();
         assert_eq!(names, ["notify (dispatch via Port.send, confidence 0.8)"]);
         assert_eq!(callers[0].resolved, Some(DISPATCH));
@@ -513,11 +547,11 @@ mod tests {
             Some("via Port.send, confidence 0.8")
         );
         // impact_of_change on the implementation reaches the caller too.
-        let deps = dependents(&s, &r, &[impl0], 1);
+        let deps = dependents(&s, &r, &[impl0], 1).hits;
         assert_eq!(deps.len(), 1);
         assert!(deps[0].dispatch.is_some());
 
-        let callees = walk_calls(&s, &r, &s[0], Direction::Callees, 1);
+        let callees = walk_calls(&s, &r, &s[0], Direction::Callees, 1).hits;
         let names: Vec<String> = callees.iter().map(Hit::marked_name).collect();
         assert_eq!(
             names,
@@ -530,8 +564,8 @@ mod tests {
         // trace_flow through the interface to an implementation.
         let chains = call_chains(&s, &r, &s[0], impl0, 3, 0).unwrap();
         assert_eq!(
-            chains.shortest[1].1.as_deref(),
-            Some("dispatch via Port.send, confidence 0.8")
+            chains.shortest[1].1,
+            " (dispatch via Port.send, confidence 0.8)"
         );
         let (up, down) = overrides(&s, &r, impl0);
         assert_eq!(
@@ -548,7 +582,8 @@ mod tests {
     #[test]
     fn a_callee_list_caps_the_implementations_of_a_wide_call() {
         let (s, r) = dispatch_graph(20);
-        let (hits, _, cut) = walk_calls_bounded(&s, &r, &s[0], Direction::Callees, 1);
+        let walked = walk_calls(&s, &r, &s[0], Direction::Callees, 1);
+        let (hits, cut) = (walked.hits, walked.dispatch_cut);
         let dispatched = hits.iter().filter(|h| h.dispatch.is_some()).count();
         assert_eq!(
             dispatched,
@@ -563,51 +598,79 @@ mod tests {
             .all(|d| d.confidence <= 0.2));
     }
 
+    /// [`graph`], where a function and a test block use `findById` without
+    /// calling it (#220).
+    fn graph_with_leads() -> (Vec<CodeSymbol>, Vec<Relationship>) {
+        let (mut s, mut r) = graph();
+        s.push(sym("job", "job", "job", SymbolKind::Function, "src/job.ts"));
+        let lead = |from: &str, metadata: &str| Relationship {
+            metadata: metadata.into(),
+            ..edge(RelationshipKind::LeadsTo, from, "find")
+        };
+        r.push(lead("job", r#"{"how":"value","line":30}"#));
+        r.push(lead(
+            "a test file",
+            r#"{"how":"top-level","line":12,"file":"src/db.test.ts"}"#,
+        ));
+        (s, r)
+    }
+
+    #[test]
+    fn a_use_without_a_call_says_how_and_where() {
+        let (s, r) = graph_with_leads();
+        let find = &s[2];
+        let callers = walk_calls(&s, &r, find, Direction::Callers, 1);
+        let shown = callers.list(
+            |hit| format!("{} {}", hit.marked_name(), hit.resolved.unwrap()),
+            |used| format!("{} {}", used.name(), used.lead.describe()),
+        );
+        assert_eq!(
+            shown,
+            [
+                "db.test.ts top-level, line 12",
+                "job (value, line 30) value",
+                "getUser (resolved: name-match) name-match",
+            ]
+        );
+        let job = s.last().unwrap();
+        let chains = call_chains(&s, &r, job, find, 3, 0).unwrap();
+        assert_eq!(chains.shortest[1].1, " (value, line 30)");
+    }
+
     #[test]
     fn answers_match_the_cli() {
         // `myc callers/callees` and `myc impact` print core's GraphHits; the
-        // MCP tools must list the same symbols, depths and via names.
-        let (s, r) = graph();
+        // MCP tools must list the same symbols and files, depths and via
+        // names.
+        let (s, r) = graph_with_leads();
         let find = &s[2];
-        let key = |q: &str, d: u32, v: Option<String>| (q.to_string(), d, v);
-        for direction in [Direction::Callers, Direction::Callees] {
-            let start = if direction == Direction::Callers {
-                find
-            } else {
-                &s[0]
-            };
-            let mcp: Vec<_> = walk_calls(&s, &r, start, direction, 3)
-                .iter()
-                .map(|h| {
-                    key(
-                        &h.symbol.qualified_name,
-                        h.depth,
-                        h.via.map(|v| v.name.clone()),
-                    )
-                })
-                .collect();
-            let cli: Vec<_> = core_nav::walk_calls(&s, &r, start, direction, 3)
-                .into_iter()
-                .map(|h| key(&h.symbol.qualified_name, h.depth, h.via))
-                .collect();
-            assert!(!mcp.is_empty());
-            assert_eq!(mcp, cli, "{direction:?}");
+        type Key = (String, u32, Option<String>, Option<String>);
+        let mcp = |walked: Walked| -> Vec<Key> {
+            let via = |v: Option<&CodeSymbol>| v.map(|v| v.name.clone());
+            walked.list(
+                |hit| {
+                    let how = lead_of(hit.edge).map(|lead| lead.describe());
+                    let name = hit.symbol.qualified_name.clone();
+                    (name, hit.depth, via(hit.via), how)
+                },
+                |used| {
+                    let how = Some(used.lead.describe());
+                    (used.file.clone(), used.depth, via(used.via), how)
+                },
+            )
+        };
+        let cli = |hits: Vec<core_nav::GraphHit>| -> Vec<Key> {
+            hits.into_iter()
+                .map(|h| (h.symbol.qualified_name, h.depth, h.via, h.how))
+                .collect()
+        };
+        for (start, direction) in [(find, Direction::Callers), (&s[0], Direction::Callees)] {
+            let listed = mcp(walk_calls(&s, &r, start, direction, 3));
+            assert!(!listed.is_empty());
+            let hits = core_nav::walk_calls(&s, &r, start, direction, 3);
+            assert_eq!(listed, cli(hits), "{direction:?}");
         }
-        let mcp: Vec<_> = dependents(&s, &r, &[find], 2)
-            .iter()
-            .map(|h| {
-                key(
-                    &h.symbol.qualified_name,
-                    h.depth,
-                    h.via.map(|v| v.name.clone()),
-                )
-            })
-            .collect();
-        let cli: Vec<_> = core_nav::blast_radius(&s, &r, &[find], 2)
-            .dependents
-            .into_iter()
-            .map(|h| key(&h.symbol.qualified_name, h.depth, h.via))
-            .collect();
-        assert_eq!(mcp, cli);
+        let radius = core_nav::blast_radius(&s, &r, &[find], 2);
+        assert_eq!(mcp(dependents(&s, &r, &[find], 2)), cli(radius.dependents));
     }
 }

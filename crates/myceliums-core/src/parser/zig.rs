@@ -1,5 +1,6 @@
 //! Zig extraction.
 
+use super::common::name_position;
 use super::{CallReference, ImportInfo, ParsedSymbol, SourceParser};
 use myceliums_storage::SymbolKind;
 use tree_sitter::Node;
@@ -141,6 +142,7 @@ impl SourceParser {
                     let callee_short = callee.rsplit('.').next().unwrap_or(&callee).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(func_node, &callee_short, source),
                             caller_name: caller.to_string(),
                             callee_name: callee_short,
                             line: node.start_position().row as u32 + 1,
@@ -154,6 +156,7 @@ impl SourceParser {
                     let callee_short = callee.rsplit('.').next().unwrap_or(&callee).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(first_child, &callee_short, source),
                             caller_name: caller.to_string(),
                             callee_name: callee_short,
                             line: node.start_position().row as u32 + 1,
@@ -170,6 +173,7 @@ impl SourceParser {
                     let builtin_name = text[..paren_pos].trim().to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(node, &builtin_name, source),
                             caller_name: caller.to_string(),
                             callee_name: builtin_name,
                             line: node.start_position().row as u32 + 1,
