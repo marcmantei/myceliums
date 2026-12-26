@@ -38,6 +38,7 @@ from . import config
 from .editgrade import apply_gold, changed_files, gold_paths, grade_edit, representative, run_test, snapshot, wrapper_problem
 from . import isolation
 from .prep import strip_history
+from .report_commit import spend
 from .grading import Grade, extract_answer, grade, is_success
 from .stream import MCP_PREFIX, check_isolation, parse_transcript
 from .searchaudit import audit as search_audit
@@ -381,7 +382,7 @@ class Runner:
         """What the run's sessions cost so far, retried ones included (the CLI's estimate)."""
         with self.lock:
             lines = self.results_path.read_text().splitlines() if self.results_path.exists() else []
-        return sum(json.loads(x).get("cost_usd") or 0.0 for x in lines if x.strip())
+        return sum(spend(json.loads(x))[1] for x in lines if x.strip())
 
     def _append(self, path: Path, row: dict) -> None:
         with self.lock:
@@ -670,6 +671,7 @@ exec {shlex.quote(self.cfg.myc)} "$@"
                               config.VARIANTS[item.condition].prompt_extra)
         out_dir = self.run_dir / "sessions" / item.run_id
         out_dir.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(out_dir / "hooks", ignore_errors=True)  # a failed attempt's logs are not this one's
         transcript = out_dir / f"attempt{attempt}.jsonl"
         stderr_path = out_dir / f"attempt{attempt}.stderr"
         (out_dir / "prompt.txt").write_text(prompt)
@@ -812,7 +814,8 @@ exec {shlex.quote(self.cfg.myc)} "$@"
             answer = None
             g = None
         elif is_explanation_task(item.task):
-            answer = (text or "").strip() or None
+            # What a session said last before a limit ended it is no answer.
+            answer = text.strip() or None if res.get("subtype") == "success" else None
             g = grade(item.task, answer, self.cfg.success_threshold)
         else:
             answer = extract_answer(text) or extract_answer("\n".join(t.texts[-3:]))
@@ -951,6 +954,8 @@ exec {shlex.quote(self.cfg.myc)} "$@"
         for attempt in range(1, self.cfg.max_retries + 2):
             if sched.stop_reason:
                 return
+            if self.cfg.max_cost_usd is not None and (spent := self.spent_usd()) >= self.cfg.max_cost_usd:
+                raise StopRun(f"the run's sessions cost ${spent:.2f}, its limit is ${self.cfg.max_cost_usd:.2f}")
             row = self._session(item, attempt)
             self._append(self.results_path, row)
             print(f"[{row['finished_at'][11:19]}] {item.run_id:<52} {row['status']:<10} "
@@ -958,8 +963,6 @@ exec {shlex.quote(self.cfg.myc)} "$@"
                   f"turns={row['num_turns']} in={row['total_input_tokens']:>8} "
                   f"out={row['output_tokens']:>6} {row['wall_s']:>6.0f}s util={row['max_utilization']}",
                   flush=True)
-            if self.cfg.max_cost_usd is not None and (spent := self.spent_usd()) >= self.cfg.max_cost_usd:
-                raise StopRun(f"the run's sessions cost ${spent:.2f}, its limit is ${self.cfg.max_cost_usd:.2f}")
             util = row["max_utilization"]
             if util is not None and util >= self.cfg.max_utilization:
                 raise StopRun(f"account utilisation {util:.2f} >= guard {self.cfg.max_utilization}")

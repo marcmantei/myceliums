@@ -35,7 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aeval import config, prep, report, toolsel  # noqa: E402
-from aeval.runner import RunConfig, Runner  # noqa: E402
+from aeval.runner import RunConfig, Runner, WorkItem  # noqa: E402
 
 
 def _default_myc() -> str:
@@ -296,6 +296,10 @@ def cmd_export(args) -> int:
         meta["hook_cd"] = True
     if cfg.get("plan"):  # #183: the sessions and their order came from a committed file
         meta["planned_sessions"] = len(cfg["plan"])
+        final = {r["run_id"] for r in rows if r.get("final")}
+        planned = [WorkItem({"id": task}, arm, rep).run_id for task, arm, rep in cfg["plan"]]
+        if missing := [x for x in planned if x not in final]:
+            meta["missing_sessions"] = missing
     out = report.export(args.label, meta)
     print(f"exported to {out}")
     return 0

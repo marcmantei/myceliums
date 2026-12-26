@@ -149,15 +149,27 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Whether it says more than one or two sentences.
+fn is_long(prompt: &LabelledPrompt) -> bool {
+    prompt.prompt.chars().count() > 100
+}
+
 /// The prompts in the index of the repository they were typed in.
 fn print_at_home(outcomes: &[Outcome]) {
     println!("| prompts, in their own repository | asked | got source | precision | recall |");
     println!("|---|---:|---:|---:|---:|");
+    let groups: [(&str, fn(&LabelledPrompt) -> bool); 5] = [
+        ("English", |p| p.lang == "en"),
+        ("German", |p| p.lang == "de"),
+        ("up to 100 characters", |p| !is_long(p)),
+        ("longer", is_long),
+        ("all", |_| true),
+    ];
     for split in [Split::Dev, Split::HeldOut] {
-        for lang in [Some("en"), Some("de"), None] {
+        for (group, belongs) in groups {
             let of: Vec<&Outcome> = outcomes
                 .iter()
-                .filter(|o| o.prompt.split == split && lang.is_none_or(|l| l == o.prompt.lang))
+                .filter(|o| o.prompt.split == split && belongs(o.prompt))
                 .collect();
             if of.is_empty() {
                 continue;
@@ -166,9 +178,8 @@ fn print_at_home(outcomes: &[Outcome]) {
             let got = count(|o| o.gets_source);
             let right = count(|o| o.gets_source && o.prompt.about_code);
             println!(
-                "| {}, {} | {} | {got} | {:.3} | {:.3} |",
+                "| {}, {group} | {} | {got} | {:.3} | {:.3} |",
                 split.label(),
-                lang.unwrap_or("all"),
                 of.len(),
                 right as f64 / got.max(1) as f64,
                 right as f64 / count(|o| o.prompt.about_code).max(1) as f64,

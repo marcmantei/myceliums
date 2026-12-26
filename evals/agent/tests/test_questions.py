@@ -15,7 +15,7 @@ import code_questions  # noqa: E402
 from aeval import config  # noqa: E402
 from aeval.grading import grade, names_symbol  # noqa: E402
 from aeval.report_questions import report  # noqa: E402
-from aeval.runner import RunConfig, Runner, WorkItem, build_prompt, hook_stats  # noqa: E402
+from aeval.runner import RunConfig, Runner, Scheduler, StopRun, WorkItem, build_prompt, hook_stats  # noqa: E402
 
 TASKS_FILE = EVAL_DIR / "tasks" / "tasks-questions.json"
 TASKS = config.load_json(TASKS_FILE)["tasks"]
@@ -99,20 +99,56 @@ class PromptHook(unittest.TestCase):
 
 
 class CostLimit(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.runner = Runner(RunConfig(label="unit", max_cost_usd=1.0), [], {})
+        self.runner.results_path = Path(self.dir.name) / "results.jsonl"
+
+    def _spend(self, **costs):
+        self.runner._append(self.runner.results_path, {"total_input_tokens": 1000, "output_tokens": 10, **costs})
+
     def test_every_session_of_the_run_counts(self):
-        runner = Runner(RunConfig(label="unit", max_cost_usd=1.0), [], {})
+        self.assertEqual(self.runner.spent_usd(), 0.0)
+        self._spend(cost_usd=0.25)
+        # Out of time: no result event, but the calls in its transcript.
+        self._spend(cost_usd=None, priced_cost_usd=0.5, total_input_tokens=0)
+        self.assertEqual(self.runner.spent_usd(), 0.75)
+
+    def test_a_run_that_is_started_again_begins_no_session_beyond_it(self):
+        self._spend(cost_usd=1.0)
+        item = WorkItem(TASKS[0], "C", 1)
+        with mock.patch.object(self.runner, "_session") as session, self.assertRaises(StopRun):
+            self.runner._run_item(item, Scheduler([item]))
+        session.assert_not_called()
+
+
+class CutOff(unittest.TestCase):
+    """A session that a limit ended has given no answer."""
+
+    def _summarise(self, *events, timed_out=False) -> dict:
+        lines = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "Next I read `ServeHTTP`."}]}}, *events]
         with tempfile.TemporaryDirectory() as tmp:
-            runner.results_path = Path(tmp) / "results.jsonl"
-            self.assertEqual(runner.spent_usd(), 0.0)
-            for cost in (0.25, None, 0.5):
-                runner._append(runner.results_path, {"cost_usd": cost})
-            self.assertEqual(runner.spent_usd(), 0.75)
+            transcript = Path(tmp) / "attempt1.jsonl"
+            transcript.write_text("".join(json.dumps(x) + "\n" for x in lines))
+            task = {"id": "t", "repo": "gin", "type": "question", "answer_kind": "explanation", "gold": [{"name": "Engine.ServeHTTP"}]}
+            return Runner(RunConfig(label="unit"), [], {"gin": {}})._summarise(
+                WorkItem(task, "none", 1), 1, transcript, 1.0, timed_out, 0)
+
+    def test_what_it_said_last_does_not_count(self):
+        turns = {"type": "result", "subtype": "error_max_turns", "is_error": True}
+        for row, status in ((self._summarise(turns), "max_turns"), (self._summarise(timed_out=True), "timeout")):
+            self.assertEqual((row["status"], row["answer"], row["tp"], row["final"]), (status, None, 0, True))
+
+    def test_an_answer_counts(self):
+        row = self._summarise({"type": "result", "subtype": "success", "result": "See `ServeHTTP`."})
+        self.assertEqual((row["status"], row["tp"]), ("ok", 1))
 
 
-def _session(task: str, arm: str, named: int, cost: float, rep: int = 1) -> dict:
+def _session(task: str, arm: str, named: int, cost: float, rep: int = 1, of: int = 2) -> dict:
     return {"run_id": f"{task}__{arm}__r{rep}", "task_id": task, "condition": arm, "rep": rep, "status": "ok",
-            "tp": named, "n_gold": 2,
-            "recall": named / 2, "cost_usd": cost, "total_input_tokens": 1000, "output_tokens": 100, "api_calls": 3,
+            "tp": named, "n_gold": of,
+            "recall": round(named / of, 4), "cost_usd": cost, "total_input_tokens": 1000, "output_tokens": 100, "api_calls": 3,
             "tool_calls": 2, "wall_s": 9.0, "hook_prompt_answers": 1 if arm == "C" else 0}
 
 
@@ -148,6 +184,35 @@ class Rules(unittest.TestCase):
         self.assertAlmostEqual(pairs["named"]["a_mean"], 0.75)
         self.assertAlmostEqual(pairs["cost_usd"]["a_mean"], 0.2)
         self.assertIn("1/2 · 0.100 · 3; 2/2 · 0.300 · 3", text)
+
+    def test_no_rule_is_decided_while_sessions_are_missing(self):
+        tasks = [{"id": f"q{i}", "repo": "gin", "question": "q"} for i in range(4)]
+        rows = [_session(t["id"], arm, 1, 0.1) for t in tasks for arm in ("none", "C", "C-no-prompt-hook")]
+        gone = [rows.pop(0)["run_id"], rows.pop(-1)["run_id"]]  # q0 without the setup, q3 in it but the hook
+        text, summary = report("unit", {**self.META, "missing_sessions": gone}, tasks, rows, n_resamples=50)
+        self.assertEqual({summary[x]["verdict"] for x in ("setup", "hook")}, {"not decided, sessions are missing"})
+        self.assertEqual((summary["setup"]["questions"], summary["hook"]["questions"]), (3, ["q1", "q2"]))
+        self.assertIn("2 planned sessions have no result: q0__none__r1, q3__C-no-prompt-hook__r1", text)
+
+    def test_a_session_that_ran_out_of_time_cost_what_its_transcript_shows(self):
+        tasks = [{"id": "q", "repo": "gin", "question": "q"}]
+        rows = [_session("q", arm, 1, 0.1) for arm in ("none", "C", "C-no-prompt-hook")]
+        rows[1].update(status="timeout", cost_usd=None, total_input_tokens=0, output_tokens=0,
+                       priced_cost_usd=0.3, tokens_by_class={"cache_read": 5000})
+        _, summary = report("unit", self.META, tasks, rows, n_resamples=10)
+        pairs = summary["hook"]["pairs"]
+        self.assertAlmostEqual(pairs["cost_usd"]["a_mean"], 0.3)
+        self.assertAlmostEqual(pairs["total_input_tokens"]["a_mean"], 5000)
+        self.assertEqual((summary["hook"]["verdict"], summary["cost_usd"]), ("only on request", 0.5))
+
+    def test_five_points_less_are_within_the_margin(self):
+        tasks = [{"id": f"q{i}", "repo": "gin", "question": "q"} for i in range(20)]
+        for of in (3, 6, 7):
+            # One question of 20 names all of its symbols without the hook and none with it.
+            rows = [_session(t["id"], arm, 0 if t["id"] == "q0" and arm == "C" else of, 0.1, of=of)
+                    for t in tasks for arm in ("none", "C", "C-no-prompt-hook")]
+            _, summary = report("unit", self.META, tasks, rows, n_resamples=10)
+            self.assertEqual(summary["hook"]["verdict"], "on by default", of)
 
     def test_a_silent_hook_does_not_pass_as_an_answer(self):
         rows = [_session("q", arm, 1, 0.1) for arm in ("none", "C", "C-no-prompt-hook")]

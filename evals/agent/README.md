@@ -2365,10 +2365,19 @@ intervals are 95 % paired-bootstrap intervals over the questions.
    request**. These are point estimates: 10 questions give no narrow interval,
    and a default needs a decision either way.
 
-A session that ends without an answer names nothing. The run starts no session
-once its sessions have cost $10 (`--max-cost`), and never more than 90, retries
-after an error of the API included. The result is reported here and in the pull
-request, whatever it is.
+A session that ends without an answer names nothing, whatever it said on the
+way. The run starts no session once its sessions have cost $10 (`--max-cost`),
+and never more than 90, retries after an error of the API included. While
+planned sessions have no result, no rule is decided. The result is reported
+here and in the pull request, whatever it is.
+
+*Corrected after a review, still before the first session*: a session cut off by
+its turn limit or by time was graded by the last sentence it had said, and one
+cut off by time counted as free; a missing session could change a verdict; the
+cost limit did not hold when a run was started again; a silent hook could pass
+as an answer when an earlier attempt's log was left. The hook's trigger changed
+too, so the plan was made again; the questions, the arms and the rules did not
+change.
 
 ```bash
 export AEVAL_TASKS=$PWD/evals/agent/tasks/tasks-questions.json

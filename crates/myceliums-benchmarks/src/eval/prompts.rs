@@ -44,7 +44,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
-    fn every_cell_holds_as_many_prompts_about_code_as_others() {
+    fn every_repository_and_language_has_the_same_part_in_a_split() {
         let prompts = prompts().unwrap();
         let repos: BTreeSet<String> = RealRepoSet::load()
             .unwrap()
@@ -64,8 +64,14 @@ mod tests {
             2 * repos.len() * 2,
             "split, repository, language"
         );
-        for (cell, [other, about_code]) in &cells {
-            assert_eq!(other, about_code, "{cell:?}");
+        let mut of_split: BTreeMap<Split, [usize; 2]> = BTreeMap::new();
+        for ((split, repo, lang), cell) in &cells {
+            assert!(cell[0] > 0 && cell[1] > 0);
+            assert_eq!(
+                of_split.entry(*split).or_insert(*cell),
+                cell,
+                "{repo} {lang}"
+            );
         }
         let texts: BTreeSet<&str> = prompts.iter().map(|p| p.prompt.as_str()).collect();
         assert_eq!(texts.len(), prompts.len(), "no prompt twice");

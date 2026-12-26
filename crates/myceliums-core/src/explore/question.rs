@@ -385,6 +385,9 @@ const PRODUCTS: &[&str] = &[
     "macOS",
 ];
 
+/// Names that in backticks are a branch rather than a function.
+const BRANCHES: &[&str] = &["dev", "develop", "main", "master"];
+
 /// A question about the code, taken apart.
 #[derive(Debug, Clone)]
 pub(super) struct Question {
@@ -395,7 +398,8 @@ pub(super) struct Question {
     pub(super) terms: BTreeSet<String>,
     /// What can say them.
     forms: Vec<Form>,
-    /// Identifier-shaped words (`SessionStore`, `auth.login`, `Foo::bar`).
+    /// Identifier-shaped words (`SessionStore`, `auth.login`, `Foo::bar`), and
+    /// any that stands alone in backticks.
     pub(super) identifiers: Vec<String>,
     /// Words that look like a file (`src/auth/login.ts`, `login.ts`).
     pub(super) files: Vec<String>,
@@ -427,13 +431,15 @@ impl Question {
             .filter_map(file_in)
             .map(str::to_string)
             .collect();
-        let identifiers = named_identifiers(text)
-            .into_iter()
-            .filter(|name| !files.iter().any(|file| file.ends_with(name.as_str())))
-            .filter(|name| {
-                !PRODUCTS.contains(&name.as_str()) || text.contains(&format!("`{name}`"))
-            })
-            .collect();
+        let quoted = quoted_names(text);
+        let mut identifiers = named_identifiers(text);
+        identifiers.retain(|name| {
+            !quoted.contains(&name.as_str())
+                && !PRODUCTS.contains(&name.as_str())
+                && !files.iter().any(|file| file.ends_with(name.as_str()))
+        });
+        let quoted = quoted.iter().map(|name| name.to_string());
+        identifiers.splice(..0, quoted);
         let content = content(text);
         let only_asks = words(&content).next().is_none();
         let mut search_text = if only_asks { text.to_string() } else { content };
@@ -525,6 +531,25 @@ fn beginning_and_end(text: &str) -> Cow<'_, str> {
         .split_once(char::is_whitespace)
         .map_or(end, |(_, whole)| whole);
     Cow::Owned(format!("{beginning}\n{end}"))
+}
+
+/// The names that stand alone in backticks, each once.
+fn quoted_names(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for quoted in text.split('`').skip(1).step_by(2) {
+        let name = quoted.trim_end_matches("()");
+        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':');
+        if name.len() > 2
+            && name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+            && name.chars().all(is_name)
+            && file_in(name).is_none()
+            && !BRANCHES.contains(&name)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// `text` without the words that only ask and those that are only numbers,
@@ -694,6 +719,26 @@ mod tests {
             names("GitHubClient and GitHub.fetch"),
             ["GitHubClient", "GitHub.fetch"]
         );
+    }
+
+    #[test]
+    fn any_word_is_a_name_when_it_stands_alone_in_backticks() {
+        let names = |text: &str| Question::new(text).identifiers;
+        assert_eq!(
+            names("who calls `jsonify()` or `Abort`?"),
+            ["jsonify", "Abort"]
+        );
+        assert_eq!(names("load_user and `jsonify`"), ["jsonify", "load_user"]);
+        for no_name in [
+            "who calls jsonify",
+            "rebase onto `main`",
+            "run `cargo test` and `ls -la`",
+            "`404`, `x` or ``",
+            "an open ` at the end",
+        ] {
+            assert!(names(no_name).is_empty(), "{no_name}");
+        }
+        assert!(names("clean up `session.ts`").is_empty(), "a file");
     }
 
     #[test]

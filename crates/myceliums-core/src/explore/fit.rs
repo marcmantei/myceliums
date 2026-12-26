@@ -3,7 +3,7 @@
 use rustc_hash::FxHashMap;
 
 use super::call_graph::{CallGraph, Node};
-use super::description::{described, words_said};
+use super::description::described;
 use super::question::Question;
 use super::relevance::{named_symbols, shows};
 
@@ -25,9 +25,11 @@ pub struct Fit {
     pub share: f64,
     /// How many of the question's words that symbol says.
     pub words: usize,
-    /// How far from chance it is that one symbol says these words: how rare
-    /// they are together, against the number of symbols, as a logarithm. At 0
-    /// one symbol of the index would say them if words met at random.
+    /// How far from chance it is that a symbol says as many of the question's
+    /// words as one does: how rare they are together, against the number of
+    /// symbols and of ways to pick so many words from the question, as a
+    /// logarithm. At 0 one symbol of the index would do so if words met at
+    /// random.
     pub evidence: f64,
     /// The part of the symbols that fit best that is in one file, from 0 to
     /// 1: what a project has is in some place.
@@ -75,14 +77,26 @@ impl Fit {
         let Some(&(best, share)) = fitting.first() else {
             return nothing_but_names;
         };
+        let rarest = fitting
+            .iter()
+            .map(|&(node, share)| {
+                let picks = ln_choose(question.terms.len(), described.words[node]);
+                share * described.whole - picks
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
         Self {
             share,
-            words: words_said(&graph.symbols[best], question),
-            evidence: share * described.whole - (described.candidates as f64).ln(),
+            words: described.words[best],
+            evidence: rarest - (described.candidates as f64).ln(),
             in_one_file: in_one_file(graph, &fitting),
             ..nothing_but_names
         }
     }
+}
+
+/// The logarithm of the number of ways to pick `k` of `n` things.
+fn ln_choose(n: usize, k: usize) -> f64 {
+    (0..k).map(|i| ((n - i) as f64 / (i + 1) as f64).ln()).sum()
 }
 
 /// The largest part of the [`BEST`] first of `fitting`, and of all that fit
@@ -172,6 +186,18 @@ mod tests {
         }
         let rare = fit_in(&symbols, "why do we escape quotes twice");
         assert!(rare.evidence > 0.0 && many.evidence < rare.evidence);
+    }
+
+    #[test]
+    fn a_long_prompt_says_a_few_rare_words_by_chance() {
+        let mut symbols = open_requests(300);
+        symbols.push(symbol("inviteGuests", "party.ts", ""));
+        let short = fit_in(&symbols, "how do we invite guests");
+        assert!(short.evidence > 4.0, "{short:?}");
+        let story: String = (0..40).map(|i| format!("word{} ", "x".repeat(i))).collect();
+        let long = fit_in(&symbols, &format!("{story} invite guests"));
+        assert!(long.evidence < 1.0, "{long:?}");
+        assert_eq!(long.words, 2);
     }
 
     #[test]

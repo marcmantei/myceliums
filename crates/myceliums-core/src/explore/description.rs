@@ -28,6 +28,8 @@ pub(super) struct Described {
     /// from 0 to 1: a word that few symbols mention counts more. 0 for
     /// anything but functions and types.
     pub(super) shares: Vec<f64>,
+    /// How many words of the question that are.
+    pub(super) words: Vec<usize>,
     /// What saying all of it counts: the rarity of its words, added up.
     pub(super) whole: f64,
     /// The functions and types of the index.
@@ -35,20 +37,30 @@ pub(super) struct Described {
 }
 
 pub(super) fn described(symbols: &[CodeSymbol], question: &Question) -> Described {
-    let words = question.terms.len();
+    let terms = question.terms.len();
     let mentions = search_threads::map_init(symbols, PathMentions::default, |path, symbol| {
         is_navigable(&symbol.kind).then(|| mentions(symbol, question, path))
     });
     let described = mentions.iter().flatten();
     let candidates = described.clone().count();
     let symbols_total = candidates as f64;
-    let rarity: Vec<f64> = (0..words)
+    let rarity: Vec<f64> = (0..terms)
         .map(|word| {
             let mentioning = described.clone().filter(|m| m[word] > 0.0).count() as f64;
             ((symbols_total - mentioning + 0.5) / (mentioning + 0.5) + 1.0).ln()
         })
         .collect();
     let whole: f64 = rarity.iter().sum();
+    let words = mentions
+        .iter()
+        .map(|mentions| {
+            mentions
+                .iter()
+                .flatten()
+                .filter(|said| **said > 0.0)
+                .count()
+        })
+        .collect();
     let shares = mentions
         .iter()
         .map(|mentions| match mentions {
@@ -61,17 +73,10 @@ pub(super) fn described(symbols: &[CodeSymbol], question: &Question) -> Describe
         .collect();
     Described {
         shares,
+        words,
         whole,
         candidates,
     }
-}
-
-/// How many words of `question` the description of `symbol` says.
-pub(super) fn words_said(symbol: &CodeSymbol, question: &Question) -> usize {
-    mentions(symbol, question, &mut PathMentions::default())
-        .iter()
-        .filter(|said| **said > 0.0)
-        .count()
 }
 
 /// What the path of the last symbol read says: the symbols of a file follow
