@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search code – mycelium graph explorer</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f7f7fa, #14141f);
+    --tile: light-dark(#ffffff, #1d1d2c);
+    --line: light-dark(#dcdce6, #32324a);
+    --text: light-dark(#1c1c28, #e6e6f0);
+    --quiet: light-dark(#5d5d72, #a0a0b8);
+    --accent: light-dark(#c42743, #ff6b84);
+    --good: light-dark(#1d7a46, #5fd08f);
+    --warn: light-dark(#8a5a00, #f0b429);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  a { color: var(--accent); }
+  header { display: flex; gap: 16px; align-items: baseline; padding: 16px 24px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 8px; }
+  .page { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 24px; padding: 24px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 800px) { .page { grid-template-columns: minmax(0, 1fr); padding: 16px; } }
+  form { display: flex; gap: 8px; }
+  input[type=search] { flex: 1; min-width: 0; font: inherit; padding: 10px 12px; color: inherit; background: var(--tile); border: 1px solid var(--line); border-radius: 8px; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  form button { padding: 10px 16px; background: var(--accent); color: light-dark(#fff, #14141f); border: 0; border-radius: 8px; font-weight: 600; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #repos { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+  #repos button { width: 100%; text-align: left; padding: 8px 12px; background: none; border: 1px solid transparent; border-radius: 8px; }
+  #repos button:hover { background: var(--tile); }
+  #repos button[aria-pressed=true] { background: var(--tile); border-color: var(--accent); }
+  .name { display: block; font-weight: 600; overflow-wrap: anywhere; }
+  .state, .quiet { display: block; font-size: 13px; color: var(--quiet); }
+  .state.current { color: var(--good); }
+  .state.behind, .state.failed { color: var(--warn); }
+  #summary { margin: 16px 0; color: var(--quiet); }
+  article { background: var(--tile); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; overflow: hidden; }
+  article header { display: block; padding: 10px 14px; }
+  article h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+  .place { font-size: 13px; color: var(--quiet); overflow-wrap: anywhere; }
+  pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; tab-size: 4; }
+  .more { padding: 0 14px 12px; font-size: 13px; color: var(--quiet); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Search code</h1>
+  <a href="/">Graph explorer</a>
+</header>
+<div class="page">
+  <nav aria-labelledby="repos-title">
+    <h2 id="repos-title">Repositories</h2>
+    <ul id="repos"></ul>
+  </nav>
+  <main>
+    <form role="search">
+      <input type="search" name="q" aria-label="Words or names to search for" placeholder="parse config, verifySignature, …" autofocus required>
+      <button>Search</button>
+    </form>
+    <p id="summary" role="status">Words are matched in names, signatures and code. Choose a repository on the left, or search all of them.</p>
+    <div id="hits"></div>
+  </main>
+</div>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const form = document.querySelector('form');
+// The address holds the search, so it can be kept and passed on.
+const address = new URLSearchParams(location.search);
+let chosen = address.get('repo') || '';   // repository id; empty: all
+let latest = 0;    // number of the latest search: an older answer is dropped
+
+/** An element with text; source code is never parsed as HTML. */
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+async function ask(url) {
+  const answer = await fetch(url);
+  const body = await answer.json().catch(() => ({}));
+  if (!answer.ok) throw new Error([body.error, body.next].filter(Boolean).join(' – ') || answer.statusText);
+  return body;
+}
+
+function stateOf(freshness) {
+  const when = new Date(freshness.analyzed_at).toLocaleString();
+  if (freshness.outdated_format) return `Written by an older version, analyze it again (${when})`;
+  switch (freshness.state) {
+    case 'current': return `Current, analyzed ${when}`;
+    case 'behind': return `Behind: ${freshness.changed_files === 1 ? '1 file' : freshness.changed_files + ' files'} changed since ${when}`;
+    default: return `Directory not readable, analyzed ${when}`;
+  }
+}
+
+function addRepository(id, name, detail) {
+  const button = element('button');
+  button.type = 'button';
+  button.setAttribute('aria-pressed', String(id === chosen));
+  button.append(element('span', 'name', name), element('span', 'quiet', detail));
+  button.onclick = () => {
+    chosen = id;
+    for (const other of byId('repos').querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
+    if (form.q.value.trim()) search();
+  };
+  const item = element('li');
+  item.append(button);
+  byId('repos').append(item);
+  return button;
+}
+
+async function listRepositories() {
+  const repos = await ask('/api/repos');
+  addRepository('', 'All repositories', `${repos.length} indexed`);
+  const states = repos.map(repo => {
+    const button = addRepository(repo.id, repo.name, `${repo.symbol_count.toLocaleString()} symbols in ${repo.file_count.toLocaleString()} files`);
+    button.title = repo.path;
+    const state = element('span', 'state', 'Checking the index …');
+    button.append(state);
+    return { repo, state };
+  });
+  // One after the other: a check reads the files of the project.
+  for (const { repo, state } of states) {
+    try {
+      const freshness = await ask(`/api/repos/${encodeURIComponent(repo.id)}/freshness`);
+      state.textContent = stateOf(freshness);
+      state.classList.add(freshness.outdated_format ? 'behind' : freshness.state);
+    } catch (error) {
+      state.textContent = `Index not readable: ${error.message}`;
+      state.classList.add('failed');
+    }
+  }
+}
+
+function showHit(hit) {
+  const card = element('article');
+  const head = element('header');
+  head.append(
+    element('h2', '', hit.qualified_name),
+    element('span', 'place', `${hit.kind} · ${hit.repo_name} · ${hit.file_path}:${hit.start_line}–${hit.end_line}`));
+  const code = element('pre');
+  code.tabIndex = 0;
+  code.append(element('code', '', hit.code));
+  card.append(head, code);
+  if (hit.more_lines) card.append(element('div', 'more', `${hit.more_lines} more lines`));
+  byId('hits').append(card);
+}
+
+async function search() {
+  const number = ++latest;
+  const words = new URLSearchParams({ q: form.q.value, repo: chosen });
+  history.replaceState(null, '', `?${words}`);
+  byId('summary').textContent = 'Searching …';
+  try {
+    const answer = await ask(`/api/search?${words}`);
+    if (number !== latest) return;
+    byId('hits').replaceChildren();
+    const where = answer.searched === 1 ? '1 repository' : `${answer.searched} repositories`;
+    byId('summary').textContent = [
+      answer.hits.length ? `The best ${answer.hits.length} matches in ${where}.` : `No match in ${where}.`,
+      ...answer.notices].join(' ');
+    answer.hits.forEach(showHit);
+  } catch (error) {
+    if (number !== latest) return;
+    byId('hits').replaceChildren();
+    byId('summary').textContent = `The search failed: ${error.message}`;
+  }
+}
+
+form.onsubmit = event => { event.preventDefault(); search(); };
+if (address.get('q')) {
+  form.q.value = address.get('q');
+  search();
+}
+listRepositories().catch(error => byId('repos').append(element('li', 'state failed', `Cannot list the repositories: ${error.message}`)));
+</script>
+</body>
+</html>

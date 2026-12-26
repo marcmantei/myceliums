@@ -776,13 +776,21 @@ The server listens on `127.0.0.1` only and rejects requests whose `Host` is
 not loopback (DNS rebinding) or whose `Origin` is a foreign site, so other web
 pages cannot call its API (for example `POST /api/llm/config`).
 
+`/search` searches the code (#221): every hit is shown with its source, in one
+repository or in all of them ([how they are ranked together](mcp-tools.md#all-repositories)),
+and the list beside it says for every repository whether its index is current,
+how many files changed since, or that an older version wrote it. The address
+holds the search, so it can be passed on. The page reads
+`GET /api/search?q=...&repo=<id>&limit=20` (all repositories without `repo`) and
+`GET /api/repos/{repo_id}/freshness`.
+
 Its search endpoints rank test code below product code, like `myc search`
 and `search_code` (#150): `GET /api/v1/graph/search/{repo_id}?q=...`
 (semantic search), the semantic neighbours of
 `GET /api/v1/graph/nodes/{repo_id}/{node_id}` and the keyword matches of
 `POST /api/repos/{repo_id}/knowledge` take `tests=demote` (default),
 `tests=include` or `tests=prefer` as a query parameter, and echo the
-ranking used in a `tests` field. On an index built before test code was
+ranking used in a `tests` field; `GET /api/search` takes it too. On an index built before test code was
 classified the search answers carry a `notice` saying that nothing was
 reordered.
 
