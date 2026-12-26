@@ -6,13 +6,15 @@ Two comparisons, each with a rule registered in ``evals/agent/README.md`` before
 * **the prompt hook**, over the questions it answers with source: ``C`` against ``C-no-prompt-hook``. On the other
   questions the two are the same setup, so the arm without the hook does not run there.
 
-A question is one pair. Quality is the share of the labelled symbols an answer names (``grading.names_symbol``).
+A question is one pair; the mean counts where an arm ran it twice. Quality is the share of the labelled symbols an answer names (``grading.names_symbol``).
 Like :mod:`aeval.report`, the output is a deterministic function of the committed files.
 """
 
 from __future__ import annotations
 
 import json
+from collections import defaultdict
+from statistics import mean
 
 from . import config
 from .report import _fmt, _fmt_diff, _fmt_ratio
@@ -39,9 +41,12 @@ METRICS = [
 SHARES = (NAMED, "any")
 
 
-def compare(sessions: dict, questions: list[str], arm: str, other: str, n_resamples: int) -> dict[str, PairedCI]:
-    return {key: paired_bootstrap([(value(sessions[q, arm]), value(sessions[q, other])) for q in questions], n_resamples)
-            for key, _, _, value in METRICS}
+def compare(sessions: dict[tuple, list[dict]], questions: list[str], arm: str, other: str,
+            n_resamples: int) -> dict[str, PairedCI]:
+    """``sessions`` holds the repetitions per question and arm."""
+    def pairs(value):
+        return [tuple(mean(value(r) for r in sessions[q, a]) for a in (arm, other)) for q in questions]
+    return {key: paired_bootstrap(pairs(value), n_resamples) for key, _, _, value in METRICS}
 
 
 def setup_verdict(pairs: dict[str, PairedCI]) -> str:
@@ -83,10 +88,12 @@ def render(label: str, n_resamples: int = 10_000) -> tuple[str, dict]:
 
 
 def report(label: str, meta: dict, tasks: list[dict], rows: list[dict], n_resamples: int = 10_000) -> tuple[str, dict]:
-    sessions = {(r["task_id"], r["condition"]): r for r in rows}
+    sessions = defaultdict(list)
+    for r in sorted(rows, key=lambda r: r["rep"]):
+        sessions[r["task_id"], r["condition"]].append(r)
     questions = [t["id"] for t in tasks]
     answered = [q for q in questions if (q, "C-no-prompt-hook") in sessions]
-    silent = [q for q in answered if not sessions[q, "C"]["hook_prompt_answers"]]
+    silent = [q for q in answered if not all(r["hook_prompt_answers"] for r in sessions[q, "C"])]
     if silent:
         raise SystemExit(f"{label}: the hook was silent on questions the plan says it answers: {silent}")
     setup = compare(sessions, questions, "C", "none", n_resamples)
@@ -116,13 +123,14 @@ def report(label: str, meta: dict, tasks: list[dict], rows: list[dict], n_resamp
         *_table(hook, "`C`", "`C` without the hook", without), "",
         f"**Rule 2: {hook_verdict(hook)}.** The last column compares `C` with `C` without the hook.", "",
         "## Every question", "",
-        "Labelled symbols named, cost in USD and model calls per arm.", "",
+        "Labelled symbols named, cost in USD and model calls, per session.", "",
         "| Question | Repository | `none` | `C` | `C` without the hook |", "|---|---|---:|---:|---:|",
     ]
     for t in tasks:
         cells = []
         for arm in ("none", "C", "C-no-prompt-hook"):
-            r = sessions.get((t["id"], arm))
-            cells.append(f"{r['tp']}/{r['n_gold']} · {r['cost_usd'] or 0:.3f} · {r['api_calls']}" if r else "–")
+            ran = sessions.get((t["id"], arm), [])
+            cells.append("; ".join(f"{r['tp']}/{r['n_gold']} · {r['cost_usd'] or 0:.3f} · {r['api_calls']}" for r in ran)
+                         or "–")
         lines.append(f"| {t['question']} | {t['repo']} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n", summary

@@ -100,15 +100,18 @@ async fn answer(
     let fit = explorer.fit(prompt.question());
     if !prompt.is_about(fit) {
         return Ok(Err(format!(
-            "the index does not fit the prompt: one symbol says {} of its words, {:.0} % by weight",
+            "the index does not fit the prompt: one symbol says {} of its words ({:.0} % by weight, \
+             evidence {:.1}), {:.0} % of the symbols that fit best are in one file",
             fit.words,
-            fit.share * 100.0
+            fit.share * 100.0,
+            fit.evidence,
+            fit.in_one_file * 100.0
         )));
     }
     let answer = explorer.explore(
         prompt.question(),
         &[],
-        &WorkingTree::around(Some(cwd), &info.path),
+        &WorkingTree::around(Some(cwd), info, &registry),
         &ExploreOptions::with_max_chars(ANSWER_CHARS),
     );
     if answer.files.is_empty() {

@@ -443,17 +443,36 @@ and what else depends on them. So it starts with the code instead of a search
 for it. The text stays below 10,000 characters; Claude Code would move a longer
 one into a file.
 
-The index decides, not the tone of the prompt. A prompt gets source when it
-names a symbol or a file of the project, or when one symbol says at least 40 %
-of its words (rare words count more) in its name, path and doc comment, and at
-least two of them; one is enough for "how does X work" and "explain X". German
-prompts are read through a glossary of programming words (`speichern` is also
-`save` and `store`). Everything else gets nothing: "go on", "commit this", slash
-commands, questions about something the project does not have, texts above 2,000
-characters. Pasted text, code fences, quotes and messages of other agents are
-not read as part of the question.
+The index decides, not the tone of the prompt. A prompt gets source when
 
-@TRIGGER@
+- it names a symbol or a file of the project, or
+- one symbol says several of its words in its name, path and doc comment, and
+  these are so rare together that chance does not explain it in an index of
+  this size, or
+- one symbol says at least 40 % of its words (rare words count more) and at
+  least two of them, and more than half of the symbols that fit as well are in
+  one file. One word is enough for "how does X work" and "explain X".
+
+German prompts are read through a glossary of programming words (`speichern` is
+also `save` and `store`). Everything else gets nothing: "go on", "commit this",
+slash commands, questions about something the project does not have, texts above
+2,000 characters. Pasted text, code fences, quotes and messages of other agents
+are not read as part of the question.
+
+The hook is built to stay silent when in doubt, because text that is added to a
+prompt is read again with every later step of the session. On 96 labelled
+prompts that were not used to choose the rule, half of them German, 24 got
+source, 23 of these rightly. That is 23 of the 48 prompts about code; for the
+others the agent still has `explore_code`. The 48 prompts about something else
+got source 3 times in 288 tries over six indexes with 801 to 43,218 functions
+and types
+([method](../../crates/myceliums-benchmarks/benchmarks/METHODOLOGY.md#which-prompts-get-source-218)).
+What a project has several times, in copies or in several languages, is found
+less often, because no one file has most of it.
+
+A prompt that gets nothing waits 0.02 s in a small repository, 0.06 s in one
+with 19,500 symbols and 0.18 s in one with 55,600; one that gets source, 0.03 s,
+0.08 s and 0.23 s (Mac mini M4).
 
 The hook never blocks a prompt. It exits 0 on any failure and gives up silently
 after 1.5 s (`MYC_HOOK_DEADLINE_MS` changes the limit; `MYC_HOOK_DEBUG=1` prints

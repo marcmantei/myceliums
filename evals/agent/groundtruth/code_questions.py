@@ -11,7 +11,8 @@ tool and the hook the run is about.
 
 ``plan`` asks the hook about every question, with the index the sessions use. The arm without the hook runs only on
 the questions the hook answers: on the others it is the same setup as ``C``. Each question is one block of sessions;
-the arms take turns in being first.
+the arms take turns in being first. A second round repeats the two arms that differ in the hook, as those questions
+are few.
 """
 
 from __future__ import annotations
@@ -100,6 +101,9 @@ def plan(myc: str) -> dict:
         first = turn[len(arms)] % len(arms)
         turn[len(arms)] += 1
         sessions += [{"task": task, "condition": arm, "rep": 1} for arm in arms[first:] + arms[:first]]
+    for i, task in enumerate(t for t in blocks if t in answered):
+        arms = ["C", "C-no-prompt-hook"]
+        sessions += [{"task": task, "condition": arm, "rep": 2} for arm in (arms if i % 2 else reversed(arms))]
     return {"seed": SEED, "answered_by_the_hook": answered, "sessions": sessions}
 
 

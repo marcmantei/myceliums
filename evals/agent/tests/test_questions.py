@@ -37,14 +37,18 @@ class Questions(unittest.TestCase):
                 mock.patch.object(code_questions.config, "load_repos", return_value=Counter()), \
                 mock.patch.object(code_questions, "is_answered", lambda t, *_: t["id"] in answered):
             plan = code_questions.plan("myc")
-        blocks = {}
+        blocks, again = {}, {}
         for s in plan["sessions"]:
-            blocks.setdefault(s["task"], []).append(s["condition"])
+            (blocks if s["rep"] == 1 else again).setdefault(s["task"], []).append(s["condition"])
         self.assertEqual(len(blocks), 25)
         for task, arms in blocks.items():
             self.assertEqual("C-no-prompt-hook" in arms, task in answered)
         first = Counter(arms[0] for arms in blocks.values() if len(arms) == 3)
         self.assertEqual(set(first.values()), {4})
+        # The second round is only for what the hook changes.
+        self.assertEqual(set(again), answered)
+        self.assertEqual({tuple(sorted(arms)) for arms in again.values()}, {("C", "C-no-prompt-hook")})
+        self.assertEqual(Counter(arms[0] for arms in again.values()), {"C": 6, "C-no-prompt-hook": 6})
 
 
 class NamedSymbols(unittest.TestCase):
@@ -105,8 +109,9 @@ class CostLimit(unittest.TestCase):
             self.assertEqual(runner.spent_usd(), 0.75)
 
 
-def _session(task: str, arm: str, named: int, cost: float) -> dict:
-    return {"run_id": f"{task}__{arm}__r1", "task_id": task, "condition": arm, "status": "ok", "tp": named, "n_gold": 2,
+def _session(task: str, arm: str, named: int, cost: float, rep: int = 1) -> dict:
+    return {"run_id": f"{task}__{arm}__r{rep}", "task_id": task, "condition": arm, "rep": rep, "status": "ok",
+            "tp": named, "n_gold": 2,
             "recall": named / 2, "cost_usd": cost, "total_input_tokens": 1000, "output_tokens": 100, "api_calls": 3,
             "tool_calls": 2, "wall_s": 9.0, "hook_prompt_answers": 1 if arm == "C" else 0}
 
@@ -133,6 +138,16 @@ class Rules(unittest.TestCase):
 
     def test_dearer(self):
         self.assertEqual(self.verdicts((2, 0.10), (2, 0.12), (2, 0.11)), ("costs more", "only on request"))
+
+    def test_the_mean_counts_where_an_arm_ran_twice(self):
+        tasks = [{"id": f"q{i}", "repo": "gin", "question": "q"} for i in range(4)]
+        rows = [_session(t["id"], arm, 1, 0.1) for t in tasks for arm in ("none", "C", "C-no-prompt-hook")]
+        rows += [_session(t["id"], "C", 2, 0.3, rep=2) for t in tasks]
+        text, summary = report("unit", self.META, tasks, rows, n_resamples=50)
+        pairs = summary["setup"]["pairs"]
+        self.assertAlmostEqual(pairs["named"]["a_mean"], 0.75)
+        self.assertAlmostEqual(pairs["cost_usd"]["a_mean"], 0.2)
+        self.assertIn("1/2 · 0.100 · 3; 2/2 · 0.300 · 3", text)
 
     def test_a_silent_hook_does_not_pass_as_an_answer(self):
         rows = [_session("q", arm, 1, 0.1) for arm in ("none", "C", "C-no-prompt-hook")]

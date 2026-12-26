@@ -1114,6 +1114,64 @@ into each index, the dev figures for at least one label fell to 0.531
 before the finished one). Whether an agent then needs fewer steps is a question
 for the [agent benchmark](../../../evals/agent/README.md), not for this one.
 
+## Which prompts get source (#218)
+
+`myc hook-prompt` runs with every prompt to a coding agent and adds an
+`explore_code` answer to those that ask about the project's code. Whether it
+picks the right ones is measured with `prompt-eval`:
+
+```bash
+crates/myceliums-benchmarks/real-repos/fetch.sh
+cargo run -p myceliums-benchmarks --release --bin prompt-eval -- --misses   # dev split
+```
+
+**The prompts.** [`real-repos/prompts.json`](../real-repos/prompts.json): 224
+prompts as developers type them, half English, half German, half of them about
+the code of the repository they are typed in (requests, flask, gin, hono), half
+about something else ("commit this", "how do I install docker", "why did you
+stop?"). An agent wrote and labelled them; the 96 of the held-out split were
+written by a second agent that saw neither the rule nor the dev split.
+
+**What is counted.** In the index of a prompt's own repository: how many of the
+prompts that get source ask about code (precision), and how many of those that
+ask about code get it (recall). And in every index: how many of the prompts
+about no code get source. The larger an index, the more it says by chance, so
+the second count also runs in the index of this repository and of any checkout
+given with `--repo`.
+
+| Prompts, in their own repository | Asked | Got source | Precision | Recall |
+|---|---:|---:|---:|---:|
+| dev, English | 64 | 23 | 1.000 | 0.719 |
+| dev, German | 64 | 18 | 1.000 | 0.562 |
+| **held-out**, English | 48 | 12 | 1.000 | 0.500 |
+| **held-out**, German | 48 | 12 | 0.917 | 0.458 |
+| **held-out, all** | 96 | 24 | 0.958 | 0.479 |
+
+| Prompts about no code, in the index of | Functions and types | dev (64) | held-out (48) |
+|---|---:|---:|---:|
+| requests | 801 | 0 | 1 |
+| flask | 1,574 | 0 | 0 |
+| gin | 1,563 | 0 | 0 |
+| hono | 2,788 | 0 | 2 |
+| this repository | 18,270 | 0 | 0 |
+| a private repository | 43,218 | 0 | 0 |
+
+**How the rule was chosen.** On the dev split, in these six indexes. A first
+rule asked only whether one symbol says two of the prompt's words and 40 % of
+their weight. It passed the held-out split with the same two figures (0.958 and
+0.479), measured in the prompts' own small repositories. But in the two large
+indexes the 64 dev prompts about no code got source 28 times in 128 tries: among
+40,000 functions there is one that says "open" and "request". So the final rule
+also asks how rare the words are together, against the number of symbols, and
+whether the symbols that fit are in one place. The held-out split was then run a
+second time, once, with this rule.
+
+**What the numbers do not say.** The prompts were written for this test, not
+collected from users, and their repositories are small and well known. A prompt
+that names a symbol of the repository always gets source; without these the
+recall would be lower. Whether the added source helps an agent is measured
+in the [agent benchmark](../../../evals/agent/README.md#questions-about-code-and-the-prompt-hook-218).
+
 ## Embedding model, document template and chunking (#157)
 
 Until #157 the semantic leg was one vector per symbol from

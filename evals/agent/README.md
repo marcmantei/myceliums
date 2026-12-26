@@ -2341,16 +2341,18 @@ whether every sentence in it is true.
 |---|---|---:|
 | `none` | Claude Code's own tools | 25 |
 | `C` | what `myc setup-claude --no-agent` installs: MCP server, routing block, hooks | 25 |
-| `C-no-prompt-hook` | `C` with `--no-prompt-hook` | 12 |
+| `C-no-prompt-hook` | `C` with `--no-prompt-hook` | 10 |
 
-`C-no-prompt-hook` runs on the questions that the hook answers. On the other 13
-it is the same setup as `C`. One repetition; `claude-sonnet-5-6` at medium effort; `Bash` in every
-arm; at most 40 turns; three sessions at a time. The sessions of one question
-follow each other, and the arms take turns in being first
+`C-no-prompt-hook` runs on the 10 questions that the hook answers; on the other
+15 it is the same setup as `C`. Because these are few, `C` and
+`C-no-prompt-hook` run twice there; all else runs once: 80 sessions.
+`claude-sonnet-5-6` at medium effort; `Bash` in every arm; at most 40 turns;
+three sessions at a time. The sessions of one question follow each other, the
+arms take turns in being first, and the second round comes last
 ([`groundtruth/questions_plan_218.json`](groundtruth/questions_plan_218.json)).
 
-**Rules.** A question is one pair; intervals are 95 % paired-bootstrap
-intervals over the questions.
+**Rules.** A question is one pair, with the mean where an arm ran twice;
+intervals are 95 % paired-bootstrap intervals over the questions.
 
 1. *The setup*: `C` against `none`, all questions. It **pays off** when the
    upper end of the cost ratio's interval is below 1 and the lower end of the
@@ -2360,20 +2362,21 @@ intervals over the questions.
 2. *The hook*: `C` against `C-no-prompt-hook`, the questions it answers. It is
    installed **by default** when the mean share of named symbols is lower by at
    most 5 points and the mean cost ratio is at most 1.00, else **only on
-   request**. These are point estimates: 12 questions give no narrow interval,
+   request**. These are point estimates: 10 questions give no narrow interval,
    and a default needs a decision either way.
 
 A session that ends without an answer names nothing. The run starts no session
-once its sessions have cost $10 (`--max-cost`), and never more than 80. The
-result is reported here and in the pull request, whatever it is.
+once its sessions have cost $10 (`--max-cost`), and never more than 90, retries
+after an error of the API included. The result is reported here and in the pull
+request, whatever it is.
 
 ```bash
 export AEVAL_TASKS=$PWD/evals/agent/tasks/tasks-questions.json
 python3 evals/agent/agent_eval.py fetch && python3 evals/agent/agent_eval.py index --myc $MYC
 python3 evals/agent/groundtruth/code_questions.py plan --myc $MYC > evals/agent/groundtruth/questions_plan_218.json
 python3 evals/agent/agent_eval.py run --label 2026-12-26-questions --plan evals/agent/groundtruth/questions_plan_218.json \
-    --conditions none,C,C-no-prompt-hook --reps 1 --model claude-sonnet-5-6 --effort medium --bash --max-turns 40 \
-    --max-sessions 80 --max-cost 10 --myc $MYC      # with --mock-api first: the same sessions without a model
+    --conditions none,C,C-no-prompt-hook --reps 2 --model claude-sonnet-5-6 --effort medium --bash --max-turns 40 \
+    --concurrency 3 --max-sessions 90 --max-cost 10 --myc $MYC      # with --mock-api first: the same sessions without a model
 ```
 
 ## Replaying myceliums calls (#181)

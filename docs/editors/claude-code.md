@@ -203,8 +203,9 @@ echo '{"hook_event_name":"UserPromptSubmit","cwd":"'"$PWD"'","prompt":"how does 
   | MYC_HOOK_DEBUG=1 myc hook-prompt
 ```
 
-It adds nothing when no symbol says enough of the prompt's words, when no index
-covers `cwd` (`myc list`), or when the answer took longer than its deadline
+It adds nothing when the index does not fit the prompt
+([the rule](../guides/agent-integration.md#3-prompt-hook)), when no index covers
+`cwd` (`myc list`), or when the answer took longer than its deadline
 (1,500 ms; `MYC_HOOK_DEADLINE_MS` changes it). The agent can still call
 `explore_code`. `myc setup-claude --no-prompt-hook` removes the hook.
 
