@@ -68,6 +68,7 @@
 
 use crate::error::Result;
 use anyhow::Context;
+use myceliums_storage::{RepoInfo, RepoRegistry};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -174,6 +175,17 @@ pub fn remove_index(live: &Path) -> std::io::Result<()> {
     }
     let data_root = live.parent().unwrap_or(Path::new("."));
     remove_entry(live, data_root)
+}
+
+/// Deletes the index of `repo_id` below `data_dir` and its entry in the
+/// registry, which is returned. The caller holds the repository's analysis
+/// lock: an analysis that ends later would bring the index back.
+pub fn delete_index(data_dir: &Path, repo_id: &str) -> Result<Option<RepoInfo>> {
+    RepoRegistry::validate_repo_id(repo_id).map_err(anyhow::Error::from)?;
+    let registry = data_dir.join("repos.json");
+    let info = RepoRegistry::update(&registry, |registry| registry.remove(repo_id))?;
+    remove_index(&RepoRegistry::repo_db_path(data_dir, repo_id))?;
+    Ok(info)
 }
 
 /// The `<pid>-…` suffix of a `build-`, `old-` or `swap-` entry.

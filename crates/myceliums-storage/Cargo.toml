@@ -23,6 +23,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 futures = "0.3"
+# Already in the build through lance (tantivy).
+fs4 = "0.8"
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -11,13 +11,13 @@ Analyze a codebase and build its knowledge graph. Parses source files, extracts 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `<path>` | positional, required | | Path to the project directory |
-| `--force` | bool | `false` | Force full re-analysis even if cache is fresh |
-| `--max-age` | integer (minutes) | `60` | Maximum cache age in minutes before triggering re-analysis |
+| `--force` | bool | `false` | Analyze even if the index is current |
+| `--max-age` | integer (minutes) | `60` | Analyze an index older than this again even if no file changed. One that is younger, and has seen every change, is kept |
 | `--skip-embeddings` | bool | `false` | Skip embedding generation (much faster, BM25 and Cypher still work). Symbols the previous index embedded keep their vectors, and a new worktree or clone takes those of the other checkouts; new and changed symbols have none |
 | `--strict-embeddings` | bool | `false` | Exit non-zero unless the index is fully embedded (for CI — see [Embedding accounting](#embedding-accounting)). Conflicts with `--skip-embeddings` |
 | `--skip-communities` | bool | `false` | Skip community detection (as `[community] enabled = false` does). Search, callers/callees, impact and flows do not need it; the community tools have nothing to list and say why |
 | `--scip` | file, repeatable | | [SCIP index](../guides/scip-indexes.md) of the project: a compiler then decides which symbol the calls in the files it covers mean. Analyzes even if the cache is fresh. To use it every time, set `[analysis] scip` in `.myceliums.toml` |
-| `--watch` | bool | `false` | Watch for file changes and re-index incrementally |
+| `--watch` | bool | `false` | Stay, and update the index after every save. Questions bring it up to date [by themselves](../guides/current-index.md); this is for what asks none, like the web dashboard, and for projects whose analysis takes too long to run before an answer |
 | `--no-git-check` | bool | `false` | Allow analyzing directories without a `.git` repository |
 
 ```bash
@@ -30,7 +30,7 @@ myc analyze /path/to/project --force --skip-embeddings
 # Let the compiler's index decide the calls
 myc analyze /path/to/project --scip /path/to/project/index.scip
 
-# Watch mode for continuous re-indexing
+# Stay, and update the index after every save
 myc analyze /path/to/project --watch
 
 # CI: fail the build if the index is only partially embedded
@@ -93,7 +93,7 @@ index is reported explicitly:
 
 ### `myc session`
 
-Interactive session setup: checks cache freshness, prompts for analysis if data is stale or missing. Designed for editor integrations that run at session start.
+Interactive session setup: checks whether the index is current, and asks before it analyzes if it is not or if there is none. Designed for editor integrations that run at session start.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
@@ -107,14 +107,16 @@ Interactive session setup: checks cache freshness, prompts for analysis if data 
 # Interactive session in current directory
 myc session
 
-# Claude Code SessionStart hook: one JSON object on stdout; a missing or
-# stale index is rebuilt by a detached `myc analyze` (log under
+# Claude Code SessionStart hook: one JSON object on stdout. A detached
+# `myc analyze` builds an index that is missing or behind (log under
 # ~/.myceliums/logs/), so this returns at once
 myc session /path/to/project --yes
 ```
 
-Session bootstrap skips embedding generation by default so startup stays fast;
-`myc analyze . --force` adds semantic vectors later. Pass `--strict-embeddings`
+Session bootstrap runs no model by default so startup stays fast. A first index
+then has no vectors; `myc analyze . --force` adds them. An index that has vectors
+keeps those of unchanged symbols, and the MCP server embeds the others in the
+background. Pass `--strict-embeddings`
 to opt into the slower, verified path — the session then generates vectors and
 fails if the resulting index is not fully embedded.
 
@@ -262,7 +264,7 @@ myc impact src/query.rs --json
 
 ### `myc callers` / `myc callees`
 
-Compact, one-shot answers for agents and hooks: the callers (or callees) of a symbol with file:line, ending with the index freshness (`index: abc1234 = HEAD`). An ambiguous name lists its candidate definitions with file:line (exit code 2); an unknown name suggests similar ones (exit code 1). Without `--repo`, the index covering the working directory is used, never another repository.
+Compact, one-shot answers for agents and hooks: the callers (or callees) of a symbol with file:line, ending with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files that changed since the analysis are [read first](../guides/current-index.md). An ambiguous name lists its candidate definitions with file:line (exit code 2); an unknown name suggests similar ones (exit code 1). Without `--repo`, the index covering the working directory is used, never another repository.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
@@ -708,7 +710,7 @@ Access control for the HTTP transport:
 
 ### `myc hook`
 
-Manage git hooks for automatic knowledge-graph rebuilding on commit/checkout.
+Manage git hooks that analyze after a commit or a checkout. Answers do not need them, since a question [brings the index up to date](../guides/current-index.md) itself; they spare the first question after a commit the wait.
 
 | Subcommand | Description |
 |------------|-------------|

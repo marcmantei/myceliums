@@ -3,11 +3,12 @@
 //!
 //! `setup-claude` writes `.mcp.json` and `.claude/` after the index was built,
 //! and removes the routing block an older version left in `CLAUDE.md` (#200).
-//! None of it changes what the analysis indexes, so the `Index:` line must not call the index stale and
-//! the `analyze` tool must answer from the cache instead of re-indexing
-//! (which once ran into the client's 300 s timeout). An edit to CLAUDE.md
-//! outside the block is still a change.
+//! None of it changes what the analysis indexes, so a question must not bring
+//! the index up to date (#184) and the `analyze` tool must answer from the
+//! cache instead of re-indexing (which once ran into the client's 300 s
+//! timeout). An edit to CLAUDE.md outside the block is still a change.
 
+use myceliums_storage::RepoRegistry;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -188,15 +189,21 @@ fn analyze_then_setup_claude(commit_memory: bool) {
     let memory = std::fs::read_to_string(project.join("CLAUDE.md")).unwrap();
     assert_eq!(memory, notes, "the block moved to .claude/rules");
 
+    let analyzed_at = || {
+        let registry = RepoRegistry::load(&data.path().join("repos.json")).unwrap();
+        registry.list()[0].analyzed_at.clone()
+    };
+    let before = analyzed_at();
     let (line, analyze) = index_line_and_analyze(data.path(), &project);
     assert!(
         line.ends_with("= HEAD, up to date."),
         "committed: {commit_memory}: {line}"
     );
     assert!(analyze.contains("(cached)"), "{analyze}");
+    assert_eq!(analyzed_at(), before, "committed: {commit_memory}");
 
-    // CLAUDE.md is indexed: an edit of its text is a change, and analyze
-    // re-indexes.
+    // CLAUDE.md is indexed: an edit of its text is a change, which the next
+    // question brings into the index.
     std::fs::write(
         project.join("CLAUDE.md"),
         format!("{memory}\nMore notes.\n"),
@@ -204,8 +211,9 @@ fn analyze_then_setup_claude(commit_memory: bool) {
     .unwrap();
     let (line, analyze) = index_line_and_analyze(data.path(), &project);
     assert!(
-        line.contains("1 file changed since indexing"),
+        line.ends_with("= HEAD, up to date."),
         "committed: {commit_memory}: {line}"
     );
-    assert!(analyze.contains("(fresh)"), "{analyze}");
+    assert!(analyze.contains("(cached)"), "{analyze}");
+    assert_ne!(analyzed_at(), before, "committed: {commit_memory}");
 }

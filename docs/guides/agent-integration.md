@@ -151,28 +151,31 @@ They print compact text (or `--json`), keep the text within `--budget`
 estimated tokens (default 2000, `myc explore` 3000; one token is estimated as four characters;
 `--json` returns the same items, which are larger because of the field
 names), and end
-with the index freshness (`index: abc1234 = HEAD`, or a warning when HEAD has
-moved since `myc analyze`). An ambiguous name lists its candidate definitions
+with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files
+that changed since the last analysis, committed or not, are read before the
+answer ([An Index that Follows the Code](current-index.md)). An ambiguous name lists its candidate definitions
 with file:line and exits with code 2; an unknown name suggests similar ones
 and exits with code 1. They read the index that covers the working directory
 and never fall back to another repository.
 
 ## Agents in git worktrees
 
-A worktree next to the project has no index until `analyze` runs in it, and the
-tools say so. For one inside the project (`.claude/worktrees/feature`) the index
-of the project answers: `explore_code` then reads the source from the worktree,
-but calls and callers are those of the main checkout. In both cases `analyze` in
-the worktree gives it an index of its own. That takes seconds, also with vectors:
-it takes them from the other checkouts of the project and embeds only what is
-different (#184). A setup step for new worktrees can run it:
+If the project has an index, a worktree of it gets one of its own with the first
+question an agent asks there, next to the project or inside it
+(`.claude/worktrees/feature`). That takes seconds, also with vectors, because it
+takes them from the other checkouts (#184). From then on the index follows the
+files of the worktree: the agent's own edits, and the commits of others once
+they are merged. A setup step is not needed. The files of a worktree inside the
+project are not in the index of the project.
 
-```bash
-git worktree add ../feature -b feature && myc analyze ../feature
-```
+The index of a project that takes longer than 30 seconds to analyze is not
+created that way, nor with `auto_refresh = false`. Run `myc analyze` in the
+worktree then. Until you do, the index of the main checkout answers in a
+worktree inside the project: `explore_code` reads the source from the worktree,
+but calls and callers are those of the main checkout. In a worktree next to the
+project, the tools say that there is no index.
 
-The files of a worktree inside the project are not in the index of the project.
-`myc delete <repo-id>` removes the index of a worktree that is gone.
+The rules are in [An Index that Follows the Code](current-index.md).
 
 ## `myc setup-claude`
 
@@ -356,17 +359,16 @@ object on stdout in the shape the
 documents:
 
 ```json
-{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"myceliums code graph of repo flask-3735c01f (index: 22d9247 = HEAD). MCP tools for code questions: explore_code, find_callers, impact_of_change, search_code."},"systemMessage":"[myceliums] flask ready | 93 files · 1592 symbols"}
+{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"myceliums code graph of repo flask-3735c01f (index: commit 22d9247 = HEAD, up to date). MCP tools for code questions: explore_code, find_callers, impact_of_change, search_code."},"systemMessage":"[myceliums] flask ready | 93 files · 1592 symbols"}
 ```
 
 - `additionalContext` goes into the model's context before the first prompt:
   the repository id, the index state and the core tools. It is one line of at
   most 280 characters (about 60 tokens), because every session pays for it.
   The index state is one of:
-  - the freshness (`index: <commit> = HEAD`, or a stale warning when HEAD
-    has moved);
-  - `stale, re-indexing in the background; results may lag until done, and
-    new symbols lack embeddings until a full myc analyze`;
+  - the freshness (`index: commit 22d9247 = HEAD, up to date`, or how many
+    files changed since);
+  - `stale, re-indexing in the background; results may lag until done`;
   - `no index of repo … yet, building in the background; … without
     embeddings until a full myc analyze` (the embeddings note is left out
     with `--strict-embeddings`);
@@ -385,8 +387,8 @@ response, so the hook never analyzes in the foreground. It reads the
 registry, runs the cache check and `git rev-parse HEAD` (bounded to 1.5 s),
 then returns: 0.05 to 0.11 s on flask with a debug build, whatever the index
 state. A missing or stale index is rebuilt by a detached `myc analyze .
---force --skip-embeddings` (`--strict-embeddings` when the hook got it). It
-runs in its own session (`setsid`), so it is not tied to the hook's process
+--automatic` (with `--strict-embeddings`, when the hook got it, by `myc analyze .
+--force --strict-embeddings`). It runs in its own session (`setsid`), so it is not tied to the hook's process
 group or terminal, and appends its output to
 `<data dir>/logs/session-<repo id>.log` (cut at 1 MB). It takes the analysis
 lock that MCP `analyze` and `myc analyze` share. If the lock is already held,

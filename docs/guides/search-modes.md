@@ -238,6 +238,9 @@ background, storing what it embedded every 1,024 symbols or 20 seconds: the
 Index line of every result shows the progress, search by meaning covers the
 symbols embedded so far, and an interrupted embedding resumes on the next
 `analyze`.
+A loaded model takes memory, the default one 1.4 GB. `myc mcp` and `myc serve`
+unload it when nobody has used it for one to two minutes; the next search then
+takes a quarter of a second longer.
 A re-index takes over the vectors of unchanged symbols — their chunk vectors
 included — and of unchanged body chunks of changed symbols (#151).
 

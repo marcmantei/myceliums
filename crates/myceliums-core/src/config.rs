@@ -170,6 +170,10 @@ pub struct AnalysisSection {
     /// they cover ([`crate::scip`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scip: Vec<String>,
+    /// Build an index that is behind again before an answer is given from it
+    /// (#184).
+    #[serde(default = "AnalysisSection::default_auto_refresh")]
+    pub auto_refresh: bool,
     /// Deprecated and ignored. Vector search is exact at every size and no ANN
     /// index is built (issue #117); the field was never read before that
     /// either. Still accepted so existing `.myceliums.toml` files parse —
@@ -240,6 +244,7 @@ impl Default for AnalysisSection {
             channel_buffer_size: None,
             use_dsl: false,
             scip: Vec::new(),
+            auto_refresh: true,
             ann_threshold: None,
             embedding_batch_size: Self::default_embedding_batch_size(),
             embedding_batch_tokens: 0,
@@ -248,6 +253,10 @@ impl Default for AnalysisSection {
 }
 
 impl AnalysisSection {
+    fn default_auto_refresh() -> bool {
+        true
+    }
+
     fn default_exclude() -> Vec<String> {
         vec![
             "node_modules/**".into(),
@@ -324,6 +333,13 @@ impl CommunitySection {
 // ── I/O ───────────────────────────────────────────────────────────────
 
 impl ProjectConfig {
+    /// The configuration of the project at `root`; `None` without a
+    /// `.myceliums.toml`.
+    pub fn of_project(root: &Path) -> Result<Option<Self>> {
+        let path = root.join(CONFIG_FILENAME);
+        path.exists().then(|| Self::load(&path)).transpose()
+    }
+
     /// Load a `ProjectConfig` from a `.myceliums.toml` file.
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)

@@ -10,6 +10,7 @@
 //! show, so answers without name references stay as they were.
 
 use crate::navigation;
+use crate::repo::Graph;
 use crate::MyceliumsMcp;
 use myceliums_core::name_refs::{self, NameRefHit};
 use myceliums_storage::CodeSymbol;
@@ -107,27 +108,24 @@ pub(crate) fn render(hits: &[NameRefHit<'_>], subjects: &[&CodeSymbol], way: Way
     out
 }
 
-impl MyceliumsMcp {
-    /// The section for the symbol `name` resolves to in `repo_id`; empty
-    /// when it cannot be read (the answer it is appended to says why).
-    pub(crate) async fn name_refs_of(&self, repo_id: &str, name: &str, way: Way) -> String {
-        let Ok(graph) = self.graph(repo_id).await else {
-            return String::new();
-        };
-        let (Ok(symbols), Ok(relationships)) = (graph.symbols().await, graph.relationships().await)
-        else {
-            return String::new();
-        };
-        match navigation::resolve(&symbols, name) {
-            Ok(subject) => section(&symbols, &relationships, &[subject], way),
-            Err(_) => String::new(),
-        }
+/// The section for the symbol `name` resolves to in `graph`; empty when it
+/// cannot be read (the answer it is appended to says why).
+pub(crate) async fn of_symbol(graph: &Graph<'_>, name: &str, way: Way) -> String {
+    let (Ok(symbols), Ok(relationships)) = (graph.symbols().await, graph.relationships().await)
+    else {
+        return String::new();
+    };
+    match navigation::resolve(&symbols, name) {
+        Ok(subject) => section(&symbols, &relationships, &[subject], way),
+        Err(_) => String::new(),
     }
+}
 
+impl MyceliumsMcp {
     /// The section of an `impact_of_change` answer: places that name the
     /// symbol, or any symbol of the file. None for a diff.
     pub(crate) async fn name_refs_of_impact(&self, params: &crate::ImpactOfChangeParams) -> String {
-        let Ok(graph) = self.graph_for(params.repo_id.as_deref()).await else {
+        let Ok(graph) = self.graph_as_it_is(params.repo_id.as_deref()).await else {
             return String::new();
         };
         let (Ok(symbols), Ok(relationships)) = (graph.symbols().await, graph.relationships().await)

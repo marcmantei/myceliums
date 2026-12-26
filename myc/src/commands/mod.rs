@@ -10,6 +10,7 @@
 pub mod analyze;
 pub mod communities;
 pub mod configure;
+pub mod detached_analysis;
 pub mod diff;
 pub mod doctor;
 pub mod email;

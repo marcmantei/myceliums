@@ -4,19 +4,17 @@
 //! answer the structural questions coding agents ask: which symbol a name
 //! refers to (with candidates when it is ambiguous), who calls it, what it
 //! calls, what depends on a symbol or file, and a token-budgeted context pack
-//! for a free-text task. They hold no store handle and do no I/O except
-//! [`index_freshness`], so the CLI (`myc callers`, `myc callees`,
-//! `myc impact <target>`, `myc context`), the MCP server and the HTTP API can
-//! share one implementation.
+//! for a free-text task. They hold no store handle and do no I/O, so the CLI
+//! (`myc callers`, `myc callees`, `myc impact <target>`, `myc context`), the
+//! MCP server and the HTTP API can share one implementation.
 //!
 //! Output sizes are bounded by a token budget. Tokens are estimated as one
 //! token per four characters of the compact text rendering
 //! ([`estimate_tokens`]); this is an approximation, not a tokenizer.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::Path;
 
-use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, RepoInfo, SymbolKind};
+use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, SymbolKind};
 use serde::Serialize;
 
 use crate::dispatch::{Dispatch, DispatchCut, DispatchIndex, Override, MAX_LISTED_IMPLEMENTATIONS};
@@ -1340,89 +1338,6 @@ pub fn build_context_pack_ranked(
     pack
 }
 
-// ── Freshness ────────────────────────────────────────────────────────
-
-/// How the index relates to the repository's current commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FreshnessState {
-    /// The index was built at the commit HEAD points to. Uncommitted edits
-    /// are not checked.
-    Current,
-    /// HEAD has moved since the index was built.
-    Behind,
-    /// No commit was recorded or git is unavailable.
-    Unknown,
-}
-
-/// Index freshness: the analyzed commit versus the repository's HEAD.
-#[derive(Debug, Clone, Serialize)]
-pub struct IndexFreshness {
-    /// When the index was built (RFC 3339).
-    pub analyzed_at: String,
-    /// Commit the index was built at, if recorded.
-    pub analyzed_commit: Option<String>,
-    /// Commit HEAD points to now, if git could tell.
-    pub head_commit: Option<String>,
-    /// The comparison of the two.
-    pub state: FreshnessState,
-}
-
-impl IndexFreshness {
-    /// Compares a recorded commit with the current HEAD.
-    pub fn compare(analyzed_at: &str, analyzed: Option<&str>, head: Option<&str>) -> Self {
-        let state = match (analyzed, head) {
-            (Some(a), Some(h)) if a == h => FreshnessState::Current,
-            (Some(_), Some(_)) => FreshnessState::Behind,
-            _ => FreshnessState::Unknown,
-        };
-        Self {
-            analyzed_at: analyzed_at.to_string(),
-            analyzed_commit: analyzed.map(str::to_string),
-            head_commit: head.map(str::to_string),
-            state,
-        }
-    }
-
-    /// One line for text output, e.g. `index: abc1234 = HEAD`.
-    pub fn summary(&self) -> String {
-        let short = |c: &str| c.chars().take(7).collect::<String>();
-        match (self.state, &self.analyzed_commit, &self.head_commit) {
-            (FreshnessState::Current, Some(a), _) => format!("index: {} = HEAD", short(a)),
-            (FreshnessState::Behind, Some(a), Some(h)) => format!(
-                "index: {} but HEAD is {}; results may be stale (myc analyze . to refresh)",
-                short(a),
-                short(h)
-            ),
-            _ => format!("index: built {}", self.analyzed_at),
-        }
-    }
-}
-
-/// A git call for the freshness line that takes longer than this is
-/// abandoned: the line is a courtesy and must not stall an answer.
-const FRESHNESS_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// Freshness of a registered repository's index. Runs `git rev-parse HEAD`
-/// in the repository through [`crate::git_read`] (no optional locks, killed
-/// after 1.5 s); any git failure yields [`FreshnessState::Unknown`] rather
-/// than an error.
-pub fn index_freshness(info: &RepoInfo) -> IndexFreshness {
-    let head = crate::git_read::git_read(
-        Path::new(&info.path),
-        &["rev-parse", "HEAD"],
-        FRESHNESS_GIT_TIMEOUT,
-    )
-    .ok()
-    .map(|out| out.trim().to_string())
-    .filter(|commit| !commit.is_empty());
-    IndexFreshness::compare(
-        &info.analyzed_at,
-        info.analyzed_commit.as_deref(),
-        head.as_deref(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1958,19 +1873,5 @@ mod tests {
                 "missing symbols[0].{key}: {first}"
             );
         }
-    }
-
-    #[test]
-    fn freshness_compares_commits() {
-        let cur = IndexFreshness::compare("t", Some("abcdef0123"), Some("abcdef0123"));
-        assert_eq!(cur.state, FreshnessState::Current);
-        assert_eq!(cur.summary(), "index: abcdef0 = HEAD");
-        let behind = IndexFreshness::compare("t", Some("abcdef0123"), Some("1234567890"));
-        assert_eq!(behind.state, FreshnessState::Behind);
-        assert!(behind.summary().contains("HEAD is 1234567"));
-        let unknown = IndexFreshness::compare("2026-11-18T00:00:00Z", None, Some("1234567890"));
-        assert_eq!(unknown.state, FreshnessState::Unknown);
-        assert_eq!(unknown.summary(), "index: built 2026-11-18T00:00:00Z");
-        assert_eq!(serde_json::to_value(cur.state).unwrap(), "current");
     }
 }

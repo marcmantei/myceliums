@@ -1,5 +1,6 @@
 //! `myc export`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo};
 use anyhow::{Context, Result};
 use myceliums_core::{compute_uid_to_community_label, export_graphml, export_neo4j_cypher};
@@ -14,7 +15,7 @@ pub(crate) async fn cmd_export(
     width: u32,
     height: u32,
 ) -> Result<()> {
-    let (_, repo_info) = resolve_repo(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo(repo)?.1).await?;
     let service = graph_service();
     let graph = service.graph(&repo_info.id).await?;
 

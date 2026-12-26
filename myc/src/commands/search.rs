@@ -1,5 +1,6 @@
 //! `myc search`.
 
+use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::{Context, Result};
 use myceliums_core::{
@@ -46,7 +47,7 @@ pub(crate) async fn cmd_search(
     use_explain: bool,
     tests: TestPolicy,
 ) -> Result<()> {
-    let (_, repo_info) = resolve_repo_or_latest(repo)?;
+    let repo_info = refreshed_or_warned(resolve_repo_or_latest(repo).await?).await?;
     if let Some(w) = unclassified_warning(&repo_info, &tests) {
         eprintln!("⚠ {w}");
     }
@@ -253,7 +254,7 @@ pub(crate) async fn cmd_semantic_search(
     limit: usize,
     tests: TestPolicy,
 ) -> Result<()> {
-    let (_, ri) = resolve_repo_or_latest(repo)?;
+    let ri = refreshed_or_warned(resolve_repo_or_latest(repo).await?).await?;
     if let Some(w) = unclassified_warning(&ri, &tests) {
         eprintln!("⚠ {w}");
     }

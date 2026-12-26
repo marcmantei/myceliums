@@ -3,12 +3,13 @@
 use super::session_hook as hook;
 use crate::commands::analyze::{
     check_session_safeguards, cmd_analyze_for_session, enforce_strict_embeddings, EmbeddingPolicy,
+    REFRESH_ADVICE,
 };
 use crate::repo::{data_dir, registry_path};
 use crate::ui::prompt_yes_no;
 use anyhow::{Context, Result};
 use myceliums_core::analyzer::{self};
-use myceliums_core::cache::{self, CacheCheckConfig, CacheDecision};
+use myceliums_core::cache::{self, CacheDecision, DEFAULT_MAX_AGE_MINUTES};
 use myceliums_storage::RepoRegistry;
 use std::path::Path;
 
@@ -95,10 +96,9 @@ pub(crate) async fn cmd_session(
     // Check if analysis already exists and is fresh
     let registry = RepoRegistry::load(&registry_path())?;
     if let Some(repo_info) = registry.get(&repo_id) {
-        let cache_config = CacheCheckConfig::default();
-        match cache::check_cache(repo_info, &abs_path, &cache_config) {
-            CacheDecision::UseCached { reason, .. } => {
-                println!("  Cache:     fresh ({})", reason);
+        match cache::check_cache(repo_info, &data_dir(), DEFAULT_MAX_AGE_MINUTES).await {
+            CacheDecision::UseCached { freshness, .. } => {
+                println!("  Cache:     fresh ({})", freshness.line(REFRESH_ADVICE));
                 println!("  Analyzed:  {}", repo_info.analyzed_at);
                 println!("  Symbols:   {}", repo_info.symbol_count);
                 println!("  Files:     {}", repo_info.file_count);

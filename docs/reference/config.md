@@ -22,11 +22,12 @@ Created with `myc init`. All fields are optional. Omitted fields use their defau
 | `include` | list of strings | `[]` (include all) | Glob patterns for files/directories to include. Empty means include everything |
 | `exclude` | list of strings | see below | Glob patterns for files/directories to exclude |
 | `max_file_size_kb` | integer | `512` | Maximum file size in KB to analyze (0 = no limit) |
-| `parse_timeout_secs` | integer | `30` | Cap on the processor time tree-sitter may spend parsing one file, in seconds (0 = no limit). Time in which the machine does something else does not count. Each file's budget grows with its size: 0.5 s plus 20 ms per KiB (about 1 s for a 25 KiB file, 10.7 s for 512 KiB), never more than this cap, so a small file that trips a pathological case in tree-sitter's error recovery costs half a second, not the full cap. Applies to every tree-sitter parse, including notebook code cells and incremental re-indexing. A file over budget is skipped with a warning and counted as `parse timeout`; a notebook code cell over budget is skipped with a warning only. The per-KiB allowance was calibrated on well-formed code; files with many syntax errors recover more slowly and may hit the cap sooner. Files whose syntax tree is nested more than 10,000 levels deep are skipped the same way (`too deeply nested`) |
+| `parse_timeout_secs` | integer | `30` | Cap on the processor time tree-sitter may spend parsing one file, in seconds (0 = no limit). Time in which the machine does something else does not count. Each file's budget grows with its size: 0.5 s plus 20 ms per KiB (about 1 s for a 25 KiB file, 10.7 s for 512 KiB), never more than this cap, so a small file that trips a pathological case in tree-sitter's error recovery costs half a second, not the full cap. Applies to every tree-sitter parse, including notebook code cells. A file over budget is skipped with a warning and counted as `parse timeout`; a notebook code cell over budget is skipped with a warning only. The per-KiB allowance was calibrated on well-formed code; files with many syntax errors recover more slowly and may hit the cap sooner. Files whose syntax tree is nested more than 10,000 levels deep are skipped the same way (`too deeply nested`) |
 | `max_line_length_bytes` | integer | `5120` | Maximum line length in bytes (0 = no limit). Lines exceeding this are skipped |
 | `skip_patterns` | list of strings | see below | File name patterns to skip (substring match) |
 | `batch_size`, `channel_buffer_size` | integer | unset | **Deprecated, ignored.** An analysis writes its index in as few portions as possible: small ones saved no memory and took most of the time (#184). Still accepted so existing files parse; `myc` logs a deprecation warning for a value other than the `500` and `8` that `myc init` used to write. Remove the lines |
 | `scip` | list of strings | `[]` | [SCIP indexes](../guides/scip-indexes.md) of the project, as paths in it: a compiler then decides which symbol the calls in the files they cover mean. An absolute path or one with `..` is an error |
+| `auto_refresh` | bool | `true` | Bring the index up to date before a question is answered from it, build that of a new git worktree with the first question, and embed changed symbols in the background ([when and how](../guides/current-index.md)). With `false`, only `analyze` and the SessionStart hook do that, and answers say when files changed |
 | `use_dsl` | bool | `false` | Use DSL-driven parsing for supported languages (Python, Go). When false, uses hand-coded extractors |
 | `ann_threshold` | integer | unset | **Deprecated, ignored.** Vector search is exact at every repository size and no ANN index is built (#117). Still accepted so existing files parse; `myc` logs a deprecation warning when it is set. Remove the line |
 | `embedding_batch_size` | integer | `256` | Most texts embedded in one batch. An upper bound: the token budget below usually binds first |
@@ -141,7 +142,7 @@ rebuilt with a full analysis (`myc analyze`) before the change takes effect.
 | `base_url` (host-normalized) | The same model name behind a different endpoint can be a different model. Cosmetic differences — trailing slash, host case, an explicit default port (`:80`/`:443`) — are folded and do **not** invalidate |
 | `query_prefix` / `passage_prefix` | E5-style prefixes change the text sent to the model, so they change the vectors |
 | `chunking` | Chunk vectors exist only in a chunked index, and their parameters (window, overlap, most chunks per symbol) are recorded and fingerprinted; an index without chunking keeps the fingerprint it had before chunking existed |
-| _embedding-text version_ (not a config field) | Each symbol is embedded from a document built by a versioned template — version 1: kind, name, decorators, signature, return type, superclasses, then content cut to the model's token budget; version 2 (#157): language, kind and `file::qualified.name`, the name split into words, the signature, the doc comment, then the normalised body. The version is recorded in the index; a release that changes the default template makes the next full analysis re-embed. Until then incremental runs (`myc watch`, re-indexing changed files) keep embedding with the index's own template, which this build still produces, so the index never mixes two. Indexes written before the version was recorded (before `meta_version` 3) cannot say which template built them: an incremental run with embeddings is refused with a message naming `myc analyze` |
+| _embedding-text version_ (not a config field) | Each symbol is embedded from a document built by a versioned template — version 1: kind, name, decorators, signature, return type, superclasses, then content cut to the model's token budget; version 2 (#157): language, kind and `file::qualified.name`, the name split into words, the signature, the doc comment, then the normalised body. The version is recorded in the index; a release that changes the default template makes the next analysis you ask for embed every symbol again. An index never mixes two. |
 
 **Fields *not* in the fingerprint — a change does not invalidate the index:**
 
@@ -150,20 +151,16 @@ rebuilt with a full analysis (`myc analyze`) before the change takes effect.
 | `api_key_env` | Only the environment-variable *name* is stored, never the key. Rotating the key — or renaming the variable that holds it — does not change the model or its output |
 | `reranker` | Reranking only reorders query results at search time; it never shapes the stored vectors |
 
-**Incremental vs. full runs.** Incremental runs (`myc watch`, re-indexing
-changed files) never switch embedders: they keep the index's recorded embedder
-and warn if the config now resolves to a different fingerprint — mixing two
-embedders in one index would silently corrupt search. A full analysis
-(`myc analyze`) adopts the configured embedder and, when it differs from the
-recorded one, wipes the stale vectors first so no mixed index can survive. This
-wipe is enforced by the analyzer itself, not by call-site ordering, so it cannot
-be forgotten.
+**Another embedder.** An analysis uses the configured embedder and takes over
+only the vectors that the same one made: vectors of two embedders in one index
+would silently corrupt search. Because every symbol is embedded again then, which
+can take hours or cost money, a change of `[embedding]` waits until you run
+`analyze`. Until then, answers say that a file changed.
 
 **Metadata versioning.** Each index records a `meta_version`. When a release
 changes which fields shape stored vectors (or how the fingerprint is computed),
-this version is bumped; an index written by an older release is detected on the
-next incremental run and reported as stale, with the same instruction to run a
-full re-analysis. Records written before `meta_version` existed read back as
+this version is bumped, and no vectors are taken over from an index that an older
+release wrote. Records written before `meta_version` existed read back as
 version `1`.
 
 ### Example: Minimal

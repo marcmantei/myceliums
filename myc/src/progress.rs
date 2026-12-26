@@ -111,6 +111,7 @@ impl myceliums_core::progress::ProgressReporter for IndicatifReporter {
                 bar.enable_steady_tick(std::time::Duration::from_millis(120));
                 self.set_bar(bar);
             }
+            AnalysisPhase::ReplacingIndex => self.finish(),
             AnalysisPhase::GeneratingEmbeddings { current, total } => {
                 let mut guard = self.bar.lock().unwrap();
                 if let Some(ref bar) = *guard {
@@ -144,6 +145,21 @@ impl myceliums_core::progress::ProgressReporter for IndicatifReporter {
                     symbols, files
                 );
             }
+        }
+    }
+}
+
+/// For a log or a pipe: names the phases that come after the graph, so that a
+/// run that takes long there shows it (#172).
+pub(crate) struct PlainReporter;
+
+impl myceliums_core::progress::ProgressReporter for PlainReporter {
+    fn report(&self, phase: myceliums_core::progress::AnalysisPhase) {
+        use myceliums_core::progress::AnalysisPhase;
+        match phase {
+            AnalysisPhase::DetectingCommunities => eprintln!("Detecting communities..."),
+            AnalysisPhase::TracingProcesses => eprintln!("Tracing processes..."),
+            _ => {}
         }
     }
 }

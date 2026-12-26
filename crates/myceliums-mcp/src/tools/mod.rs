@@ -36,7 +36,7 @@ mod prelude {
     #![allow(unused_imports)]
     pub(crate) use anyhow::Result;
     pub(crate) use myceliums_core::analyzer::{self, Analyzer};
-    pub(crate) use myceliums_core::cache::{self, CacheCheckConfig, CacheDecision};
+    pub(crate) use myceliums_core::cache::{self, CacheDecision};
     pub(crate) use myceliums_core::{
         attach_graph_edges, build_snapshot, compute_centrality, compute_community_metrics,
         compute_file_dependencies, compute_god_nodes, compute_hotspot_scores,
@@ -77,15 +77,13 @@ mod prelude {
 /// Shared response shaping: every graph result starts with the index
 /// freshness line.
 impl MyceliumsMcp {
-    /// One line on how current `repo_id`'s index is (see
-    /// [`crate::index_status::freshness_line`]).
+    /// How current the index is that `graph` reads ([`Graph::index_line`]), and
+    /// how far a background embedding of it is (#157).
     pub(crate) async fn index_status(&self, graph: &Graph<'_>) -> Result<String, ToolError> {
-        let indexed = graph.files().await?.shared();
-        let line = crate::index_status::freshness_line(graph.info(), indexed, graph.store()).await;
-        // A background embedding of this index says how far it is (#157).
-        Ok(match crate::embedding_jobs::status_line(&graph.info().id) {
+        let line = graph.index_line();
+        Ok(match crate::embedding_jobs::status_line(graph.repo_id()) {
             Some(job) => format!("{line}\n{job}"),
-            None => line,
+            None => line.to_string(),
         })
     }
 
@@ -100,12 +98,13 @@ impl MyceliumsMcp {
 pub(crate) type TextResult = Result<String, ToolError>;
 
 /// Runs a read-only call once more when the index changed under its first
-/// run — a re-analysis swapping it, a background embedding moving its
-/// vectors in at the end (#157): the second run reads the new generation.
-pub(crate) async fn retry_on_index_change<F, Fut>(call: F) -> TextResult
+/// run — a refresh for a question asked meanwhile (#184), a background
+/// embedding moving its vectors in at the end (#157): the second run reads the
+/// new generation.
+pub(crate) async fn retry_on_index_change<F, Fut, T>(call: F) -> Result<T, ToolError>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = TextResult>,
+    Fut: std::future::Future<Output = Result<T, ToolError>>,
 {
     match call().await {
         Err(ToolError::IndexChanged { .. }) => call().await,

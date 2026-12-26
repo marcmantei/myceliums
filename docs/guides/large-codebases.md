@@ -46,6 +46,18 @@ finishes, the session is told the index is being rebuilt. For a very large
 repository, run `myc analyze .` once by hand so the first session already has
 an index. (`--timeout` is ignored since #152.)
 
+## Updates without a wait
+
+Before it answers, Myceliums analyzes the project again if files changed. How long the last analysis took, without the time of the embedding model, decides what happens:
+
+| Last analysis | A question after an edit |
+|---------------|--------------------------|
+| up to 10 s | waits for the new index |
+| 10 to 30 s | is answered from the previous index at once; the MCP server analyzes in the background |
+| more than 30 s | is answered from the previous index, which says how many files changed; run `myc analyze` when it matters |
+
+[An Index that Follows the Code](current-index.md) describes the rules and what they cost.
+
 ## Configure Exclusions
 
 Create a `.myceliums.toml` file in the project root to exclude directories and files that should not be indexed:
