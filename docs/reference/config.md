@@ -27,6 +27,7 @@ Created with `myc init`. All fields are optional. Omitted fields use their defau
 | `skip_patterns` | list of strings | see below | File name patterns to skip (substring match) |
 | `batch_size` | integer | `500` | Number of items to buffer before flushing a batch to storage |
 | `channel_buffer_size` | integer | `8` | Capacity of the async channel between producers and the batch writer |
+| `scip` | list of strings | `[]` | [SCIP indexes](../guides/scip-indexes.md) of the project, as paths in it: a compiler then decides which symbol the calls in the files they cover mean. An absolute path or one with `..` is an error |
 | `use_dsl` | bool | `false` | Use DSL-driven parsing for supported languages (Python, Go). When false, uses hand-coded extractors |
 | `ann_threshold` | integer | unset | **Deprecated, ignored.** Vector search is exact at every repository size and no ANN index is built (#117). Still accepted so existing files parse; `myc` logs a deprecation warning when it is set. Remove the line |
 | `embedding_batch_size` | integer | `256` | Most texts embedded in one batch. An upper bound: the token budget below usually binds first |
@@ -247,6 +248,7 @@ max_line_length_bytes = 5120
 skip_patterns = ["min.js", "min.css", "bundle.js", "map"]
 batch_size = 500
 channel_buffer_size = 8
+scip = ["index.scip"]
 use_dsl = false
 embedding_batch_size = 256
 

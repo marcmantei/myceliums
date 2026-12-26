@@ -36,6 +36,12 @@ pub(crate) enum Commands {
         /// community tools stay empty
         #[arg(long)]
         skip_communities: bool,
+        /// SCIP index of the project (repeatable), written by an indexer like
+        /// scip-typescript or scip-go: its compiler decides which symbol a
+        /// call means. Analyzes even if the cache is fresh. To use it every
+        /// time, set `[analysis] scip` in .myceliums.toml
+        #[arg(long, value_name = "FILE")]
+        scip: Vec<PathBuf>,
         /// Watch for file changes and re-index incrementally
         #[arg(long)]
         watch: bool,

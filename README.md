@@ -130,7 +130,7 @@ myc serve
 
 </details>
 
-**Call resolution (CALLS edges).** For **Python, TypeScript/JavaScript (with Vue and Svelte script blocks), Go, Rust and Java**, a call is resolved the way the language binds it: bare calls through the caller's scopes and imports, method calls through the receiver's declared type, and only an untyped receiver by method name (measured on the hand-labelled fixtures: precision 1.00, recall 0.996; on 52 call sites sampled from four real repositories: 0.95 and 0.95). **Every other language is still matched by name** — nearest scope first (file, imports, directory), with the caller found by position and never across language families — and its accuracy is not measured. Details and limits: [call-resolution-limitations](docs/guides/call-resolution-limitations.md).
+**Call resolution (CALLS edges).** For **Python, TypeScript/JavaScript (with Vue and Svelte script blocks), Go, Rust and Java**, a call is resolved the way the language binds it: bare calls through the caller's scopes and imports, method calls through the receiver's declared type, and only an untyped receiver by method name (measured on the hand-labelled fixtures: precision 1.00, recall 0.996; on 52 call sites sampled from four real repositories: 0.95 and 0.95). **Every other language is still matched by name** — nearest scope first (file, imports, directory), with the caller found by position and never across language families — and its accuracy is not measured. Details and limits: [call-resolution-limitations](docs/guides/call-resolution-limitations.md). Where that is not enough, a compiler can decide: `myc analyze --scip index.scip` takes its answers from a [SCIP index](docs/guides/scip-indexes.md).
 
 **Content files** (built-in line parser, no tree-sitter):
 
@@ -877,6 +877,7 @@ The workspace has seven crates:
 | Getting started | [docs/getting-started.md](docs/getting-started.md) |
 | Editor setup (all 14 editors) | [docs/editors/overview.md](docs/editors/overview.md) |
 | Call resolution limitations | [docs/guides/call-resolution-limitations.md](docs/guides/call-resolution-limitations.md) |
+| SCIP indexes: let a compiler resolve the calls | [docs/guides/scip-indexes.md](docs/guides/scip-indexes.md) |
 | Token savings | [docs/guides/token-savings.md](docs/guides/token-savings.md) |
 | Integrating with agents (routing, hooks, subagent, prefetch) | [docs/guides/agent-integration.md](docs/guides/agent-integration.md) |
 | Agent benchmark (with vs without myceliums) | [evals/agent/README.md](evals/agent/README.md) |

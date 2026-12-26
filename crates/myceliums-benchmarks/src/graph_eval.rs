@@ -29,6 +29,7 @@
 //! offline and needs no model weights. See `graph-gold/README.md` for the
 //! labelling rules.
 
+pub mod compiled;
 pub mod doc_mentions;
 pub mod extract;
 pub mod gate;

@@ -1,5 +1,6 @@
 //! C-family extraction: C and Objective-C.
 
+use super::common::name_position;
 use super::{CallReference, ImportInfo, ParsedSymbol, SourceParser};
 use myceliums_storage::SymbolKind;
 use tree_sitter::Node;
@@ -299,6 +300,7 @@ impl SourceParser {
                 };
                 if let Some(caller) = scope {
                     calls.push(CallReference {
+                        name_at: name_position(func_node, &callee, source),
                         caller_name: caller.to_string(),
                         callee_name: callee,
                         line: node.start_position().row as u32 + 1,

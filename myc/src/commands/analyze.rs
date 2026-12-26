@@ -248,6 +248,7 @@ pub(crate) async fn cmd_analyze(
     max_age_minutes: u64,
     embedding_policy: EmbeddingPolicy,
     skip_communities: bool,
+    scip: &[PathBuf],
 ) -> Result<()> {
     use myceliums_core::lock::{AnalysisLock, LockOutcome};
 
@@ -255,14 +256,22 @@ pub(crate) async fn cmd_analyze(
 
     let abs_path = std::fs::canonicalize(path)
         .with_context(|| format!("Path does not exist: {}", path.display()))?;
+    let scip: Vec<PathBuf> = scip
+        .iter()
+        .map(|index| {
+            std::fs::canonicalize(index)
+                .with_context(|| format!("SCIP index does not exist: {}", index.display()))
+        })
+        .collect::<Result<_>>()?;
 
     let repo_id = analyzer::repo_id_from_path(&abs_path);
     RepoRegistry::validate_repo_id(&repo_id)?;
     let repo_name = analyzer::repo_name_from_path(&abs_path);
     let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
 
-    // Cache check: skip re-analysis if cache is fresh (unless --force)
-    if !force {
+    // Cache check: skip re-analysis if cache is fresh (unless --force, or an
+    // index is given that the cached analysis may not have read)
+    if !force && scip.is_empty() {
         let registry = RepoRegistry::load(&registry_path())?;
         // Registered, but the index directory is gone: nothing to reuse.
         if registry.get(&repo_id).is_some() && !db_path.is_dir() {
@@ -390,6 +399,7 @@ pub(crate) async fn cmd_analyze(
     }
     .set_skip_embeddings(skip_embeddings)
     .with_previous_vectors(previous)
+    .with_scip(scip)
     .with_progress(progress_reporter);
     let result = analyzer.analyze().await?;
     drop(analyzer);
@@ -399,6 +409,9 @@ pub(crate) async fn cmd_analyze(
     println!("  Relationships: {}", result.relationship_count);
     // How many call sites got an edge, and why the others did not (#139).
     println!("  Calls:         {}", result.call_resolution.summary());
+    if let Some(scip) = result.scip.summary() {
+        println!("  SCIP:          {scip}");
+    }
     if let Some(skipped) = result.skip_summary() {
         println!("  Skipped:       {skipped}");
     }
@@ -574,6 +587,7 @@ pub(crate) async fn cmd_analyze_for_session(
         SESSION_CACHE_MAX_AGE_MINUTES,
         embedding_policy,
         false,
+        &[],
     )
     .await
 }
@@ -626,6 +640,7 @@ pub(crate) async fn cmd_watch(
     path: &Path,
     skip_embeddings: bool,
     skip_communities: bool,
+    scip: &[PathBuf],
 ) -> Result<()> {
     use myceliums_core::watch::start_watching;
 
@@ -666,10 +681,12 @@ pub(crate) async fn cmd_watch(
             WatchPlan::Full => {
                 drop(a);
                 println!(
-                    "  A file that decides what is indexed or what imports bind changed: full re-analysis"
+                    "  A file that decides what is indexed or what names refer to changed: full re-analysis"
                 );
                 let policy = EmbeddingPolicy::from_flags(skip_embeddings, false);
-                if let Err(e) = cmd_analyze(&abs_path, true, 0, policy, skip_communities).await {
+                if let Err(e) =
+                    cmd_analyze(&abs_path, true, 0, policy, skip_communities, scip).await
+                {
                     eprintln!("    Error during full re-analysis: {e}");
                 }
                 project_config = watched_config(&abs_path);

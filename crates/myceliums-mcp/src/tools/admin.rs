@@ -249,6 +249,7 @@ impl MyceliumsMcp {
                             embedding_model: None,
                             calls,
                             skipped: None,
+                            scip: None,
                             cached: true,
                         };
                         let mut note = crate::embedding_jobs::status_line(&repo_id);

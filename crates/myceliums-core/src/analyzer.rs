@@ -59,6 +59,8 @@ pub struct Analyzer {
     global_config: crate::global_config::GlobalConfig,
     progress: Option<Arc<dyn ProgressReporter>>,
     cancel: Option<CancelCheck>,
+    /// SCIP indexes besides the configured ones (#219).
+    scip: Vec<PathBuf>,
     /// Vectors of the index this analysis replaces (#151).
     #[cfg(feature = "embeddings")]
     /// Taken once, by the embedding step of a full run.
@@ -103,6 +105,7 @@ impl Analyzer {
             global_config: crate::global_config::GlobalConfig::default(),
             progress: None,
             cancel: None,
+            scip: Vec::new(),
             #[cfg(feature = "embeddings")]
             previous_vectors: std::sync::Mutex::new(None),
         }
@@ -119,6 +122,7 @@ impl Analyzer {
             global_config: crate::global_config::GlobalConfig::default(),
             progress: None,
             cancel: None,
+            scip: Vec::new(),
             #[cfg(feature = "embeddings")]
             previous_vectors: std::sync::Mutex::new(None),
         }
@@ -154,6 +158,14 @@ impl Analyzer {
     /// thrown away (see [`crate::StagedIndex`]).
     pub fn with_cancel(mut self, is_cancelled: CancelCheck) -> Self {
         self.cancel = Some(is_cancelled);
+        self
+    }
+
+    /// Let these SCIP indexes decide the calls in the files they cover, before
+    /// those that `[analysis] scip` names (#219). Incremental runs
+    /// ([`Analyzer::analyze_files`]) read none.
+    pub fn with_scip(mut self, indexes: Vec<PathBuf>) -> Self {
+        self.scip = indexes;
         self
     }
 
@@ -258,6 +270,47 @@ impl Analyzer {
         }
     }
 
+    /// What the SCIP indexes of this analysis say the names in `files` refer
+    /// to (#219).
+    async fn read_scip(&self, files: &Arc<Vec<CodeFile>>) -> Result<crate::scip::ScipNames> {
+        let scope = IndexScope::new(self.config.as_ref())?;
+        let mut indexes = self.scip.clone();
+        for index in scope.scip_indexes() {
+            let path = self.repo_path.join(index);
+            // The configuration is part of the project, and so is a link in
+            // it: neither may lead to a file elsewhere.
+            if let (Ok(root), Ok(target)) = (self.repo_path.canonicalize(), path.canonicalize()) {
+                if !target.starts_with(root) {
+                    crate::error::bail!(
+                        "[analysis] scip = [\"{}\"]: the link leads out of the project",
+                        index.display()
+                    );
+                }
+            }
+            indexes.push(path);
+        }
+        let mut seen = std::collections::HashSet::new();
+        indexes.retain(|index| seen.insert(index.canonicalize().unwrap_or(index.clone())));
+        if indexes.is_empty() {
+            return Ok(Default::default());
+        }
+        let (root, files) = (self.repo_path.clone(), files.clone());
+        let names = tokio::task::spawn_blocking(move || {
+            let sources: HashMap<&str, &str> = files
+                .iter()
+                .map(|(path, _, source)| (path.as_str(), source.as_str()))
+                .collect();
+            crate::scip::ScipNames::read(&indexes, &root, |path| sources.get(path).copied())
+        })
+        .await?;
+        let report = names.report();
+        info!("SCIP: {}", report.summary().unwrap_or_default());
+        for (index, reason) in &report.unusable {
+            warn!("SCIP index {} is not used: {reason}", index.display());
+        }
+        Ok(names)
+    }
+
     /// The `extends` bases the last full analysis recorded.
     async fn recorded_resolution_configs(&self) -> Vec<String> {
         match self
@@ -272,10 +325,10 @@ impl Analyzer {
 
     /// Whether re-indexing `changed` (absolute or repository-relative paths)
     /// needs a full analysis rather than [`analyze_files`](Self::analyze_files):
-    /// one of them is `.myceliums.toml` or a file that decides what JS/TS
+    /// one of them is `.myceliums.toml`, a file that decides what JS/TS
     /// imports bind (`package.json`, a tsconfig, a recorded `extends` base;
-    /// #169). `analyze_files` reads source files only, so it would leave
-    /// every edge through such an import as it was.
+    /// #169) or a configured SCIP index (#219). `analyze_files` reads source
+    /// files only, so it would leave every edge these decide as it was.
     pub async fn needs_full_analysis(&self, changed: &[PathBuf]) -> bool {
         let scope = match IndexScope::new(self.config.as_ref()) {
             Ok(scope) => scope,
@@ -284,7 +337,7 @@ impl Analyzer {
         .with_resolution_configs(self.recorded_resolution_configs().await);
         changed.iter().any(|path| {
             let rel = path.strip_prefix(&self.repo_path).unwrap_or(path);
-            rel == Path::new(crate::config::CONFIG_FILENAME) || scope.is_resolution_config(rel)
+            scope.needs_full_analysis(rel)
         })
     }
 
@@ -812,8 +865,8 @@ impl Analyzer {
 
         // What freshness compares memory files with (#151).
         let mut fingerprints: std::collections::BTreeMap<String, String> = Default::default();
-        // Files ready for parallel parsing: (rel_path, language, source_text)
-        let mut code_files: Vec<(String, SourceLanguage, String)> = Vec::new();
+        // Files ready for parallel parsing
+        let mut code_files: Vec<CodeFile> = Vec::new();
         // Special files handled sequentially: (path, language)
         let mut special_files: Vec<(PathBuf, SourceLanguage)> = Vec::new();
         // Jupyter notebooks handled sequentially (need notebook::parse_notebook)
@@ -898,6 +951,12 @@ impl Analyzer {
             }
             code_files.push((rel_path, *lang, source));
         }
+
+        let code_files = Arc::new(code_files);
+        let scip = self.read_scip(&code_files).await?;
+        let scip_report = scip.report().clone();
+        resolver.set_scip(scip);
+        self.check_cancelled()?;
 
         // Phase 2: Parallel parse of code + content files via rayon
         let use_dsl = config.use_dsl;
@@ -1699,6 +1758,7 @@ impl Analyzer {
             timing: Some(timing),
             skip_reasons,
             call_resolution,
+            scip: scip_report,
         };
 
         info!(
@@ -1837,6 +1897,7 @@ impl Analyzer {
                 timing: None,
                 skip_reasons: HashMap::new(),
                 call_resolution: Default::default(),
+                scip: Default::default(),
             });
         }
 
@@ -2481,6 +2542,7 @@ impl Analyzer {
             timing: None,
             skip_reasons,
             call_resolution,
+            scip: Default::default(),
         };
 
         info!(
@@ -2888,6 +2950,9 @@ fn budget_skip_reason(err: &crate::MyceliumError) -> Option<FileSkipReason> {
     }
 }
 
+/// A file to parse: its path below the project, its language and its text.
+type CodeFile = (String, SourceLanguage, String);
+
 /// Result of parsing a single file, used to transfer data from the parallel
 /// rayon phase back to the sequential accumulation phase.
 struct FileParseResult {
@@ -2988,6 +3053,9 @@ pub struct AnalysisResult {
     /// How many call sites got a CALLS edge, and why the others did not.
     /// For an incremental run, only the changed files' calls.
     pub call_resolution: crate::resolver::CallResolutionStats,
+    /// Which files the SCIP indexes explained, and which not (#219). Empty for
+    /// an incremental run.
+    pub scip: crate::scip::ScipReport,
 }
 
 impl AnalysisResult {
@@ -3279,6 +3347,106 @@ mod tests {
             budget_skip_reason(&wrapped),
             Some(FileSkipReason::TooDeeplyNested)
         );
+    }
+
+    /// #219: the configured SCIP index decides the calls of the files it
+    /// describes; of a file that has changed since, the resolver does.
+    #[tokio::test]
+    async fn a_scip_index_decides_the_calls_of_the_files_it_describes() {
+        use crate::scip::test_index::{index, TestDocument};
+        let dir = TempDir::new().unwrap();
+        let root = make_test_root(&dir);
+        fs::write(root.join("store.ts"), "class Store {\n  load() {}\n}\n").unwrap();
+        let app = "function run(disk) {\n  disk.load();\n}\n";
+        fs::write(root.join("app.ts"), app).unwrap();
+        // `load` is a method of the library `level`.
+        let store =
+            TestDocument::new("store.ts").occurrence([0, 6, 11], "s npm app 1 Store#", true);
+        let run =
+            TestDocument::new("app.ts").occurrence([1, 7, 11], "s npm level 8 Db#load().", false);
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(
+            root.join("build/index.scip"),
+            index("file:///elsewhere", vec![store, run]),
+        )
+        .unwrap();
+
+        let analyze = |scip: &[&str], extra: Vec<PathBuf>| {
+            let mut config = ProjectConfig::default();
+            config.analysis.scip = scip.iter().map(|path| path.to_string()).collect();
+            let (root, db) = (root.clone(), tempfile::tempdir().unwrap());
+            async move {
+                let store = myceliums_storage::Store::open(db.path(), "test-repo")
+                    .await
+                    .unwrap();
+                let analyzer = Analyzer::with_config(store, root, config)
+                    .set_skip_embeddings(true)
+                    .with_scip(extra);
+                let result = analyzer.analyze().await.unwrap();
+                let calls = analyzer
+                    .store()
+                    .get_relationships_of_kind(&RelationshipKind::Calls)
+                    .await
+                    .unwrap();
+                (calls.len(), result.scip)
+            }
+        };
+        let (calls, report) = analyze(&[], vec![]).await;
+        assert_eq!((calls, report.summary()), (1, None));
+
+        let configured = ["build/index.scip"];
+        let (calls, report) = analyze(&configured, vec![]).await;
+        assert_eq!((calls, report.files.len()), (0, 2));
+        // Given on the command line as well, it is read once.
+        let (_, twice) = analyze(&configured, vec![root.join("build/index.scip")]).await;
+        assert_eq!(twice, report);
+
+        fs::write(root.join("app.ts"), format!("// new\n{app}")).unwrap();
+        let (calls, report) = analyze(&configured, vec![]).await;
+        assert_eq!((calls, report.files.len()), (1, 1));
+        assert_eq!(
+            report.summary().unwrap(),
+            "names of 1 file; 1 changed since they were indexed, resolved without it: app.ts"
+        );
+
+        let (calls, report) = analyze(&["missing.scip"], vec![]).await;
+        assert_eq!((calls, report.unusable.len()), (1, 1));
+        assert!(report.summary().unwrap().contains("missing.scip not used"));
+    }
+
+    /// The configuration of a cloned repository must not make the analysis
+    /// read a file outside of it, not through a link either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_configured_scip_index_is_no_link_out_of_the_project() {
+        let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = make_test_root(&dir);
+        fs::write(root.join("app.ts"), "function run() {}\n").unwrap();
+        fs::write(elsewhere.path().join("private"), "secret").unwrap();
+        let link = |target: &Path, name: &str| {
+            std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+        };
+        link(&elsewhere.path().join("private"), "out.scip");
+        fs::write(root.join("made.scip"), "").unwrap();
+        link(&root.join("made.scip"), "in.scip");
+        let analyze = |index: &str| {
+            let mut config = ProjectConfig::default();
+            config.analysis.scip = vec![index.to_string()];
+            let (root, db) = (root.clone(), tempfile::tempdir().unwrap());
+            async move {
+                let store = myceliums_storage::Store::open(db.path(), "test-repo")
+                    .await
+                    .unwrap();
+                Analyzer::with_config(store, root, config)
+                    .set_skip_embeddings(true)
+                    .analyze()
+                    .await
+                    .map(|result| result.scip.unusable.len())
+            }
+        };
+        let error = analyze("out.scip").await.unwrap_err().to_string();
+        assert!(error.contains("leads out of the project"), "{error}");
+        assert_eq!(analyze("in.scip").await.unwrap(), 1, "it is empty");
     }
 
     /// #169: a change to a file that decides what imports bind needs a full
@@ -3735,6 +3903,7 @@ public class Uses {
             timing: None,
             skip_reasons: HashMap::new(),
             call_resolution: Default::default(),
+            scip: Default::default(),
         };
         assert_eq!(result.skip_summary(), None);
         result.skip_reasons = HashMap::from([
@@ -3843,6 +4012,7 @@ public class Uses {
             timing: None,
             skip_reasons: HashMap::new(),
             call_resolution: Default::default(),
+            scip: Default::default(),
         };
 
         assert!(result.has_embedding_failures());
@@ -3874,6 +4044,7 @@ public class Uses {
             timing: None,
             skip_reasons: HashMap::new(),
             call_resolution: Default::default(),
+            scip: Default::default(),
         };
 
         assert!(!result.has_embedding_failures());

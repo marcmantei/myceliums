@@ -21,12 +21,17 @@
 //! (see `myceliums_benchmarks::graph_eval::gate` for the rule) or a CALLS edge
 //! connects two languages.
 //!
+//! `--scip <dir>` resolves the calls of a held-out checkout with the SCIP index
+//! `<dir>/<repository>.scip` (#219), and counts what it changes: the compiler
+//! behind the index is the judge of the edges found without it.
+//!
 //! `graph-gold/baseline.json` is generated output. Re-record it with
 //! `--update-baseline` in the same change as an intended label, fixture or
 //! extractor change.
 
 use anyhow::{Context, Result};
 use myceliums_benchmarks::eval::corpus::fixtures_root;
+use myceliums_benchmarks::graph_eval::compiled;
 use myceliums_benchmarks::graph_eval::doc_mentions::{self, DocMentionSet};
 use myceliums_benchmarks::graph_eval::extract::ExtractionCache;
 use myceliums_benchmarks::graph_eval::gate;
@@ -49,6 +54,8 @@ struct Options {
     summary_path: Option<PathBuf>,
     /// Score only the real-repository sets whose name contains this.
     held_out_filter: Option<String>,
+    /// SCIP indexes of the held-out checkouts.
+    scip_dir: Option<PathBuf>,
 }
 
 impl Options {
@@ -60,6 +67,7 @@ impl Options {
             report_path: crate_dir.join(DEFAULT_REPORT),
             summary_path: None,
             held_out_filter: None,
+            scip_dir: None,
         };
         let mut args = args.skip(1);
         while let Some(arg) = args.next() {
@@ -79,6 +87,11 @@ impl Options {
                     options.held_out_filter =
                         Some(args.next().context("--held-out requires a set name")?)
                 }
+                "--scip" => {
+                    options.scip_dir = Some(PathBuf::from(
+                        args.next().context("--scip requires a directory")?,
+                    ))
+                }
                 "--help" | "-h" => {
                     println!(
                         "graph-eval [options]\n\n  \
@@ -86,7 +99,8 @@ impl Options {
                          --update-baseline   rewrite {BASELINE}\n  \
                          --out <path>        write the JSON report here (default {DEFAULT_REPORT})\n  \
                          --summary <path>    append the Markdown report (e.g. $GITHUB_STEP_SUMMARY)\n  \
-                         --held-out <name>   score only the real-repository sets whose file name contains <name>"
+                         --held-out <name>   score only the real-repository sets whose file name contains <name>\n  \
+                         --scip <dir>        resolve their calls with the SCIP indexes <dir>/<repository>.scip"
                     );
                     std::process::exit(0);
                 }
@@ -136,7 +150,14 @@ async fn main() -> Result<()> {
     match held_out::repos_dir() {
         Some(dir) => {
             // One analysis per checkout, shared by every set that reads it.
-            let mut cache = ExtractionCache::default();
+            let mut cache = match &options.scip_dir {
+                Some(scip) => ExtractionCache::with_scip(scip.clone()),
+                None => ExtractionCache::default(),
+            };
+            if options.scip_dir.is_some() {
+                let compared = compiled::run(&HeldOutSet::embedded()?, &dir, &mut cache).await?;
+                text.push_str(&compiled::markdown(&compared));
+            }
             for held_out_set in HeldOutSet::all()?.into_iter().filter(|set| {
                 options
                     .held_out_filter

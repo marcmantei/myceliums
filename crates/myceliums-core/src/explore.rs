@@ -46,6 +46,7 @@ use question::{Question, READ_CHARS};
 use relevance::Relevance;
 use source::{extractors, is_cut, Located, OpenFile, MAX_LINE_CHARS};
 
+pub(crate) use declaration::declaring_line;
 pub use fit::Fit;
 pub use prompt::Prompt;
 pub use source::{Lines, PresentFile, SourceFiles, SourceState};

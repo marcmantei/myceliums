@@ -11,6 +11,7 @@ cargo run -p myceliums-benchmarks --bin graph-eval                      # report
 cargo run -p myceliums-benchmarks --bin graph-eval -- --check-baseline  # gate, as CI runs it
 cargo run -p myceliums-benchmarks --bin graph-eval -- --update-baseline # re-record
 cargo run -p myceliums-benchmarks --bin graph-eval -- --held-out spring-dev  # only the real-repository sets whose file name contains spring-dev
+cargo run -p myceliums-benchmarks --bin graph-eval -- --held-out real-repos --scip <dir>  # with <dir>/<repository>.scip, and compared with the edges found without (#219)
 ```
 
 The run is offline and needs no model weights. It prints Markdown tables

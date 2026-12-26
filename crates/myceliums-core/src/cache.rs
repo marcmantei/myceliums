@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use myceliums_storage::{schema, RepoInfo};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::info;
 
@@ -129,6 +129,14 @@ pub fn check_cache(
         };
     }
 
+    // A SCIP index (#219) is written by a tool and seldom committed, so what git
+    // says does not tell whether there is a new one.
+    if let Some(index) = scip_index_since(repo_path, analyzed_at.into()) {
+        return CacheDecision::ReanalyzeNeeded {
+            reason: format!("SCIP index changed: {}", index.display()),
+        };
+    }
+
     // Check git changes since last analyzed commit
     let analyzed_commit = match &repo_info.analyzed_commit {
         Some(commit) => commit.clone(),
@@ -208,6 +216,16 @@ pub fn check_cache(
             changed_files.len()
         ),
     }
+}
+
+/// A SCIP index of the project's configuration written after `time`.
+fn scip_index_since(repo_path: &Path, time: std::time::SystemTime) -> Option<PathBuf> {
+    let scope = crate::index_scope::IndexScope::for_project(repo_path).ok()?;
+    let written = |index: &&PathBuf| {
+        let written = std::fs::metadata(repo_path.join(index)).and_then(|meta| meta.modified());
+        written.is_ok_and(|written| written > time)
+    };
+    scope.scip_indexes().iter().find(written).cloned()
 }
 
 /// Timestamp-based cache check for non-git directories.
@@ -751,6 +769,43 @@ mod tests {
     }
 
     // ── QueryCache tests ────────────────────────────────────────────
+
+    /// #219: git does not list an ignored file, so a new SCIP index is told by
+    /// its time.
+    #[test]
+    fn a_new_scip_index_forces_reanalysis() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::config::CONFIG_FILENAME),
+            "[analysis]\nscip = [\"index.scip\"]\n",
+        )
+        .unwrap();
+        let analyzed = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let repo_info = RepoInfo {
+            id: "test-scip".to_string(),
+            name: "test".to_string(),
+            path: dir.path().to_string_lossy().to_string(),
+            analyzed_at: analyzed.to_rfc3339(),
+            symbol_count: 0,
+            file_count: 0,
+            analyzed_commit: None,
+            vector_geometry_version: schema::VECTOR_GEOMETRY_VERSION,
+            classification_version: schema::SYMBOL_CLASSIFICATION_VERSION,
+            call_record_version: schema::CALL_RECORD_VERSION,
+        };
+        let reason = || match check_cache(&repo_info, dir.path(), &CacheCheckConfig::default()) {
+            CacheDecision::ReanalyzeNeeded { reason } => reason,
+            CacheDecision::UseCached { .. } => String::new(),
+        };
+        assert!(!reason().contains("SCIP"), "there is none yet");
+        let index = dir.path().join("index.scip");
+        std::fs::write(&index, "").unwrap();
+        assert_eq!(reason(), "SCIP index changed: index.scip");
+        let before = std::time::SystemTime::from(analyzed) - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&index).unwrap();
+        file.set_modified(before).unwrap();
+        assert!(!reason().contains("SCIP"), "older than the analysis");
+    }
 
     #[test]
     fn query_cache_insert_and_get() {

@@ -160,6 +160,12 @@ pub struct AnalysisSection {
     /// When false (default), uses hand-coded extractors.
     #[serde(default)]
     pub use_dsl: bool,
+    /// SCIP indexes of the project, as paths relative to it: files in which an
+    /// indexer built on a compiler (scip-typescript, scip-go, rust-analyzer, …)
+    /// wrote down what every name refers to. They decide the calls in the files
+    /// they cover ([`crate::scip`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scip: Vec<String>,
     /// Deprecated and ignored. Vector search is exact at every size and no ANN
     /// index is built (issue #117); the field was never read before that
     /// either. Still accepted so existing `.myceliums.toml` files parse —
@@ -229,6 +235,7 @@ impl Default for AnalysisSection {
             batch_size: Self::default_batch_size(),
             channel_buffer_size: Self::default_channel_buffer_size(),
             use_dsl: false,
+            scip: Vec::new(),
             ann_threshold: None,
             embedding_batch_size: Self::default_embedding_batch_size(),
             embedding_batch_tokens: 0,

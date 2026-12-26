@@ -1,5 +1,6 @@
 //! PHP extraction.
 
+use super::common::name_position;
 use super::{CallReference, ImportInfo, ParsedSymbol, SourceParser};
 use myceliums_storage::SymbolKind;
 use tree_sitter::Node;
@@ -258,6 +259,7 @@ impl SourceParser {
                     let callee = callee.rsplit('\\').next().unwrap_or(&callee).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(func_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,
@@ -274,6 +276,7 @@ impl SourceParser {
                     let callee = self.node_text(name_node, source).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(name_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,
@@ -290,6 +293,7 @@ impl SourceParser {
                     let callee = self.node_text(name_node, source).to_string();
                     if let Some(caller) = scope {
                         calls.push(CallReference {
+                            name_at: name_position(name_node, &callee, source),
                             caller_name: caller.to_string(),
                             callee_name: callee,
                             line: node.start_position().row as u32 + 1,
@@ -313,6 +317,7 @@ impl SourceParser {
                             .to_string();
                         if let Some(caller) = scope {
                             calls.push(CallReference {
+                                name_at: name_position(child, &class_name, source),
                                 caller_name: caller.to_string(),
                                 callee_name: class_name,
                                 line: node.start_position().row as u32 + 1,

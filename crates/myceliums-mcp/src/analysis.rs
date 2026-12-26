@@ -547,6 +547,7 @@ impl Rebuild {
             embedding_model,
             calls: Some(result.call_resolution.summary()),
             skipped: result.skip_summary(),
+            scip: result.scip.summary(),
             cached: false,
         })
     }

@@ -152,6 +152,7 @@ pub mod pending_embeddings;
 pub mod process;
 pub mod progress;
 pub mod rename;
+pub mod scip;
 pub mod search;
 pub mod service;
 pub mod service_map;

@@ -5,6 +5,7 @@
 //! embeddings off — they play no part in symbols or call edges.
 
 use anyhow::{Context, Result};
+use myceliums_core::scip::ScipReport;
 use myceliums_core::{Analyzer, DocMentionStats};
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind, Store};
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ pub struct Extraction {
     pub mentions: Vec<Relationship>,
     /// What became of the doc mentions (#180).
     pub doc_stats: Option<DocMentionStats>,
+    /// What became of the SCIP index (#219).
+    pub scip: ScipReport,
 }
 
 /// Analyze `root` into a temporary store and return what was extracted.
@@ -31,13 +34,20 @@ pub struct Extraction {
 /// Symbol paths are relative to `root`. Nothing is written outside the
 /// temporary directory, which is removed on return.
 pub async fn extract(root: &Path) -> Result<Extraction> {
+    extract_with_scip(root, None).await
+}
+
+/// The same with the SCIP index of the tree, when there is one (#219).
+pub async fn extract_with_scip(root: &Path, index: Option<PathBuf>) -> Result<Extraction> {
     let scratch = tempfile::tempdir().context("creating a scratch store directory")?;
     let store = Store::open(&scratch.path().join("db"), "graph-eval")
         .await
         .context("opening the scratch store")?;
-    let analyzer = Analyzer::new(store, root.to_path_buf()).set_skip_embeddings(true);
+    let analyzer = Analyzer::new(store, root.to_path_buf())
+        .set_skip_embeddings(true)
+        .with_scip(index.into_iter().collect());
     let started = std::time::Instant::now();
-    analyzer
+    let result = analyzer
         .analyze()
         .await
         .with_context(|| format!("analyzing {}", root.display()))?;
@@ -67,6 +77,7 @@ pub async fn extract(root: &Path) -> Result<Extraction> {
         mentions,
         doc_stats,
         analysis_secs,
+        scip: result.scip,
     })
 }
 
@@ -74,15 +85,28 @@ pub async fn extract(root: &Path) -> Result<Extraction> {
 /// CALLS sets and the doc-mention sets share one analysis of
 /// spring-framework.
 #[derive(Default)]
-pub struct ExtractionCache(HashMap<PathBuf, Extraction>);
+pub struct ExtractionCache {
+    extractions: HashMap<PathBuf, Extraction>,
+    scip_dir: Option<PathBuf>,
+}
 
 impl ExtractionCache {
+    /// Analyses that use the SCIP index `<name of the checkout>.scip` in `dir`.
+    pub fn with_scip(dir: PathBuf) -> Self {
+        Self {
+            scip_dir: Some(dir),
+            ..Self::default()
+        }
+    }
+
     /// The extraction of `root`, analyzing it on first use.
     pub async fn get(&mut self, root: &Path) -> Result<&Extraction> {
-        if !self.0.contains_key(root) {
-            let extraction = extract(root).await?;
-            self.0.insert(root.to_path_buf(), extraction);
+        if !self.extractions.contains_key(root) {
+            let index = self.scip_dir.as_ref().zip(root.file_name());
+            let index = index.map(|(dir, name)| dir.join(name).with_extension("scip"));
+            let extraction = extract_with_scip(root, index.filter(|i| i.is_file())).await?;
+            self.extractions.insert(root.to_path_buf(), extraction);
         }
-        Ok(&self.0[root])
+        Ok(&self.extractions[root])
     }
 }
