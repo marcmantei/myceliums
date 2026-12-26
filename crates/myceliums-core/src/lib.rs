@@ -160,6 +160,7 @@ pub mod progress;
 pub mod refresh;
 pub mod rename;
 pub mod scip;
+pub mod scope_preview;
 pub mod search;
 pub mod service;
 pub mod service_map;

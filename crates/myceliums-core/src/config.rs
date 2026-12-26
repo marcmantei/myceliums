@@ -361,6 +361,75 @@ impl ProjectConfig {
     }
 }
 
+/// Adds the globs `patterns` to `[analysis] exclude` in the `.myceliums.toml`
+/// of the project at `root`, and returns those that were not there yet. The
+/// rest of the file stays as it is, comments included. Without a file, one is
+/// created that holds nothing else.
+pub fn add_excludes(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
+    let path = root.join(CONFIG_FILENAME);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to read config file: {}", path.display()))?
+        }
+    };
+    let mut document: toml_edit::DocumentMut = content
+        .parse()
+        .with_context(|| format!("Failed to parse {}", path.display()))?;
+    let exclude = document
+        .entry("analysis")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .with_context(|| "`analysis` is not a table")?
+        .entry("exclude")
+        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .with_context(|| "`[analysis] exclude` is not a list")?;
+
+    let known: Vec<String> = exclude
+        .iter()
+        .filter_map(|pattern| pattern.as_str().map(str::to_string))
+        .collect();
+    let added: Vec<String> = patterns
+        .iter()
+        .filter(|pattern| !known.contains(pattern))
+        .cloned()
+        .collect();
+    if added.is_empty() {
+        return Ok(added);
+    }
+    // One pattern per line, unless the file already lists them in one line.
+    let in_one_line = exclude
+        .get(0)
+        .is_some_and(|first| !starts_a_line(first.decor()));
+    for pattern in &added {
+        let mut value = toml_edit::Value::from(pattern.as_str());
+        if in_one_line {
+            value.decor_mut().set_prefix(" ");
+        } else {
+            value.decor_mut().set_prefix("\n    ");
+        }
+        exclude.push_formatted(value);
+    }
+    if !in_one_line && known.is_empty() {
+        exclude.set_trailing_comma(true);
+        exclude.set_trailing("\n");
+    }
+    std::fs::write(&path, document.to_string())
+        .with_context(|| format!("Failed to write config file: {}", path.display()))?;
+    Ok(added)
+}
+
+/// Whether the TOML value with `decor` is the first on its line.
+fn starts_a_line(decor: &toml_edit::Decor) -> bool {
+    decor
+        .prefix()
+        .and_then(|prefix| prefix.as_str())
+        .is_some_and(|prefix| prefix.contains('\n'))
+}
+
 /// The warnings [`ProjectConfig::load`] logs for settings that do nothing any
 /// more. `myc init` used to write `batch_size = 500` and
 /// `channel_buffer_size = 8`: nobody chose those, so they get no warning.
@@ -557,5 +626,64 @@ dim = 768
         assert_eq!(loaded.project.name, "test-project");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn with_excludes(content: Option<&str>, patterns: &[&str]) -> (Vec<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILENAME);
+        if let Some(content) = content {
+            std::fs::write(&path, content).unwrap();
+        }
+        let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+        let added = add_excludes(dir.path(), &patterns).unwrap();
+        (added, std::fs::read_to_string(&path).unwrap_or_default())
+    }
+
+    #[test]
+    fn excludes_are_added_and_the_rest_of_the_file_stays() {
+        let (added, content) = with_excludes(
+            Some(
+                "# our settings\n[project]\nname = \"shop\" # the shop\n\n[analysis]\n\
+                 exclude = [\n    \"legacy/**\", # not ours\n]\nmax_file_size_kb = 256\n",
+            ),
+            &["coverage/**", "legacy/**"],
+        );
+        assert_eq!(added, ["coverage/**"]);
+        assert_eq!(
+            content,
+            "# our settings\n[project]\nname = \"shop\" # the shop\n\n[analysis]\n\
+             exclude = [\n    \"legacy/**\",\n    \"coverage/**\", # not ours\n]\n\
+             max_file_size_kb = 256\n"
+        );
+    }
+
+    #[test]
+    fn a_list_in_one_line_stays_in_one_line() {
+        let (_, content) = with_excludes(
+            Some("[analysis]\nexclude = [\"legacy/**\"]\n"),
+            &["coverage/**"],
+        );
+        assert_eq!(
+            content,
+            "[analysis]\nexclude = [\"legacy/**\", \"coverage/**\"]\n"
+        );
+    }
+
+    #[test]
+    fn without_a_file_one_with_the_excludes_is_created() {
+        let (added, content) = with_excludes(None, &["coverage/**", "src/[[]id[]]/fixtures/**"]);
+        assert_eq!(added.len(), 2);
+        assert_eq!(
+            content,
+            "[analysis]\nexclude = [\n    \"coverage/**\",\n    \"src/[[]id[]]/fixtures/**\",\n]\n"
+        );
+        let config: ProjectConfig = toml::from_str(&content).unwrap();
+        assert_eq!(config.analysis.exclude, added);
+    }
+
+    #[test]
+    fn without_new_excludes_nothing_is_written() {
+        let (added, content) = with_excludes(None, &[]);
+        assert!(added.is_empty() && content.is_empty());
     }
 }

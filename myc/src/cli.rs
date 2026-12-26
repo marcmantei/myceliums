@@ -54,6 +54,21 @@ pub(crate) enum Commands {
         ])]
         automatic: bool,
     },
+    /// Show which files an analysis would index, by language and role, and
+    /// which directories are better left out
+    ///
+    /// Only reads, unless --write is given.
+    Scope {
+        /// Path to the project directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Add the directories to `[analysis] exclude` in .myceliums.toml
+        #[arg(long)]
+        write: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List all analyzed repositories
     List {
         /// Output as JSON

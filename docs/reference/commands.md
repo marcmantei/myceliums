@@ -91,6 +91,38 @@ index is reported explicitly:
   confidence. (The warning is read from index metadata — no per-query vector
   scan.)
 
+### `myc scope`
+
+Show which files an analysis would index, by language and role, and which directories are better left out. It applies the rules of the analysis without parsing anything, so the number of files is the one `myc analyze` ends up with, and it takes less than a second for 10,000 files. It only reads, unless `--write` is given.
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `<path>` | positional | `.` | Path to the project directory |
+| `--write` | bool | `false` | Add the directories to `[analysis] exclude` in `.myceliums.toml`. The rest of the file stays as it is, comments included |
+| `--json` | bool | `false` | Output as JSON, with every file, its language and its role |
+
+```bash
+$ myc scope
+An analysis of /path/to/shop would index 1204 files:
+
+  language         files    code   tests  fixtures  generated  third-party
+  typescript         842     511     207        96         28            -
+  javascript         349      37       -         -          -          312
+  markdown            13      13       -         -          -            -
+  all               1204     561     207        96         28          312
+
+Not indexed: 4 minified/bundled, 1 oversized file.
+
+Better left out (408 files, 34 %):
+
+      312  third_party/  (third-party code)
+       96  tests/fixtures/  (test data)
+
+`myc scope --write` adds them to `[analysis] exclude` in .myceliums.toml.
+```
+
+A directory is proposed when git ignores it (an analysis does not read `.gitignore`: build output outside the usual directories would be indexed), when it holds copies of other people's code (`vendor/` at the top or next to a `go.mod`, `composer.json`, `Gemfile` or `Cargo.toml`, `third_party/`, `Pods/`, …) or what tests read (`testdata/`, `__fixtures__/`, `__snapshots__/`, `fixtures/` at the top or below the tests). Test code stays: it answers "who tests this?", and searches rank it below the code. So does generated code that is checked in, because the code calls it. Directories with less than about 1 % of the files are not worth a line in the configuration and are not proposed.
+
 ### `myc session`
 
 Interactive session setup: checks whether the index is current, and asks before it analyzes if it is not or if there is none. Designed for editor integrations that run at session start.
