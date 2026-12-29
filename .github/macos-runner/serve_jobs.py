@@ -39,6 +39,8 @@ ASK_SECONDS = 30
 # A runner that got no job in this time will not get one (the run was cancelled).
 PICKUP_SECONDS = 180
 CACHE_LIMIT_GB = 30
+# How many crates a job compiles, and how many tests of a program it runs, at once.
+AT_ONCE = "6"
 KEPT_LOGS = 30
 
 SANDBOX_PROFILE = Path(__file__).resolve().parent / "sandbox.sb"
@@ -195,7 +197,8 @@ def job_environment(state: Path) -> dict[str, str]:
         "CARGO_TARGET_DIR": str(state / "target"),
         "RUNNER_TOOL_CACHE": str(state / "tool-cache"),
         # The Mac has other work to do, and every linker takes gigabytes.
-        "CARGO_BUILD_JOBS": "6",
+        "CARGO_BUILD_JOBS": AT_ONCE,
+        "RUST_TEST_THREADS": AT_ONCE,
     }
 
 
