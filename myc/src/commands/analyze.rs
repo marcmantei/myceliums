@@ -388,12 +388,21 @@ pub(crate) async fn cmd_analyze(
     print_built(&built, embedding_policy.skips_embeddings());
 
     // Strict mode (CI): a partial index is a build failure, not a warning.
-    if embedding_policy.is_strict() && built.analysis.has_embedding_failures() {
+    if embedding_policy.is_strict() {
+        check_full_coverage(&built.analysis.embedding_stats())?;
+    }
+    Ok(())
+}
+
+/// Fails when a symbol of the new index has no vector, whatever the reason: a
+/// count of failures that misses one must not let a build pass (#272).
+fn check_full_coverage(stats: &EmbeddingStats) -> Result<()> {
+    if stats.is_partial() {
         anyhow::bail!(
             "strict-embeddings: {} of {} symbols failed to embed; the index is \
              partial and would silently degrade search",
-            built.analysis.embedding_failures,
-            built.analysis.symbols_total
+            stats.symbols_total - stats.symbols_embedded,
+            stats.symbols_total
         );
     }
     Ok(())
@@ -466,27 +475,15 @@ fn print_built(built: &BuiltIndex, skips_embeddings: bool) {
     if let Some(skipped) = result.skip_summary() {
         println!("  Skipped:       {skipped}; limits: [analysis] in .myceliums.toml");
     }
-    let mut kept = String::new();
-    if result.embeddings_reused > 0 {
-        kept += &format!(
-            ", {} kept from the previous index",
-            result.embeddings_reused
-        );
-    }
-    if result.embeddings_shared > 0 {
-        kept += &format!(", {} taken from other checkouts", result.embeddings_shared);
-    }
-    if result.embeddings_pending > 0 {
-        kept += &format!(", {} left for later", result.embeddings_pending);
-    }
+    let origins = vector_origins(result);
     if skips_embeddings {
         println!(
-            "  Embeddings:    {} (skipped{kept}; {}/{} symbols have a vector)",
+            "  Embeddings:    {} (skipped{origins}; {}/{} symbols have a vector)",
             result.embedding_count, result.symbols_embedded, result.symbols_total
         );
     } else {
         println!(
-            "  Embeddings:    {} ({}/{} symbols{kept})",
+            "  Embeddings:    {} ({}/{} symbols{origins})",
             result.embedding_count, result.symbols_embedded, result.symbols_total
         );
         if let Some(warning) = embedding_warning(result) {
@@ -514,6 +511,24 @@ fn print_built(built: &BuiltIndex, skips_embeddings: bool) {
     }
     println!();
     println!("Repository ID: {}", built.info.id);
+}
+
+/// Where the vectors are from that this run did not compute from the whole
+/// text, and how many it left out: `", 40 kept from the previous index"`.
+fn vector_origins(result: &analyzer::AnalysisResult) -> String {
+    [
+        (result.embeddings_reused, "kept from the previous index"),
+        (result.embeddings_shared, "taken from other checkouts"),
+        (
+            result.embeddings_cut,
+            "cut short because the server refused the whole text",
+        ),
+        (result.embeddings_pending, "left for later"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, origin)| format!(", {count} {origin}"))
+    .collect()
 }
 
 /// How many symbols could not be embedded and why, if there are any.
@@ -791,6 +806,30 @@ mod tests {
         let warning = embedding_warning(&result).unwrap();
         assert!(warning.starts_with("7 of 100 symbols"), "{warning}");
         assert!(warning.contains("returned 401: no key"), "{warning}");
+    }
+
+    /// #272: `--strict-embeddings` went by the count of failures alone, and a
+    /// failed write was none.
+    #[test]
+    fn a_new_index_with_a_symbol_without_a_vector_does_not_pass_the_strict_check() {
+        check_full_coverage(&EmbeddingStats::complete(100, 100)).unwrap();
+        let error = check_full_coverage(&EmbeddingStats::complete(100, 40)).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("60 of 100 symbols"), "{error}");
+    }
+
+    /// #272: nobody heard that a vector stands for the beginning of its symbol.
+    #[test]
+    fn the_output_says_where_vectors_are_from_and_how_many_texts_were_cut() {
+        let mut result = analyzer::AnalysisResult::default();
+        assert_eq!(vector_origins(&result), "");
+        result.embeddings_reused = 40;
+        result.embeddings_cut = 19;
+        assert_eq!(
+            vector_origins(&result),
+            ", 40 kept from the previous index, 19 cut short because the server refused the \
+             whole text"
+        );
     }
 
     #[test]

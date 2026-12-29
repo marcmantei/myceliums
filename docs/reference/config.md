@@ -30,7 +30,7 @@ Created with `myc init`. All fields are optional. Omitted fields use their defau
 | `auto_refresh` | bool | `true` | Bring the index up to date before a question is answered from it, build that of a new git worktree with the first question, and embed changed symbols in the background ([when and how](../guides/current-index.md)). With `false`, only `analyze` and the SessionStart hook do that, and answers say when files changed |
 | `use_dsl` | bool | `false` | Use DSL-driven parsing for supported languages (Python, Go). When false, uses hand-coded extractors |
 | `ann_threshold` | integer | unset | **Deprecated, ignored.** Vector search is exact at every repository size and no ANN index is built (#117). Still accepted so existing files parse; `myc` logs a deprecation warning when it is set. Remove the line |
-| `embedding_batch_size` | integer | `256` | Most texts embedded in one batch. An upper bound: the token budget below usually binds first |
+| `embedding_batch_size` | integer | `256` | Most texts embedded in one batch, or sent to an embedding server in one request. An upper bound: the token budget below usually binds first |
 | `embedding_batch_tokens` | integer | `16384` | Most tokens in one embedding batch, counted as texts × padded length — the memory knob for local models (activations grow with it). Texts are sorted by length before batching, so short symbols share large batches and long ones small ones (#157). `0` or unset means the default, 32 full 512-token windows, measured safe on a 16 GB machine for every registry model |
 
 **Default `exclude` patterns:**
@@ -123,6 +123,14 @@ to HTTPS.
 The environment variable `MYCELIUMS_EMBEDDING_THREADS` sets how many CPU
 threads an embedding session uses (default: all logical cores) — a machine
 setting, so it is not part of this file.
+
+An embedding server (`openai-compatible`) has 10 seconds to accept a connection
+and 300 seconds to answer a request; then the run ends with an error and keeps
+what it has embedded. A slow model on a CPU can keep to that, because a request
+for several texts has at most 128 KB of text, about 40,000 tokens, besides
+`embedding_batch_size`. For the vector of a question the server has 45 seconds;
+then `search_code` in `auto` mode and `explore_code` go by keywords and say why
+(#272).
 
 #### Which fields invalidate an existing index
 

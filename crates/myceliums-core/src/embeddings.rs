@@ -34,8 +34,10 @@ use fastembed::{RerankInitOptions, RerankerModel, TextRerank};
 use myceliums_storage::{ChunkVector, CodeSymbol, Store, SymbolMetadata};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tracing::{info, warn};
 
 /// The model cache inside the data directory (`MYCELIUMS_DATA_DIR`, else
@@ -1145,6 +1147,50 @@ struct RemoteEmbedder {
     base_url: String,
     api_key: Option<String>,
     model: String,
+    retries: Mutex<Retries>,
+}
+
+/// How long the connection to an embedding server may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an embedding server may take for the vectors of documents. A local
+/// one may have to load its model first.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long it may take for the vector of a question: somebody waits for the
+/// answer, and the words of the question find something, too. Clients that use
+/// the TypeScript SDK of MCP give up a tool call after 60 s (#272).
+const QUESTION_TIMEOUT: Duration = match cfg!(test) {
+    true => Duration::from_secs(1),
+    false => Duration::from_secs(45),
+};
+
+/// Most bytes of text in a request for several texts: about 40,000 tokens,
+/// which a slow model on a CPU reads within [`ANSWER_TIMEOUT`]. The longest
+/// symbols go first, and 256 of them can be 8 MB: such a model would never
+/// answer the first request of a run in time (#272).
+const REQUEST_BYTES: usize = 128 * 1024;
+
+/// How often a run that waits for a server looks whether it is to stop.
+const STOP_CHECK: Duration = Duration::from_millis(250);
+
+/// Whether a run is to stop.
+type Stopped<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
+/// The outcome of `work`, or an error for which
+/// [`crate::MyceliumError::is_cancelled`] holds soon after `stopped` says so: a
+/// server that does not answer holds up neither the end of the process nor
+/// whoever needs the index (#272).
+async fn unless_stopped<T>(work: impl Future<Output = T>, stopped: Stopped<'_>) -> Result<T> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        if stopped() {
+            return Err(crate::AnalysisCancelled.into());
+        }
+        if let Ok(outcome) = tokio::time::timeout(STOP_CHECK, &mut work).await {
+            return Ok(outcome);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1158,29 +1204,81 @@ struct RemoteEmbeddingResponse {
     data: Vec<RemoteEmbeddingItem>,
 }
 
+impl RemoteEmbeddingResponse {
+    /// Reads the answer `body`. JSON has no NaN and no infinite numbers. Most
+    /// servers write `null` for them, those that use Python's `json` a word.
+    fn parse(body: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(body).or_else(|error| {
+            let with_null = body
+                .replace("-Infinity", "null")
+                .replace("Infinity", "null")
+                .replace("NaN", "null");
+            serde_json::from_str(&with_null).map_err(|_| error)
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct RemoteEmbeddingItem {
     index: usize,
-    embedding: Vec<f32>,
+    embedding: Vec<Option<f32>>,
 }
+
+impl RemoteEmbeddingItem {
+    /// The vector, if all its numbers are finite.
+    fn vector(self) -> Option<Vec<f32>> {
+        let finite = |number: Option<f32>| number.filter(|number| number.is_finite());
+        self.embedding.into_iter().map(finite).collect()
+    }
+}
+
+/// Why a text has no vector though the server answered.
+const NOT_FINITE: &str = "Embedding API returned a vector with null, NaN or infinite numbers";
 
 /// The answer of an embedding server that does not take the texts of a
 /// request: too many at once, or one longer than its model reads (#243).
 /// Fewer or shorter texts may pass, which is not so for any other error.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct TextsRefused(String);
+#[error("{answer}")]
+struct TextsRefused {
+    answer: String,
+    /// Whether the server may take the same texts a moment later: it answers
+    /// 500 also when something else goes wrong (#272).
+    may_pass: bool,
+}
 
 impl TextsRefused {
-    /// Whether a server answers with `status` when it does not take a text:
-    /// 400 (OpenAI, vLLM, Ollama, llama.cpp), 413 and 422 (TEI) and 500
-    /// (earlier llama.cpp versions).
-    fn is_meant_by(status: reqwest::StatusCode) -> bool {
-        matches!(status.as_u16(), 400 | 413 | 422 | 500)
+    /// The refusal that `status` means: 400 (OpenAI, vLLM, Ollama, llama.cpp),
+    /// 413 and 422 (TEI) and 500 (earlier llama.cpp versions).
+    fn from_status(status: reqwest::StatusCode, answer: &str) -> Option<Self> {
+        matches!(status.as_u16(), 400 | 413 | 422 | 500).then(|| Self {
+            answer: answer.to_string(),
+            may_pass: status == reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        })
     }
 
-    fn is(error: &crate::MyceliumError) -> bool {
-        matches!(error, crate::MyceliumError::Other(e) if e.is::<Self>())
+    fn of(error: &crate::MyceliumError) -> Option<&Self> {
+        match error {
+            crate::MyceliumError::Other(e) => e.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Most characters of a server's answer that an error shows.
+const ANSWER_CHARS: usize = 200;
+
+/// The beginning of a server's answer as part of a line: without line breaks
+/// and the control characters that could move a terminal's cursor.
+fn answer_beginning(body: &str) -> String {
+    let beginning = crate::text::prefix_chars(body, 10 * ANSWER_CHARS);
+    let words: Vec<&str> = beginning
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    match words.is_empty() {
+        true => "(an empty answer)".to_string(),
+        false => crate::text::snippet(&words.join(" "), ANSWER_CHARS),
     }
 }
 
@@ -1191,6 +1289,57 @@ const SHORT_TEXT_BYTES: usize = 256;
 /// So many texts in a row that a server does not take, however short, are no
 /// longer about the texts: the run ends with the server's answer.
 const REFUSED_IN_A_ROW: usize = 3;
+
+/// The pauses before a server that answered 500 gets the same text again.
+const RETRY_PAUSES: [Duration; 3] = match cfg!(test) {
+    true => [Duration::from_millis(5); 3],
+    false => [
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    ],
+};
+
+/// Whether a server that answers 500 gets the same text again (#272). Some
+/// servers mean that the text is too long, and all may mean an error that
+/// passes. Trying again tells the two apart, but a run cannot wait for each of
+/// a thousand long texts, so it keeps what came of it.
+struct Retries {
+    /// A longer text is too long: the server took one only when it was cut to
+    /// this many bytes.
+    longest: usize,
+    /// Texts that the server took neither later nor shorter, since trying
+    /// again last helped.
+    in_vain: usize,
+}
+
+impl Default for Retries {
+    fn default() -> Self {
+        Self {
+            longest: usize::MAX,
+            in_vain: 0,
+        }
+    }
+}
+
+impl Retries {
+    fn are_worthwhile(&self, bytes: usize) -> bool {
+        bytes <= self.longest && self.in_vain < REFUSED_IN_A_ROW
+    }
+
+    /// The server took the whole text later.
+    fn helped(&mut self) {
+        self.in_vain = 0;
+    }
+
+    /// It did not, and then took the first `bytes` of the text, or nothing.
+    fn did_not_help(&mut self, bytes: Option<usize>) {
+        match bytes {
+            Some(bytes) => self.longest = bytes,
+            None => self.in_vain += 1,
+        }
+    }
+}
 
 /// The vectors a server computed for a list of texts.
 #[derive(Default)]
@@ -1203,37 +1352,72 @@ struct RemoteVectors {
     refusal: Option<String>,
 }
 
-impl RemoteEmbedder {
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let url = format!("{}/embeddings", self.base_url.trim_end_matches('/'));
-        let mut request = self.client.post(&url).json(&RemoteEmbeddingRequest {
-            model: &self.model,
-            input: texts,
-        });
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
+impl RemoteVectors {
+    /// Adds what one request returned.
+    fn add(&mut self, vectors: Vec<Option<Vec<f32>>>) {
+        if vectors.iter().any(Option::is_none) {
+            self.refusal = Some(NOT_FINITE.to_string());
         }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("Embedding request to {} failed", url))?;
-        let status = response.status();
+        self.vectors.extend(vectors);
+    }
+}
+
+/// The requests for `texts`, in order: at most `max_texts` in each, and at most
+/// [`REQUEST_BYTES`] unless it is a single text.
+fn requests_for(texts: &[String], max_texts: usize) -> Vec<std::ops::Range<usize>> {
+    let mut requests = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (at, text) in texts.iter().enumerate() {
+        let is_full = at - from >= max_texts || bytes + text.len() > REQUEST_BYTES;
+        if is_full && from < at {
+            requests.push(from..at);
+            (from, bytes) = (at, 0);
+        }
+        bytes += text.len();
+    }
+    if from < texts.len() {
+        requests.push(from..texts.len());
+    }
+    requests
+}
+
+impl RemoteEmbedder {
+    fn new(base_url: String, api_key: Option<String>, model: String) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .context("cannot set up the client of the embedding server")?;
+        Ok(Self {
+            client,
+            base_url,
+            api_key,
+            model,
+            retries: Mutex::default(),
+        })
+    }
+
+    fn retries(&self) -> MutexGuard<'_, Retries> {
+        self.retries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The vectors of `texts`, from one request that takes at most `timeout`;
+    /// `None` for a text whose vector is not made of finite numbers.
+    async fn embed(&self, texts: &[String], timeout: Duration) -> Result<Vec<Option<Vec<f32>>>> {
+        let (status, body) = self.answer(texts, timeout).await?;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             let answer = format!(
-                "Embedding API returned {}: {}",
-                status,
-                truncate_content(&body, 500)
+                "Embedding API returned {status}: {}",
+                answer_beginning(&body)
             );
-            if TextsRefused::is_meant_by(status) {
-                return Err(anyhow::Error::new(TextsRefused(answer)).into());
+            if let Some(refused) = TextsRefused::from_status(status, &answer) {
+                return Err(anyhow::Error::new(refused).into());
             }
             bail!("{answer}");
         }
-        let parsed: RemoteEmbeddingResponse = response
-            .json()
-            .await
-            .context("Failed to parse embedding API response")?;
+        let parsed = RemoteEmbeddingResponse::parse(&body).with_context(|| {
+            let answer = answer_beginning(&body);
+            format!("Embedding API returned {status}, but no vectors: {answer}")
+        })?;
         if parsed.data.len() != texts.len() {
             bail!(
                 "Embedding API returned {} vectors for {} inputs",
@@ -1243,7 +1427,37 @@ impl RemoteEmbedder {
         }
         let mut items = parsed.data;
         items.sort_by_key(|i| i.index);
-        Ok(items.into_iter().map(|i| i.embedding).collect())
+        Ok(items.into_iter().map(RemoteEmbeddingItem::vector).collect())
+    }
+
+    /// Sends `texts` and returns the status and the text of the answer.
+    async fn answer(
+        &self,
+        texts: &[String],
+        timeout: Duration,
+    ) -> Result<(reqwest::StatusCode, String)> {
+        let url = format!("{}/embeddings", self.base_url.trim_end_matches('/'));
+        let mut request = self
+            .client
+            .post(&url)
+            .timeout(timeout)
+            .json(&RemoteEmbeddingRequest {
+                model: &self.model,
+                input: texts,
+            });
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let answer = async {
+            let response = request.send().await?;
+            Ok((response.status(), response.text().await?))
+        };
+        answer
+            .await
+            // The message names the URL already.
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Embedding request to {url} failed"))
+            .map_err(Into::into)
     }
 }
 
@@ -1307,7 +1521,9 @@ pub struct IndexVectors {
     pub primary: Vec<Option<Vec<f32>>>,
     /// Body chunks of chunked symbols, by symbol then chunk number.
     pub chunks: Vec<SymbolChunk>,
-    /// What the embedding server answered to the last such text.
+    /// Texts that the embedding server refused whole and took only cut short.
+    pub cut: usize,
+    /// What the embedding server answered to the last text without a vector.
     pub refusal: Option<String>,
     /// Counts and timing.
     pub stats: EmbedStats,
@@ -1421,12 +1637,7 @@ impl Embedder {
                         api_key_env
                     );
                 }
-                EmbedderKind::Remote(RemoteEmbedder {
-                    client: reqwest::Client::new(),
-                    base_url,
-                    api_key,
-                    model: meta.model.clone(),
-                })
+                EmbedderKind::Remote(RemoteEmbedder::new(base_url, api_key, meta.model.clone())?)
             }
             other => bail!("Unknown embedding provider '{}'", other),
         };
@@ -1466,67 +1677,77 @@ impl Embedder {
                 let encoded = model.encode(&prefixed)?;
                 model.embed_encoded(&encoded, BatchLimits::default(), &mut |_| {}, &|| false)?
             }
-            EmbedderKind::Remote(remote) => remote.embed(&prefixed).await?,
+            EmbedderKind::Remote(remote) => {
+                let timeout = match input {
+                    EmbedInput::Query => QUESTION_TIMEOUT,
+                    EmbedInput::Passage => ANSWER_TIMEOUT,
+                };
+                let vectors = remote.embed(&prefixed, timeout).await?;
+                vectors
+                    .into_iter()
+                    .map(|vector| vector.context(NOT_FINITE))
+                    .collect::<anyhow::Result<_>>()?
+            }
         };
         self.check_dims(&vectors)?;
         Ok(vectors)
     }
 
-    /// Embeds the documents `texts` on a server, at most `max_texts` per
-    /// request, and reports to `progress` how many are done.
+    /// Embeds the documents `texts` on the server `remote`, at most `max_texts`
+    /// per request, and reports to `progress` how many are done.
     ///
     /// A server refuses a request as a whole, for too many texts or for one
     /// that is longer than its model reads. The texts of a refused request go
-    /// again in two halves, and one that is refused on its own is cut in half
-    /// until the server takes it, so that no text costs another its vector
+    /// again in two halves, and one that is refused on its own is cut
+    /// ([`Embedder::embed_refused`]), so that no text costs another its vector
     /// (#243). What a text is cut to depends on the text and the server alone.
     async fn embed_remotely(
         &self,
+        remote: &RemoteEmbedder,
         texts: &[String],
         max_texts: usize,
-        stopped: &(dyn Fn() -> bool + Send + Sync),
+        stopped: Stopped<'_>,
         progress: &(dyn Fn(usize) + Send + Sync),
     ) -> Result<RemoteVectors> {
         let mut out = RemoteVectors::default();
         let mut refused_in_a_row = 0;
-        let max_texts = max_texts.max(1);
-        // The requests to make, the next one last.
-        let mut requests: Vec<std::ops::Range<usize>> = (0..texts.len())
-            .step_by(max_texts)
-            .map(|from| from..texts.len().min(from + max_texts))
-            .rev()
-            .collect();
+        // The next one last.
+        let mut requests = requests_for(texts, max_texts);
+        requests.reverse();
         while let Some(request) = requests.pop() {
-            if stopped() {
-                return Err(crate::AnalysisCancelled.into());
-            }
             let sent = &texts[request.clone()];
-            match self.embed_texts(sent, EmbedInput::Passage).await {
+            match self.request_vectors(remote, sent, stopped).await {
                 Ok(vectors) => {
-                    out.vectors.extend(vectors.into_iter().map(Some));
+                    out.add(vectors);
                     refused_in_a_row = 0;
                 }
-                Err(e) if !TextsRefused::is(&e) => return Err(e),
-                Err(_) if sent.len() > 1 => {
-                    let half = request.start + sent.len() / 2;
-                    requests.push(half..request.end);
-                    requests.push(request.start..half);
-                }
-                Err(refusal) => match self.embed_beginning(&sent[0], stopped).await? {
-                    Some((vector, bytes)) => {
-                        out.vectors.push(Some(vector));
-                        out.cut += usize::from(bytes < sent[0].len());
-                        refused_in_a_row = 0;
+                Err(e) => {
+                    let Some(refused) = TextsRefused::of(&e) else {
+                        return Err(e);
+                    };
+                    if sent.len() > 1 {
+                        let half = request.start + sent.len() / 2;
+                        requests.push(half..request.end);
+                        requests.push(request.start..half);
+                        continue;
                     }
-                    None => {
-                        refused_in_a_row += 1;
-                        if refused_in_a_row == REFUSED_IN_A_ROW {
-                            return Err(refusal);
+                    let taken = self.embed_refused(remote, &sent[0], refused, stopped);
+                    match taken.await? {
+                        Some((vector, bytes)) => {
+                            out.vectors.push(Some(vector));
+                            out.cut += usize::from(bytes < sent[0].len());
+                            refused_in_a_row = 0;
                         }
-                        out.vectors.push(None);
-                        out.refusal = Some(refusal.to_string());
+                        None => {
+                            refused_in_a_row += 1;
+                            if refused_in_a_row == REFUSED_IN_A_ROW {
+                                return Err(e);
+                            }
+                            out.vectors.push(None);
+                            out.refusal = Some(refused.to_string());
+                        }
                     }
-                },
+                }
             }
             // Refused texts count once the server has taken another: one that
             // takes nothing gets nowhere.
@@ -1537,33 +1758,109 @@ impl Embedder {
         Ok(out)
     }
 
-    /// Embeds as much of the beginning of `text` as the server takes: all of
-    /// it, if the error before was a passing one, else a half, a quarter, and
-    /// so on. Returns the vector and how many bytes it stands for; `None` when
-    /// the server does not take [`SHORT_TEXT_BYTES`] either.
+    /// Embeds a `text` that the server refused on its own: the whole of it a
+    /// moment later, if that can help ([`Retries`]), else its beginning.
+    /// Returns the vector and how many bytes it stands for; `None` when the
+    /// server does not take [`SHORT_TEXT_BYTES`] either.
+    async fn embed_refused(
+        &self,
+        remote: &RemoteEmbedder,
+        text: &str,
+        refused: &TextsRefused,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<(Vec<f32>, usize)>> {
+        if !refused.may_pass || !remote.retries().are_worthwhile(text.len()) {
+            return self.embed_beginning(remote, text, stopped).await;
+        }
+        if let Some(vector) = self.embed_later(remote, text, stopped).await? {
+            remote.retries().helped();
+            return Ok(Some((vector, text.len())));
+        }
+        let taken = self.embed_beginning(remote, text, stopped).await?;
+        if taken.is_some() {
+            // Because it is shorter, or because the error has passed by now?
+            if let Some(vector) = self.embed_alone(remote, text, stopped).await? {
+                remote.retries().helped();
+                return Ok(Some((vector, text.len())));
+            }
+        }
+        let bytes = taken.as_ref().map(|(_, bytes)| *bytes);
+        remote.retries().did_not_help(bytes);
+        Ok(taken)
+    }
+
+    /// Sends the whole `text` again after each of [`RETRY_PAUSES`], until the
+    /// server takes it.
+    async fn embed_later(
+        &self,
+        remote: &RemoteEmbedder,
+        text: &str,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        for pause in RETRY_PAUSES {
+            unless_stopped(tokio::time::sleep(pause), stopped).await?;
+            let vector = self.embed_alone(remote, text, stopped).await?;
+            if vector.is_some() {
+                return Ok(vector);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Embeds as much of the beginning of `text` as the server takes: a half,
+    /// a quarter, and so on. Returns the vector and how many bytes it stands
+    /// for.
     async fn embed_beginning(
         &self,
+        remote: &RemoteEmbedder,
         text: &str,
-        stopped: &(dyn Fn() -> bool + Send + Sync),
+        stopped: Stopped<'_>,
     ) -> Result<Option<(Vec<f32>, usize)>> {
         let mut rest = text;
-        loop {
-            if stopped() {
-                return Err(crate::AnalysisCancelled.into());
+        while rest.len() > SHORT_TEXT_BYTES {
+            rest = text::cut(rest, rest.len() / 2);
+            if let Some(vector) = self.embed_alone(remote, rest, stopped).await? {
+                return Ok(Some((vector, rest.len())));
             }
-            match self
-                .embed_texts(&[rest.to_string()], EmbedInput::Passage)
-                .await
-            {
-                Ok(mut vectors) => return Ok(vectors.pop().map(|vector| (vector, rest.len()))),
-                Err(e) if !TextsRefused::is(&e) => return Err(e),
-                Err(_) if rest.len() <= SHORT_TEXT_BYTES => return Ok(None),
-                Err(_) => rest = text::cut(rest, rest.len() / 2),
-            }
+        }
+        Ok(None)
+    }
+
+    /// The vector of `text`, from a request of its own; `None` if the server
+    /// refuses it.
+    async fn embed_alone(
+        &self,
+        remote: &RemoteEmbedder,
+        text: &str,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        let text = [text.to_string()];
+        match self.request_vectors(remote, &text, stopped).await {
+            Ok(mut vectors) => Ok(vectors.pop().flatten()),
+            Err(e) if TextsRefused::of(&e).is_some() => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
-    fn check_dims(&self, vectors: &[Vec<f32>]) -> Result<()> {
+    /// One request for the vectors of the documents `texts`
+    /// ([`RemoteEmbedder::embed`]), given up when the run is to stop.
+    async fn request_vectors(
+        &self,
+        remote: &RemoteEmbedder,
+        texts: &[String],
+        stopped: Stopped<'_>,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|text| self.apply_prefix(text, EmbedInput::Passage))
+            .collect();
+        let answer = remote.embed(&prefixed, ANSWER_TIMEOUT);
+        let vectors = unless_stopped(answer, stopped).await??;
+        self.check_dims(vectors.iter().flatten())?;
+        Ok(vectors)
+    }
+
+    fn check_dims<'a>(&self, vectors: impl IntoIterator<Item = &'a Vec<f32>>) -> Result<()> {
         for v in vectors {
             if v.len() != self.meta.dim {
                 bail!(
@@ -1581,10 +1878,15 @@ impl Embedder {
     ///
     /// The returned vector is L2-normalized so it shares the same (cosine)
     /// geometry as the stored vectors — see [`l2_normalize`] and issue #29.
+    ///
+    /// What the model or the embedding server fails with is a
+    /// [`crate::MyceliumError::Embedding`]: whoever asks can still search for
+    /// the words of the question (#272).
     pub async fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
         let embeddings = self
             .embed_texts(&[query.to_string()], EmbedInput::Query)
-            .await?;
+            .await
+            .map_err(|e| crate::MyceliumError::Embedding(format!("{e:#}")))?;
         let mut vector = embeddings
             .into_iter()
             .next()
@@ -1618,7 +1920,7 @@ impl Embedder {
             .await?;
         let refusal = vectors.refusal.unwrap_or_default();
         let vector = |vector: Option<Vec<f32>>| {
-            Ok(vector.ok_or_else(|| anyhow!("a symbol was not embedded: {refusal}"))?)
+            Ok(vector.with_context(|| format!("a symbol was not embedded: {refusal}"))?)
         };
         vectors.primary.into_iter().map(vector).collect()
     }
@@ -1763,6 +2065,7 @@ impl Embedder {
         }
 
         let total = texts.len();
+        let mut cut = 0;
         let mut refusal = None;
         let vectors: Vec<Option<Vec<f32>>> = match &self.kind {
             EmbedderKind::Local(model) => {
@@ -1794,16 +2097,17 @@ impl Embedder {
                 }
                 out
             }
-            EmbedderKind::Remote(_) => {
+            EmbedderKind::Remote(remote) => {
                 let report = |done: usize| {
                     if let Some(report) = progress {
                         report(done, total);
                     }
                 };
                 let answer = self
-                    .embed_remotely(&texts, options.batch.max_texts, &stopped, &report)
+                    .embed_remotely(remote, &texts, options.batch.max_texts, &stopped, &report)
                     .await?;
                 stats.truncated_texts = answer.cut;
+                cut = answer.cut;
                 refusal = answer.refusal;
                 answer.vectors
             }
@@ -1836,6 +2140,7 @@ impl Embedder {
         Ok(IndexVectors {
             primary,
             chunks,
+            cut,
             refusal,
             stats,
         })
@@ -2340,7 +2645,61 @@ pub async fn get_reranker(id: Option<&str>) -> Result<Arc<Reranker>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pending_embeddings::tests::{config, silent_server};
     use myceliums_storage::SymbolKind;
+
+    // --- embedding server tests ---
+
+    /// #272: a server that takes the connection and does not answer held an
+    /// analysis up for good.
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_ends_the_request() {
+        let (base_url, _) = silent_server().await;
+        let remote = RemoteEmbedder::new(base_url, None, "fake".into()).unwrap();
+        let texts = ["text".to_string()];
+        let request = remote.embed(&texts, Duration::from_millis(50));
+        let answer = tokio::time::timeout(Duration::from_secs(20), request)
+            .await
+            .expect("the request waits for the server");
+        let error = format!("{:#}", answer.unwrap_err());
+        assert!(error.contains("timed out"), "{error}");
+    }
+
+    /// #272: somebody waits for the answer to a question, so it does not wait
+    /// for the server as long as an analysis does, and the error says that the
+    /// words are left to search for.
+    #[tokio::test]
+    async fn a_question_has_a_time_limit_of_its_own() {
+        let (base_url, _) = silent_server().await;
+        let meta = IndexEmbeddingMeta::from_config(&config(&base_url).embedding).unwrap();
+        let embedder = get_embedder_for(meta).await.unwrap();
+        let question = embedder.embed_query("how are sessions refreshed");
+        let answer = tokio::time::timeout(Duration::from_secs(20), question)
+            .await
+            .expect("the question waits as long as an analysis");
+        match answer.unwrap_err() {
+            crate::MyceliumError::Embedding(reason) => {
+                assert!(reason.contains("timed out"), "{reason}")
+            }
+            e => panic!("not an embedding error: {e:?}"),
+        }
+    }
+
+    /// The longest symbols go first: a request of 256 of them would keep a slow
+    /// server busy for longer than it may take.
+    #[test]
+    fn a_request_is_limited_by_its_texts_and_by_their_bytes() {
+        let texts = |lengths: &[usize]| -> Vec<String> {
+            lengths.iter().map(|&length| "x".repeat(length)).collect()
+        };
+        assert_eq!(requests_for(&texts(&[10; 5]), 2), [0..2, 2..4, 4..5]);
+        let half = REQUEST_BYTES / 2;
+        assert_eq!(requests_for(&texts(&[half, half, 1]), 256), [0..2, 2..3]);
+        // A text that is too long for any request goes alone.
+        let long = [1, 2 * REQUEST_BYTES, 1, 1];
+        assert_eq!(requests_for(&texts(&long), 256), [0..1, 1..2, 2..4]);
+        assert!(requests_for(&[], 256).is_empty());
+    }
 
     // --- registry tests ---
 

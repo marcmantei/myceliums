@@ -8,7 +8,7 @@
 //! process-wide), so it has one test.
 
 use myceliums_core::config::CONFIG_FILENAME;
-use myceliums_mcp::{AnalyzeParams, MyceliumsMcp};
+use myceliums_mcp::{AnalyzeParams, MyceliumsMcp, SearchCodeParams, SearchMode};
 use myceliums_storage::{RepoRegistry, Store};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ const DIM: usize = 8;
 const WAIT: Duration = Duration::from_secs(120);
 
 /// The fake model: how many texts it embedded, and a switch that makes it
-/// answer every request with a server error.
+/// close every connection without an answer.
 struct FakeModel {
     base_url: String,
     texts: Arc<AtomicUsize>,
@@ -70,9 +70,10 @@ async fn fake_model() -> FakeModel {
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
-                let (status, body) = if fail.load(Ordering::SeqCst) {
-                    ("500 Internal Server Error", b"{}".to_vec())
-                } else {
+                if fail.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (status, body) = {
                     let request: serde_json::Value =
                         serde_json::from_slice(&buf[body_at..body_at + length]).unwrap();
                     let inputs = request["input"].as_array().cloned().unwrap_or_default();
@@ -191,6 +192,41 @@ async fn analyze_answers_before_the_model_and_the_embedding_resumes() {
     );
     assert!(!out.contains("in the background"), "{out}");
 
+    // The model is gone when somebody asks: `auto` goes by keywords and says
+    // why, and a search by meaning says what to do instead (#272).
+    let search = |mode: SearchMode| SearchCodeParams {
+        query: "f42".to_string(),
+        repo_id: Some(repo_id.clone()),
+        mode: Some(mode),
+        ..Default::default()
+    };
+    let found = server.search_code_for_test(search(SearchMode::Auto)).await;
+    let found = found.unwrap();
+    assert!(!found.contains("Keyword search"), "{found}");
+    model.failing.store(true, Ordering::SeqCst);
+    let found = server.search_code_for_test(search(SearchMode::Auto)).await;
+    let found = found.unwrap();
+    assert!(
+        found.contains("Keyword search (the question could not be embedded"),
+        "{found}"
+    );
+    assert!(
+        found.contains("connection closed before message completed"),
+        "{found}"
+    );
+    assert!(
+        found.contains("127-129"),
+        "f42 is found by its name: {found}"
+    );
+    for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+        let error = server.search_code_for_test(search(mode)).await.unwrap_err();
+        assert!(error.contains("could not be embedded"), "{error}");
+        assert!(
+            error.contains("Next: call search_code with mode=keyword"),
+            "{error}"
+        );
+    }
+
     // Another embedder: a fresh index is re-analyzed, not reported as cached,
     // and re-embedded in the background; the model fails.
     configure(&project, &model.base_url, "fake-b");
@@ -206,6 +242,10 @@ async fn analyze_answers_before_the_model_and_the_embedding_resumes() {
         .await
         .expect("a job ran");
     assert!(line.contains("stopped after 0/"), "{line}");
+    assert!(
+        line.contains("connection closed before message completed"),
+        "{line}"
+    );
     assert_eq!(missing_vectors(&db, &repo_id).await, symbols);
 
     // The model is back: the next analyze resumes the embedding of the

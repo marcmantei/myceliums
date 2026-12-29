@@ -17,8 +17,8 @@
 //! generation ([`crate::service::UNCACHED_TABLES`]), so cached graphs stay and
 //! running reads do not fail. At the end the staged vectors move onto their
 //! symbols' rows in one write, and the tables are compacted. A run that stops
-//! — the process ends, the model fails — keeps what it staged; the next run
-//! moves that first and embeds only the rest.
+//! — the process ends, the model or a write fails — keeps what it staged; the
+//! next run moves that first and embeds only the rest.
 
 use crate::embedding_stats::EmbeddingStats;
 use crate::embeddings::{embedding_stopped, get_embedder_for, EmbedOptions, IndexEmbeddingMeta};
@@ -87,7 +87,11 @@ pub struct PendingOutcome {
     pub pending: usize,
     /// Of those, the ones this run embedded and stored.
     pub embedded: usize,
-    /// Of those, the ones whose text the embedding server does not take.
+    /// Texts that the embedding server refused whole and took only cut short;
+    /// their symbols are among the embedded ones.
+    pub cut: usize,
+    /// Of the pending symbols, the ones the embedding server has no vector
+    /// for: it does not take their text, or answers without finite numbers.
     pub refused: usize,
     /// What the server answered to the last of them.
     pub refusal: Option<String>,
@@ -113,10 +117,42 @@ pub async fn pending_symbols(store: &Store) -> Result<(Vec<CodeSymbol>, usize)> 
 /// module documentation). `stop` is asked before every slice and between
 /// two model batches; a stopped run keeps what it staged.
 ///
-/// Fails when the index records no embedder, or when the model cannot be
-/// loaded or embed; the accounting then counts the symbols still without a
-/// vector as failures, and what was staged stays.
+/// Fails when the index records no embedder, when the model cannot be loaded
+/// or embed, or when a write fails; the accounting then counts the symbols
+/// still without a vector as failures, and what was staged stays.
 pub async fn embed_pending(
+    store: &Store,
+    options: EmbedOptions,
+    progress: Option<PendingProgress<'_>>,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<PendingOutcome> {
+    let outcome = embed_and_store(store, options, progress, stop).await;
+    if outcome.is_err() {
+        // What failed may be the store itself.
+        if let Err(e) = count_failures(store).await {
+            warn!("Failed to update embedding accounting in index: {e:#}");
+        }
+    }
+    outcome
+}
+
+/// Counts every symbol without a vector as a failure: the run ended with an
+/// error, and only a run that somebody asks for embeds them (#272).
+async fn count_failures(store: &Store) -> Result<()> {
+    let Some(stats) = EmbeddingStats::load(store).await? else {
+        return Ok(());
+    };
+    let without_vector = stats.symbols_total.saturating_sub(stats.symbols_embedded);
+    EmbeddingStats {
+        embedding_failures: without_vector,
+        ..stats
+    }
+    .record(store)
+    .await
+}
+
+/// [`embed_pending`]; an error leaves the accounting at the last write.
+async fn embed_and_store(
     store: &Store,
     options: EmbedOptions,
     progress: Option<PendingProgress<'_>>,
@@ -145,6 +181,7 @@ pub async fn embed_pending(
         symbols_total,
         pending: pending.len(),
         embedded: 0,
+        cut: 0,
         refused: 0,
         refusal: None,
         stopped: false,
@@ -155,8 +192,8 @@ pub async fn embed_pending(
         symbols_embedded: embedded_before + embedded,
         embedding_failures: failures,
     };
+    record(0, 0).record(store).await?;
     if pending.is_empty() {
-        record(0, 0).record(store).await?;
         if leftovers > 0 {
             compact(store).await;
         }
@@ -189,10 +226,7 @@ pub async fn embed_pending(
             outcome.stopped = true;
             return Ok(outcome);
         }
-        Err(e) => {
-            record(0, pending.len()).record(store).await?;
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     let workload = Workload::of(pending.iter().map(|s| embedder.text_bytes(s)));
     // Without the time the model took to download and to load.
@@ -222,12 +256,13 @@ pub async fn embed_pending(
             }
             Err(e) => {
                 outcome.embedded += write_staged(store, &mut staged, &mut staged_symbols).await?;
-                record(outcome.embedded, pending.len() - outcome.embedded)
+                record(outcome.embedded, outcome.refused)
                     .record(store)
                     .await?;
                 return Err(e);
             }
         };
+        outcome.cut += vectors.cut;
         if let Some(refusal) = vectors.refusal.take() {
             outcome.refusal = Some(refusal);
         }
@@ -274,9 +309,10 @@ pub async fn embed_pending(
         compact(store).await;
     }
     info!(
-        "Embedded {} of {} pending symbols, {} refused by the server{}",
+        "Embedded {} of {} pending symbols, {} cut and {} refused by the server{}",
         outcome.embedded,
         outcome.pending,
+        outcome.cut,
         outcome.refused,
         if outcome.stopped { " (stopped)" } else { "" }
     );
@@ -301,7 +337,7 @@ async fn write_staged(
 /// effort: an uncompacted table is only slower to scan.
 async fn compact(store: &Store) {
     if let Err(e) = store.compact_vector_tables().await {
-        warn!("Could not compact the vector tables: {e}");
+        warn!("Could not compact the vector tables: {e:#}");
     }
 }
 
@@ -337,14 +373,40 @@ pub(crate) mod tests {
     pub(crate) async fn embedding_server_with(
         error: impl Fn(&[&str]) -> Option<u16> + Send + Sync + 'static,
     ) -> (String, Arc<AtomicUsize>) {
-        let error = Arc::new(error);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let texts = Arc::new(AtomicUsize::new(0));
         let counter = texts.clone();
+        let base_url = server_answering(move |inputs| match error(inputs) {
+            Some(status) => (status, r#"{"error":"not taken"}"#.to_string()),
+            None => {
+                counter.fetch_add(inputs.len(), Ordering::SeqCst);
+                (200, vectors_for(inputs))
+            }
+        })
+        .await;
+        (base_url, texts)
+    }
+
+    /// The body of an answer with a vector for each of `texts`.
+    fn vectors_for(texts: &[&str]) -> String {
+        let data: Vec<serde_json::Value> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| serde_json::json!({ "index": i, "embedding": fake_vector(text) }))
+            .collect();
+        serde_json::json!({ "data": data }).to_string()
+    }
+
+    /// A server on localhost that answers a request for vectors with the
+    /// status and the body `answer` returns for its texts: the base URL.
+    async fn server_answering(
+        answer: impl Fn(&[&str]) -> (u16, String) + Send + Sync + 'static,
+    ) -> String {
+        let answer = Arc::new(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let (counter, error) = (counter.clone(), error.clone());
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 8192];
@@ -377,31 +439,34 @@ pub(crate) mod tests {
                         .as_array()
                         .map(|inputs| inputs.iter().filter_map(|t| t.as_str()).collect())
                         .unwrap_or_default();
-                    let (status, answer) = match error(&inputs) {
-                        Some(status) => (status, serde_json::json!({ "error": "not taken" })),
-                        None => {
-                            counter.fetch_add(inputs.len(), Ordering::SeqCst);
-                            let data: Vec<serde_json::Value> = inputs
-                                .iter()
-                                .enumerate()
-                                .map(|(i, text)| {
-                                    serde_json::json!({ "index": i, "embedding": fake_vector(text) })
-                                })
-                                .collect();
-                            (200, serde_json::json!({ "data": data }))
-                        }
-                    };
-                    let body = serde_json::to_vec(&answer).unwrap();
+                    let (status, body) = answer(&inputs);
                     let head = format!(
                         "HTTP/1.1 {status} -\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&body).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
                 });
             }
         });
-        (format!("http://{addr}/v1"), texts)
+        format!("http://{addr}/v1")
+    }
+
+    /// A server on localhost that takes every connection and never answers:
+    /// the base URL, and how many connections there were.
+    pub(crate) async fn silent_server() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (format!("http://{addr}/v1"), connections)
     }
 
     pub(crate) fn config(base_url: &str) -> ProjectConfig {
@@ -601,7 +666,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!((outcome.embedded, outcome.refused), (outcome.pending, 0));
-        assert_eq!(outcome.refusal, None);
+        assert_eq!((outcome.cut, &outcome.refusal), (2, &None));
         assert!(outcome.pending >= 22, "{outcome:?}");
         assert_eq!(texts.load(Ordering::SeqCst), outcome.pending);
         let (left, _) = pending_symbols(&store).await.unwrap();
@@ -667,6 +732,208 @@ pub(crate) mod tests {
             let stats = EmbeddingStats::load(&store).await.unwrap().unwrap();
             assert_eq!(stats.embedding_failures, stats.symbols_total);
         }
+    }
+
+    /// `n` functions of about 2,000 to 5,000 bytes, each of another length.
+    fn long_functions(n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                let body = "    work();\n".repeat(200 + 10 * i);
+                format!("export function long{i}() {{\n{body}}}\n")
+            })
+            .collect()
+    }
+
+    /// #272: a server that answered 500 for a moment had its texts cut, and
+    /// nobody heard that the vectors stand for a fraction of their symbols.
+    #[tokio::test]
+    async fn a_server_error_that_passes_cuts_no_text() {
+        // The fifth request has the longest text alone. The error passes while
+        // the run waits, or right after it, when half of the text is sent.
+        for failing in [6, 8] {
+            let requests = AtomicUsize::new(0);
+            let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = taken.clone();
+            let (base_url, _) = embedding_server_with(move |texts| {
+                if requests.fetch_add(1, Ordering::SeqCst) < failing {
+                    return Some(500);
+                }
+                seen.lock().unwrap().extend(texts.iter().map(|t| t.len()));
+                None
+            })
+            .await;
+            let functions = short_functions(20) + &long_functions(1);
+            let dir = tempfile::tempdir().unwrap();
+            let store = index_of(&functions, dir.path(), &base_url).await;
+
+            let outcome = embed_pending(&store, EmbedOptions::default(), None, &|| false)
+                .await
+                .unwrap();
+            assert_eq!(outcome.embedded, outcome.pending);
+            assert_eq!((outcome.cut, outcome.refused), (0, 0), "{failing}");
+            let taken = taken.lock().unwrap();
+            let halves = taken.iter().filter(|&&len| len > 1_000 && len < 2_000);
+            assert_eq!(halves.count(), usize::from(failing == 8), "{taken:?}");
+            assert!(taken.iter().max() > Some(&2_000), "{taken:?}");
+        }
+    }
+
+    /// #272: a server that means "too long" by 500 gets the whole text again
+    /// only until the run knows it: a thousand long texts cost one wait.
+    #[tokio::test]
+    async fn only_the_first_text_that_is_too_long_is_waited_for() {
+        let alone = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = alone.clone();
+        let (base_url, _) = embedding_server_with(move |texts| {
+            if let [text] = texts {
+                seen.lock().unwrap().push(text.len());
+            }
+            texts.iter().any(|text| text.len() > 1_000).then_some(500)
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = index_of(&long_functions(30), dir.path(), &base_url).await;
+
+        let outcome = embed_pending(&store, EmbedOptions::default(), None, &|| false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.embedded, outcome.pending);
+        assert_eq!((outcome.cut, outcome.refused), (30, 0));
+        let mut whole: Vec<usize> = alone.lock().unwrap().clone();
+        let longest = whole.iter().copied().max().unwrap();
+        // Once, after each of the three pauses, and when it was taken cut.
+        assert_eq!(whole.iter().filter(|&&len| len == longest).count(), 5);
+        whole.retain(|&len| len > longest / 2 && len < longest);
+        let sent = whole.len();
+        whole.sort_unstable();
+        whole.dedup();
+        assert_eq!(sent, whole.len(), "another text was sent whole twice");
+    }
+
+    /// #272: one vector with a `null` in it ended every run at the same place.
+    #[tokio::test]
+    async fn a_vector_without_finite_numbers_costs_only_its_symbol() {
+        let numbers = ["null", "NaN", "-Infinity", "1e39"];
+        let base_url = server_answering(move |texts| {
+            let vectors: Vec<String> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let mut vector: Vec<String> =
+                        fake_vector(text).iter().map(f32::to_string).collect();
+                    for (n, number) in numbers.iter().enumerate() {
+                        if text.contains(&format!("numberless{n}")) {
+                            vector[n] = number.to_string();
+                        }
+                    }
+                    format!(r#"{{"index":{i},"embedding":[{}]}}"#, vector.join(","))
+                })
+                .collect();
+            (200, format!(r#"{{"data":[{}]}}"#, vectors.join(",")))
+        })
+        .await;
+        let numberless: String = (0..numbers.len())
+            .map(|n| format!("export function numberless{n}(): number {{\n    return 1;\n}}\n"))
+            .collect();
+        let functions = short_functions(20) + &numberless;
+        let dir = tempfile::tempdir().unwrap();
+        let store = index_of(&functions, dir.path(), &base_url).await;
+
+        let outcome = embed_pending(&store, EmbedOptions::default(), None, &|| false)
+            .await
+            .unwrap();
+        assert_eq!((outcome.refused, outcome.cut), (numbers.len(), 0));
+        assert_eq!(outcome.embedded, outcome.pending - numbers.len());
+        let refusal = outcome.refusal.unwrap();
+        assert!(refusal.contains("null, NaN or infinite"), "{refusal}");
+        let (left, _) = pending_symbols(&store).await.unwrap();
+        let mut left: Vec<&str> = left.iter().map(|symbol| symbol.name.as_str()).collect();
+        left.sort_unstable();
+        let expected = ["numberless0", "numberless1", "numberless2", "numberless3"];
+        assert_eq!(left, expected);
+        let stats = EmbeddingStats::load(&store).await.unwrap().unwrap();
+        assert_eq!(stats.embedding_failures, numbers.len());
+    }
+
+    /// #272: a write that failed after the first thousand symbols left the
+    /// others "for later", without a word and without a failure.
+    #[tokio::test]
+    async fn a_write_that_fails_makes_failures_of_the_symbols_without_a_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks = dir.path().join("db/chunks.lance");
+        let texts = AtomicUsize::new(0);
+        let (base_url, _) = embedding_server_with(move |sent| {
+            // The first vectors are written: the next write finds no table.
+            if texts.fetch_add(sent.len(), Ordering::SeqCst) == PERSIST_SYMBOLS {
+                std::fs::rename(&chunks, chunks.with_extension("gone")).unwrap();
+                std::fs::write(&chunks, "not a table").unwrap();
+            }
+            None
+        })
+        .await;
+        let functions = short_functions(PERSIST_SYMBOLS + 100);
+        let store = index_of(&functions, dir.path(), &base_url).await;
+
+        embed_pending(&store, EmbedOptions::default(), None, &|| false)
+            .await
+            .unwrap_err();
+        let stats = EmbeddingStats::load(&store).await.unwrap().unwrap();
+        assert_eq!(stats.symbols_embedded, PERSIST_SYMBOLS);
+        assert_eq!(
+            stats.embedding_failures,
+            stats.symbols_total - PERSIST_SYMBOLS
+        );
+    }
+
+    /// #272: whoever stops a run — the end of the process, an analysis that
+    /// needs the index — does not wait for a server that does not answer.
+    #[tokio::test]
+    async fn a_stopped_run_leaves_a_silent_server_alone() {
+        let (base_url, connections) = silent_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = index_of(&short_functions(20), dir.path(), &base_url).await;
+        let stop = || connections.load(Ordering::SeqCst) > 0;
+        let run = embed_pending(&store, EmbedOptions::default(), None, &stop);
+        let outcome = tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("the run waits for the server")
+            .unwrap();
+        assert!(outcome.stopped);
+        let stats = EmbeddingStats::load(&store).await.unwrap().unwrap();
+        assert_eq!((stats.symbols_embedded, stats.embedding_failures), (0, 0));
+    }
+
+    /// #272: the message said that the answer could not be parsed, or that the
+    /// request failed, and neither what the server wrote nor why.
+    #[tokio::test]
+    async fn an_error_shows_the_answer_of_the_server_and_its_cause() {
+        let run = |base_url: String| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store = index_of(&short_functions(20), dir.path(), &base_url).await;
+            let outcome = embed_pending(&store, EmbedOptions::default(), None, &|| false).await;
+            format!("{:#}", outcome.unwrap_err())
+        };
+        let answer = format!(
+            "model 'fake' is\n\tnot loaded\u{1b}[2J {}",
+            "x".repeat(5_000)
+        );
+        for status in [200, 503] {
+            let answer = answer.clone();
+            let error = run(server_answering(move |_| (status, answer.clone())).await).await;
+            assert!(error.contains(&status.to_string()), "{error}");
+            assert!(
+                error.contains("model 'fake' is not loaded [2J xx"),
+                "{error}"
+            );
+            assert!(!error.contains(char::is_control), "{error:?}");
+            assert!(error.len() < 400, "{error}");
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let error = run(nobody.clone()).await;
+        assert!(error.contains(&nobody), "{error}");
+        assert!(error.contains("refused"), "{error}");
     }
 
     /// Symbols of about one length are embedded together: a model batch is

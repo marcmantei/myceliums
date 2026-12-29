@@ -36,6 +36,10 @@ pub(crate) enum ToolError {
     /// [`ToolError::Recoverable`], but a read-only handler first runs once
     /// more on the new index (`tools::retry_on_index_change`).
     IndexChanged { problem: String, next: String },
+    /// The model or the embedding server gave no vector for the question: sent
+    /// like [`ToolError::Recoverable`], but a search that may choose its mode
+    /// goes by keywords instead.
+    QuestionNotEmbedded { reason: String },
     /// Sent as a JSON-RPC error (`invalid_params` or `internal_error`).
     Protocol(rmcp::ErrorData),
 }
@@ -54,10 +58,11 @@ impl ToolError {
         ToolError::Protocol(rmcp::ErrorData::invalid_params(message.into(), None))
     }
 
-    /// A server fault: JSON-RPC `internal_error`, `"{context}: {error}"`.
+    /// A server fault: JSON-RPC `internal_error`, `"{context}: {error}"`, with
+    /// the causes of the error.
     pub(crate) fn internal(context: &str, error: impl Display) -> Self {
         ToolError::Protocol(rmcp::ErrorData::internal_error(
-            format!("{context}: {error}"),
+            format!("{context}: {error:#}"),
             None,
         ))
     }
@@ -89,6 +94,10 @@ impl ToolError {
             | ToolError::IndexChanged { problem, next } => {
                 format!("{problem}\nNext: {next}")
             }
+            ToolError::QuestionNotEmbedded { reason } => format!(
+                "The question could not be embedded: {reason}.\n\
+                 Next: call search_code with mode=keyword (needs no model)"
+            ),
             ToolError::Protocol(e) => e.message.to_string(),
         }
     }

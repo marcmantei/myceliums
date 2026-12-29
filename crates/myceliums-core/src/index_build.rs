@@ -137,8 +137,9 @@ impl BuiltIndex {
     /// Whatever ends this early leaves what it has embedded, and the next
     /// analysis embeds the rest.
     ///
-    /// An error of the model or of the embedding server is no error of this
-    /// function: [`BuiltIndex::analysis`] says what became of the symbols.
+    /// An error of the model, of the embedding server or of a write is no error
+    /// of this function: [`BuiltIndex::analysis`] says what became of the
+    /// symbols.
     pub async fn embed_pending(
         &mut self,
         data_dir: &Path,
@@ -152,9 +153,13 @@ impl BuiltIndex {
         let outcome = crate::embed_pending(&store, options, Some(&report), &|| false).await;
 
         let analysis = &mut self.analysis;
+        let has_failed = outcome.is_err();
         analysis.embedding_error = match outcome {
-            Ok(outcome) => outcome.refusal,
-            Err(e) => Some(e.to_string()),
+            Ok(outcome) => {
+                analysis.embeddings_cut = outcome.cut;
+                outcome.refusal
+            }
+            Err(e) => Some(format!("{e:#}")),
         };
         // The account of all runs that embedded this index, also of one that
         // ended with an error.
@@ -165,6 +170,11 @@ impl BuiltIndex {
             analysis.embeddings_pending = stats
                 .symbols_total
                 .saturating_sub(stats.symbols_embedded + stats.embedding_failures);
+        }
+        if has_failed {
+            // The store that did not take the vectors may not have taken the
+            // account of them either (#272).
+            analysis.embedding_failures += std::mem::take(&mut analysis.embeddings_pending);
         }
         let embedding_ms = started.elapsed().as_secs_f64() * 1000.0;
         analysis.timing = analysis
@@ -617,6 +627,87 @@ mod tests {
         assert!(timing.embedding_generation_ms > 0.0);
         // Nothing left to do for the next one.
         assert_eq!(build().await.analysis.embeddings_pending, 0);
+    }
+
+    /// The index of a project with a function, whose embedding is left to the
+    /// server at `base_url`.
+    async fn index_without_vectors(dir: &Path, base_url: &str) -> BuiltIndex {
+        let data = dir.join("data");
+        let project = repository(dir).canonicalize().unwrap();
+        std::fs::write(project.join("src/b.ts"), "export function b() {}").unwrap();
+        let config = Some(crate::pending_embeddings::tests::config(base_url));
+        let build = IndexBuild::prepare(&data, &project, config, BuildOptions::default()).await;
+        let build = build.unwrap().embed_later();
+        let built = build.run(&lock(&data, &project)).await.unwrap();
+        let analysis = &built.analysis;
+        assert!(analysis.symbols_total > 0);
+        assert_eq!(analysis.embeddings_pending, analysis.symbols_total);
+        built
+    }
+
+    /// #272: a store that takes no more writes does not take the account of
+    /// the failures either; the run reports them all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_that_takes_no_vectors_leaves_failures_and_not_work_for_later() {
+        let (base_url, _) = crate::pending_embeddings::tests::fake_embedding_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut built = index_without_vectors(dir.path(), &base_url).await;
+
+        let index = RepoRegistry::repo_db_path(&data, &built.info.id);
+        let index = index.canonicalize().unwrap();
+        make_read_only(&index, true);
+        if std::fs::write(index.join("probe"), "").is_ok() {
+            // The superuser writes everywhere.
+            return;
+        }
+        built
+            .embed_pending(&data, EmbedOptions::default(), &SilentReporter)
+            .await
+            .unwrap();
+        make_read_only(&index, false);
+        let analysis = &built.analysis;
+        assert_eq!(analysis.embedding_failures, analysis.symbols_total);
+        assert_eq!(analysis.embeddings_pending, 0);
+        let error = analysis.embedding_error.as_deref().unwrap();
+        assert!(error.contains("ermission denied"), "{error}");
+    }
+
+    /// #272: the reason named the request that had failed, and not why.
+    #[tokio::test]
+    async fn the_reason_for_missing_vectors_names_the_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let mut built = index_without_vectors(dir.path(), &nobody).await;
+        built
+            .embed_pending(
+                &dir.path().join("data"),
+                EmbedOptions::default(),
+                &SilentReporter,
+            )
+            .await
+            .unwrap();
+        let error = built.analysis.embedding_error.unwrap();
+        assert!(error.contains(&nobody), "{error}");
+        assert!(error.contains("refused"), "{error}");
+    }
+
+    /// Takes the right to write from the directories below `dir`, or gives it
+    /// back.
+    #[cfg(unix)]
+    fn make_read_only(dir: &Path, read_only: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if read_only { 0o555 } else { 0o755 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                make_read_only(&entry.path(), read_only);
+            }
+        }
     }
 
     #[tokio::test]

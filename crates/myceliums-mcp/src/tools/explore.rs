@@ -48,7 +48,7 @@ impl MyceliumsMcp {
             Err(e) => (
                 Vec::new(),
                 Some(format!(
-                    "Found by keywords only; the embeddings of this index could not be used: {e}"
+                    "Found by keywords only; the embeddings of this index could not be used: {e:#}"
                 )),
             ),
         };
