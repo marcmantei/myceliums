@@ -53,9 +53,9 @@ untrusted code does not get in at all.
 | | |
 |---|---|
 | Install, update | `.github/macos-runner/install.sh`, from a checkout you trust. launchd runs a copy, so a merged change is not active before that |
-| What it does | `tail -f ~/Library/Logs/myceliums-macos-runner.log`; the job's log is on GitHub, the runner's own in `/Users/Shared/myceliums-macos-runner/logs` |
+| What it does | `tail -f ~/Library/Logs/myceliums-macos-runner.log`; the job's log is on GitHub, the runner's own in `/Users/Shared/myceliums-macos-runner.noindex/logs` |
 | Stop | `launchctl bootout gui/$UID/com.marcmantei.myceliums-macos-runner` |
-| Remove | stop it, then delete `~/Library/LaunchAgents/com.marcmantei.myceliums-macos-runner.plist`, `~/.local/lib/myceliums-macos-runner` and `/Users/Shared/myceliums-macos-runner` |
+| Remove | stop it, then delete `~/Library/LaunchAgents/com.marcmantei.myceliums-macos-runner.plist`, `~/.local/lib/myceliums-macos-runner` and `/Users/Shared/myceliums-macos-runner.noindex` |
 
 While it serves, the repository variable `MACOS_RUNNER` exists; when it is
 stopped, it deletes the variable and new runs go to GitHub's runners again. If the

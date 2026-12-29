@@ -7,7 +7,8 @@ set -euo pipefail
 
 # Not on an external disk: macOS keeps programs of launchd away from those. Not in
 # a home directory: jobs can see the names in every directory above this one.
-state=/Users/Shared/myceliums-macos-runner
+# Spotlight indexes nothing in a directory with this ending.
+state=/Users/Shared/myceliums-macos-runner.noindex
 source=$(cd "$(dirname "$0")" && pwd)
 program=$HOME/.local/lib/myceliums-macos-runner
 name=com.marcmantei.myceliums-macos-runner
@@ -37,7 +38,7 @@ cat > "$plist" <<PLIST
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>60</integer>
   <key>ExitTimeOut</key><integer>60</integer>
-  <key>Nice</key><integer>5</integer>
+  <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>$HOME/Library/Logs/myceliums-macos-runner.log</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/myceliums-macos-runner.log</string>
 </dict>

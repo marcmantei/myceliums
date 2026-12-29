@@ -138,6 +138,21 @@ def write_sandbox_profile(path: Path) -> None:
     path.write_text("\n".join([SANDBOX_PROFILE.read_text(), *rules, ""]))
 
 
+def developer_tools() -> tuple[str, str]:
+    """The directories of the compiler, git and python3, for PATH, and the SDK.
+
+    /usr/bin only has programs that look for the real ones and note the answer
+    in a directory that is closed to a job. There, every call of `cc` or `git`
+    would look again, which takes seven seconds.
+    """
+    def ask(*command: str) -> str:
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+    compiler = Path(ask("/usr/bin/xcrun", "--find", "clang")).parent
+    others = Path(ask("/usr/bin/xcode-select", "--print-path")) / "usr" / "bin"
+    return f"{compiler}:{others}", ask("/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path")
+
+
 def job_environment(state: Path) -> dict[str, str]:
     """The environment of a job: nothing of the person who owns the Mac.
 
@@ -145,6 +160,7 @@ def job_environment(state: Path) -> dict[str, str]:
     its files are always newer than what cargo built before, so cargo builds
     this repository's crates again and only reuses the dependencies.
     """
+    tools, sdk = developer_tools()
     return {
         "HOME": str(state / "home"),
         "TMPDIR": f"{state}/tmp/",
@@ -152,7 +168,8 @@ def job_environment(state: Path) -> dict[str, str]:
         "LOGNAME": os.environ.get("USER", ""),
         "SHELL": "/bin/bash",
         "LANG": "en_US.UTF-8",
-        "PATH": f"{state}/cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": f"{state}/cargo/bin:/opt/homebrew/bin:{tools}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "SDKROOT": sdk,
         "CARGO_HOME": str(state / "cargo"),
         "RUSTUP_HOME": str(state / "rustup"),
         "CARGO_TARGET_DIR": str(state / "target"),

@@ -152,6 +152,8 @@ class SandboxTest(unittest.TestCase):
             "learn that it is outside a repository": "git rev-parse 2>&1 | grep -q 'not a git repository'",
             "connect by TLS": "curl -sf --retry 2 -m 20 https://api.github.com/zen",
             "compile and run": "echo 'int main(){return 0;}' > a.c && cc a.c -o a && ./a",
+            "start its tools without a search for them":
+                "for tool in cc git python3; do $tool --version 2>&1 | grep xcrun && exit 1; done; true",
             "end a process it started": "sleep 30 & kill $!",
         }.items():
             self.assertTrue(self.can(command), what)
