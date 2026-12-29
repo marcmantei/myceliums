@@ -65,7 +65,8 @@ behavior as described there.
    cargo fmt --all -- --check
    ```
    CI also runs `cargo deny check` (advisories, licenses, sources — policy in
-   [`deny.toml`](deny.toml)), the test suite on macOS, and an MSRV build. A new
+   [`deny.toml`](deny.toml)), the test suite on macOS (for the maintainer's own
+   branches on [their Mac](.github/macos-runner/README.md)), and an MSRV build. A new
    dependency must pass `cargo deny check` locally (`cargo install cargo-deny
    --locked`).
 6. **Follow the [pull request template](.github/pull_request_template.md)** — it

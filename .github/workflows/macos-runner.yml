@@ -1,0 +1,29 @@
+name: macOS Runner
+
+# The rules that decide which workflow runs may use the maintainer's Mac mini
+# (.github/macos-runner). They are tested wherever a workflow changes, because
+# every workflow has to ask for the Mac under the same condition.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/macos-runner/**"
+      - ".github/workflows/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/macos-runner/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    name: Runner rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 -m unittest discover -s .github/macos-runner -v
