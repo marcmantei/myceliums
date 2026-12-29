@@ -37,6 +37,8 @@ pub(super) enum Bound {
     Module(Vec<String>),
     /// Rust: a module, or the alternatives of one (`#[cfg(unix)] mod imp;`).
     RustModules(Vec<ModuleId>),
+    /// Rust: a variant of this enum (`use Shape::Circle;`).
+    Variant(DefId),
     /// A module-level value of a project file (`current_app: Flask =
     /// LocalProxy(...)`): the file and the index of its binding.
     Value(String, usize),

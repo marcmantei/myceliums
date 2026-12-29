@@ -452,37 +452,42 @@ impl SourceParser {
                 let name = node.child_by_field_name("name").map(text);
                 let body = node.child_by_field_name("body");
                 if let (Some(name), Some(body)) = (name, body) {
-                    let cursor = &mut body.walk();
-                    for field in body.named_children(cursor) {
-                        if let (Some(field_name), Some(ty)) = (
-                            field.child_by_field_name("name"),
-                            field.child_by_field_name("type"),
-                        ) {
-                            out.push(TypeBinding {
-                                name: text(field_name),
-                                owner: Some(name.clone()),
-                                scope: lines(node),
-                                value: BindingValue::Type(text(ty)),
-                            });
-                        }
-                    }
+                    let fields = self.rust_declared_fields(body, source);
+                    out.extend(fields.into_iter().map(|(field, ty)| TypeBinding {
+                        name: field,
+                        owner: Some(name.clone()),
+                        scope: lines(node),
+                        value: BindingValue::Type(ty),
+                    }));
                 }
                 return;
             }
-            // `Shape::Circle(1)` and `Shape::Empty` are a `Shape`.
+            // `Shape::Circle(1)` and `Shape::Empty` are a `Shape`. The first has
+            // the field `Circle.0`.
             "enum_item" => {
                 let name = node.child_by_field_name("name").map(text);
                 let body = node.child_by_field_name("body");
                 if let (Some(name), Some(body)) = (name, body) {
+                    let mut declare = |field, ty| {
+                        out.push(TypeBinding {
+                            name: field,
+                            owner: Some(name.clone()),
+                            scope: lines(node),
+                            value: BindingValue::Type(ty),
+                        })
+                    };
                     let cursor = &mut body.walk();
-                    let variants = body.named_children(cursor);
-                    let variants = variants.filter_map(|child| child.child_by_field_name("name"));
-                    out.extend(variants.map(|variant| TypeBinding {
-                        name: text(variant),
-                        owner: Some(name.clone()),
-                        scope: lines(node),
-                        value: BindingValue::Type(name.clone()),
-                    }));
+                    for child in body.named_children(cursor) {
+                        let Some(variant) = child.child_by_field_name("name").map(text) else {
+                            continue;
+                        };
+                        if let Some(body) = child.child_by_field_name("body") {
+                            for (field, ty) in self.rust_declared_fields(body, source) {
+                                declare(format!("{variant}.{field}"), ty);
+                            }
+                        }
+                        declare(variant, name.clone());
+                    }
                 }
                 return;
             }
@@ -545,9 +550,17 @@ impl SourceParser {
                             name,
                             owner: None,
                             scope: local_scope(node),
-                            value,
+                            value: value.clone(),
                         }),
-                        None => self.rust_unknown_names(pattern, source, local_scope(node), out),
+                        None => {
+                            // Nothing of `let (a, b): (A, B)` is read.
+                            let taken = match &value {
+                                BindingValue::Expr(steps) => Some(steps.as_slice()),
+                                _ => None,
+                            };
+                            let scope = local_scope(node);
+                            self.rust_pattern_names(pattern, source, scope, taken, out)
+                        }
                     }
                     self.begin_after_value(node, source, &mut out[first..]);
                 }
@@ -558,14 +571,32 @@ impl SourceParser {
                 }
                 return;
             }
-            "for_expression" | "let_condition" | "match_arm" => {
+            "for_expression" | "let_condition" => {
                 let pattern = node.child_by_field_name("pattern");
-                if let Some(pattern) = pattern {
+                let value = node.child_by_field_name("value");
+                if let (Some(pattern), Some(value)) = (pattern, value) {
                     let first = out.len();
-                    self.rust_unknown_names(pattern, source, local_scope(node), out);
-                    // The value of a match arm is what it does.
-                    if node.kind() != "match_arm" {
-                        self.begin_after_value(node, source, &mut out[first..]);
+                    let mut taken = self.rust_value_steps(value, source);
+                    if node.kind() == "for_expression" {
+                        taken.iter_mut().for_each(|s| s.push(ExpressionStep::Item));
+                    }
+                    let scope = local_scope(node);
+                    self.rust_pattern_names(pattern, source, scope, taken.as_deref(), out);
+                    self.begin_after_value(node, source, &mut out[first..]);
+                }
+            }
+            // The `value` of an arm is what it does, that of the `match` is what
+            // the patterns of all arms take apart.
+            "match_expression" => {
+                let value = node.child_by_field_name("value");
+                let taken = value.and_then(|value| self.rust_value_steps(value, source));
+                if let Some(body) = node.child_by_field_name("body") {
+                    let cursor = &mut body.walk();
+                    for arm in body.named_children(cursor) {
+                        if let Some(pattern) = arm.child_by_field_name("pattern") {
+                            let scope = lines(arm);
+                            self.rust_pattern_names(pattern, source, scope, taken.as_deref(), out);
+                        }
                     }
                 }
             }
@@ -575,6 +606,23 @@ impl SourceParser {
         for child in node.children(cursor) {
             self.extract_rust_bindings(child, source, out, scope);
         }
+    }
+
+    /// The fields that a struct or a variant declares, by their name or their
+    /// position, and their types.
+    fn rust_declared_fields(&self, body: Node, source: &[u8]) -> Vec<(String, String)> {
+        let text = |n: Node| self.node_text(n, source).to_string();
+        let cursor = &mut body.walk();
+        if body.kind() == "ordered_field_declaration_list" {
+            let types = body.children_by_field_name("type", cursor).enumerate();
+            return types.map(|(i, ty)| (i.to_string(), text(ty))).collect();
+        }
+        let fields = body.named_children(cursor);
+        let named = fields.filter_map(|field| {
+            let name = field.child_by_field_name("name")?;
+            Some((text(name), text(field.child_by_field_name("type")?)))
+        });
+        named.collect()
     }
 
     /// The type parameters of an item, each with the traits that its `<…>` and
@@ -691,16 +739,52 @@ impl SourceParser {
         scope: (u32, u32),
         out: &mut Vec<TypeBinding>,
     ) {
-        // `State { store, .. }` binds `store` as well.
-        if matches!(pattern.kind(), "identifier" | "shorthand_field_identifier") {
+        self.rust_pattern_names(pattern, source, scope, None, out)
+    }
+
+    /// Every name a pattern binds. `taken`: the value that it takes apart, if
+    /// that is known.
+    fn rust_pattern_names(
+        &self,
+        pattern: Node,
+        source: &[u8],
+        scope: (u32, u32),
+        taken: Option<&[ExpressionStep]>,
+        out: &mut Vec<TypeBinding>,
+    ) {
+        if pattern.kind() == "identifier" {
+            let name = self.node_text(pattern, source);
+            // `None` and `LIMIT` are no variables.
+            let is_variable = !name.starts_with(char::is_uppercase);
             out.push(TypeBinding {
-                name: self.node_text(pattern, source).to_string(),
+                name: name.to_string(),
                 owner: None,
                 scope,
-                value: BindingValue::Unknown,
+                value: match taken.filter(|_| is_variable) {
+                    Some(steps) => BindingValue::Expr(steps.to_vec()),
+                    None => BindingValue::Unknown,
+                },
             });
             return;
         }
+        if matches!(
+            pattern.kind(),
+            "struct_pattern" | "tuple_pattern" | "tuple_struct_pattern"
+        ) {
+            return self.rust_part_names(pattern, source, scope, taken, out);
+        }
+        let taken = taken.filter(|_| {
+            matches!(
+                pattern.kind(),
+                "captured_pattern"
+                    | "match_pattern"
+                    | "mut_pattern"
+                    // `Ok(x) | Err(x)`: of one type
+                    | "or_pattern"
+                    | "ref_pattern"
+                    | "reference_pattern"
+            )
+        });
         // The path of a tuple-struct or struct pattern names a type, and the
         // guard of a match arm (`Some(x) if is_open(x)`) uses names: neither
         // is a binding.
@@ -712,7 +796,80 @@ impl SourceParser {
             ) {
                 continue;
             }
-            self.rust_unknown_names(child, source, scope, out);
+            self.rust_pattern_names(child, source, scope, taken, out);
+        }
+    }
+
+    /// The names in the parts of `Some(store)`, `Shelf { store, .. }` or
+    /// `(name, store)`.
+    fn rust_part_names(
+        &self,
+        pattern: Node,
+        source: &[u8],
+        scope: (u32, u32),
+        taken: Option<&[ExpressionStep]>,
+        out: &mut Vec<TypeBinding>,
+    ) {
+        let mut path = Vec::new();
+        if let Some(ty) = pattern.child_by_field_name("type") {
+            self.rust_path_segments(ty, source, &mut path);
+        }
+        let variant = path.last().cloned();
+        // `Screen::List(list)` says itself what it takes apart.
+        let of_path;
+        let whole = match variant.as_deref() {
+            None | Some("Some" | "Ok" | "Err") => taken,
+            Some(_) => {
+                of_path = [ExpressionStep::Path(path)];
+                Some(of_path.as_slice())
+            }
+        };
+        let part = |field: String| {
+            let mut steps = whole?.to_vec();
+            let variant = variant.clone();
+            steps.push(ExpressionStep::Part { variant, field });
+            Some(steps)
+        };
+        let mut is_counted = true;
+        let mut position = 0;
+        let cursor = &mut pattern.walk();
+        for (i, child) in pattern.children(cursor).enumerate() {
+            // `_` is no node that a name in it could come from, so the commas count.
+            position += usize::from(child.kind() == ",");
+            if !child.is_named() || pattern.field_name_for_child(i as u32) == Some("type") {
+                continue;
+            }
+            if child.kind() == "field_pattern" {
+                let Some(name) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let field = self.node_text(name, source).to_string();
+                match (child.child_by_field_name("pattern"), part(field.clone())) {
+                    (Some(inner), taken) => {
+                        self.rust_pattern_names(inner, source, scope, taken.as_deref(), out)
+                    }
+                    (None, taken) => out.push(TypeBinding {
+                        name: field,
+                        owner: None,
+                        scope,
+                        value: taken.map_or(BindingValue::Unknown, BindingValue::Expr),
+                    }),
+                }
+                continue;
+            }
+            // After a `..` the position of a part is not known.
+            is_counted &= child.kind() != "remaining_field_pattern";
+            let taken = is_counted.then(|| position.to_string());
+            let taken = taken.and_then(part);
+            self.rust_pattern_names(child, source, scope, taken.as_deref(), out);
+        }
+    }
+
+    /// The steps of a value that a pattern takes apart.
+    fn rust_value_steps(&self, value: Node, source: &[u8]) -> Option<Vec<ExpressionStep>> {
+        match self.rust_binding_value(value, source) {
+            BindingValue::Expr(steps) => Some(steps),
+            _ => None,
         }
     }
 
@@ -934,6 +1091,9 @@ impl SourceParser {
                 match inner {
                     Some(inner) => self.collect_rust_chain_steps(inner, source, steps),
                     None => steps.push(ExpressionStep::Literal),
+                }
+                if node.kind() == "try_expression" {
+                    steps.push(ExpressionStep::Try);
                 }
             }
             "index_expression" => {

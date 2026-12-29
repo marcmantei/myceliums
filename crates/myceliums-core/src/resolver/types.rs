@@ -23,6 +23,7 @@
 //! the method name.
 
 use super::imports::Bound;
+use super::rust_holders::{first, holder_of, is_deep, tuple_items, type_arguments, Holder};
 use super::rust_modules::{path_names, ModuleId, Namespace};
 use super::{implicit_this, package_scope, CallResolver, Def, DefId, Site};
 use crate::parser::{BindingValue, ExpressionStep, TypeBinding};
@@ -72,6 +73,13 @@ pub(super) enum Ty {
     /// A value of a type from outside the project (a literal, a library
     /// type, an array).
     External,
+    /// Rust: a value of a library's type with others in it (`Option<Store>`,
+    /// `Mutex<Store>`), and what those are.
+    Holding(Holder, Vec<Ty>),
+    /// Rust: `(Name, Store)`.
+    Tuple(Vec<Ty>),
+    /// Rust: a method that gives this when it is called.
+    Giving(Box<Ty>),
     /// Rust: one of several, `#[cfg]` decides which.
     OneOf(Vec<Ty>),
     /// Not known.
@@ -110,6 +118,15 @@ impl Ty {
             0 => otherwise,
             1 => alternatives.remove(0),
             _ => Ty::OneOf(alternatives),
+        }
+    }
+
+    /// Whether nothing in it is of the project.
+    pub(super) fn is_library(&self) -> bool {
+        match self {
+            Ty::External => true,
+            Ty::Holding(_, types) | Ty::Tuple(types) => types.iter().all(Ty::is_library),
+            _ => false,
         }
     }
 
@@ -172,7 +189,12 @@ impl CallResolver {
                 }
                 ty
             }
-            ExpressionStep::Field(_) | ExpressionStep::Call | ExpressionStep::Index => Ty::Unknown,
+            ExpressionStep::Field(_)
+            | ExpressionStep::Call
+            | ExpressionStep::Index
+            | ExpressionStep::Try
+            | ExpressionStep::Part { .. }
+            | ExpressionStep::Item => Ty::Unknown,
         };
         self.follow(site, ty, rest, depth)
     }
@@ -186,7 +208,7 @@ impl CallResolver {
             // `name`.
             let method = methods_apart && rest.get(i + 1) == Some(&ExpressionStep::Call);
             ty = self.after(site, ty, step, method, depth);
-            if matches!(ty, Ty::External | Ty::Unknown) {
+            if ty == Ty::Unknown {
                 break;
             }
         }
@@ -201,8 +223,32 @@ impl CallResolver {
                 let after = |ty| self.after(site, ty, step, method, depth);
                 Ty::one_of(types.into_iter().map(after))
             }
-            (Ty::External, _) => Ty::External,
             (Ty::Unknown, _) => Ty::Unknown,
+            (Ty::Holding(holder, held), _) => match holder.after(&held, step, method) {
+                Some(ty) => ty,
+                // A guard is used like what it guards.
+                None => self.after(site, first(&held), step, method, depth),
+            },
+            // It says nothing of what is in it.
+            (ty, ExpressionStep::Try) => ty,
+            (Ty::Instance(class) | Ty::Class(class), ExpressionStep::Part { variant, field })
+                if variant.is_some() =>
+            {
+                self.part_of(site, class, variant.as_deref(), field, depth)
+            }
+            (
+                Ty::Tuple(types),
+                ExpressionStep::Field(field) | ExpressionStep::Part { field, .. },
+            ) => {
+                let position = field.parse::<usize>().ok();
+                let ty = position.and_then(|position| types.get(position));
+                ty.cloned().unwrap_or(Ty::Unknown)
+            }
+            // Of a library's value it is not known what comes out.
+            (_, ExpressionStep::Part { .. } | ExpressionStep::Item) => Ty::Unknown,
+            (Ty::External, _) => Ty::External,
+            (Ty::Giving(ty), ExpressionStep::Call) => *ty,
+            (Ty::Giving(_) | Ty::Tuple(_), _) => Ty::Unknown,
             // The copy of a value is what the value is, like a call of its class.
             (Ty::Instance(class), ExpressionStep::Field(name))
                 if method && self.is_copied_by(class, name) =>
@@ -246,6 +292,8 @@ impl CallResolver {
             }
             (Ty::RustModules(_), _) => Ty::Unknown,
             (Ty::Class(class), ExpressionStep::Call) => Ty::Instance(class),
+            // `impl Index<Id> for Arena`
+            (Ty::Instance(_), ExpressionStep::Index) if site.family == "rs" => Ty::Unknown,
             (Ty::Function(function), ExpressionStep::Call) => self.return_ty(function, depth + 1),
             // Calling an instance, indexing a typed value, a member of a
             // function: whatever it is, it is not a project type.
@@ -290,6 +338,8 @@ impl CallResolver {
             },
             Bound::Module(files) => Ty::Module(files),
             Bound::RustModules(modules) => Ty::RustModules(modules),
+            // `Circle(1)` makes a `Shape`.
+            Bound::Variant(of) => Ty::Class(of),
             Bound::Value(file, index) => match self.files.get(&file) {
                 Some(context) => self.binding_ty(&file, index, &context.bindings[index], depth),
                 None => Ty::Unknown,
@@ -647,12 +697,27 @@ impl CallResolver {
             return Ty::Unknown;
         }
         let Some(name) = type_name(site.family, declared) else {
-            return Ty::External;
+            if site.family != "rs" {
+                return Ty::External;
+            }
+            if is_deep(declared) {
+                return Ty::Unknown;
+            }
+            if let Some(types) = tuple_items(declared) {
+                let types = types.into_iter().map(|one| self.type_ty(site, one, depth));
+                return Ty::Tuple(types.collect());
+            }
+            // `[Store]`
+            return self.holding_ty(site, declared, Ty::External, depth);
         };
         if name == "Self" {
             return self.self_ty(site, depth + 1);
         }
         if site.family == "rs" {
+            // What follows goes into the type, however deep it is.
+            if is_deep(declared) {
+                return Ty::Unknown;
+            }
             // `impl Read + Store` has the methods of both.
             if let traits @ [_, _, ..] = &traits_in(declared)[..] {
                 let traits = traits.iter().map(|one| self.type_ty(site, one, depth + 1));
@@ -661,10 +726,14 @@ impl CallResolver {
             if let Some(ty) = self.parameter_ty(site, &name, depth + 1) {
                 return ty;
             }
-            let ty = self.rust_named_ty(site, &name, depth + 1);
+            let ty = match self.rust_named_ty(site, &name, depth + 1) {
+                // `Self::Item`, `S::Error`: what an `impl` says it is.
+                Ty::External if self.is_associated_type(site, &name) => Ty::Unknown,
+                ty => ty,
+            };
             return match pointee(declared).filter(|_| ty == Ty::External) {
-                Some(pointee) => self.type_ty(site, pointee, depth + 1),
-                None => ty,
+                Some(pointee) => self.type_ty(site, pointee, depth),
+                None => self.holding_ty(site, declared, ty, depth),
             };
         }
         let segments: Vec<&str> = name
@@ -708,6 +777,50 @@ impl CallResolver {
             self.eval(site, &steps, depth + 1)
         };
         ty.instance()
+    }
+
+    /// The Rust type `declared`, whose name means `named`, with what it holds.
+    fn holding_ty(&self, site: &Site, declared: &str, named: Ty, depth: u32) -> Ty {
+        let Some((holder, held)) = holder_of(declared) else {
+            return named;
+        };
+        // `type Result<T> = std::result::Result<T, Error>` is one as well.
+        let is_alias = named == Ty::Unknown && holder == Holder::Choice;
+        if named != Ty::External && !is_alias {
+            return named;
+        }
+        let held = held.into_iter().map(|one| match one {
+            "_" => Ty::Unknown,
+            one => self.type_ty(site, one, depth),
+        });
+        let ty = Ty::Holding(holder, held.collect());
+        if holder == Holder::Other && ty.is_library() {
+            return named;
+        }
+        ty
+    }
+
+    /// Whether the Rust type `name` is one of `Self` or of a type parameter.
+    fn is_associated_type(&self, site: &Site, name: &str) -> bool {
+        let of = name.split_once("::").map(|(of, _)| of);
+        of.is_some_and(|of| of == "Self" || self.is_type_parameter(site, of))
+    }
+
+    /// What a pattern takes out of a value of the Rust type `class`: a field of
+    /// the struct or of the variant that it names.
+    fn part_of(
+        &self,
+        site: &Site,
+        class: DefId,
+        variant: Option<&str>,
+        field: &str,
+        depth: u32,
+    ) -> Ty {
+        let of_variant = variant.map(|variant| format!("{variant}.{field}"));
+        of_variant
+            .and_then(|name| self.field_at(site, class, &name, depth + 1))
+            .or_else(|| self.field_at(site, class, field, depth + 1))
+            .unwrap_or(Ty::Unknown)
     }
 
     /// The class whose method or body the site is in.
@@ -966,14 +1079,20 @@ fn traits_in(declared: &str) -> Vec<&str> {
 }
 
 /// The `Store` of an `Arc<Store>`: what a method call on a pointer of Rust's
-/// standard library reaches.
+/// standard library reaches, and what a future has when it is ready.
 fn pointee(declared: &str) -> Option<&str> {
     let pointer = type_name("rs", declared)?;
     if !matches!(
         pointer.rsplit("::").next()?,
         "Arc"
             | "Box"
+            | "BoxFuture"
             | "Cow"
+            | "Future"
+            | "Lazy"
+            | "LazyCell"
+            | "LazyLock"
+            | "LocalBoxFuture"
             | "MutexGuard"
             | "Pin"
             | "Rc"
@@ -984,23 +1103,7 @@ fn pointee(declared: &str) -> Option<&str> {
     ) {
         return None;
     }
-    let (_, arguments) = declared.split_once('<')?;
-    let mut arguments = arguments.trim_end().strip_suffix('>')?.trim_start();
-    // A lifetime comes first: `Cow<'a, Store>`.
-    if arguments.starts_with('\'') {
-        arguments = arguments.split_once(',')?.1;
-    }
-    // `Box<Store, Arena>`: up to a comma that is not in the type itself.
-    let mut depth = 0;
-    let end = arguments.find(|c| {
-        match c {
-            '<' | '(' | '[' => depth += 1,
-            '>' | ')' | ']' => depth -= 1,
-            _ => {}
-        }
-        c == ',' && depth == 0
-    });
-    Some(arguments[..end.unwrap_or(arguments.len())].trim())
+    type_arguments(declared).first().copied()
 }
 
 /// The class a type annotation names, without references, pointers,

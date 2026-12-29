@@ -44,6 +44,7 @@ mod library_methods;
 mod name_uses;
 mod overrides;
 mod rust_crates;
+mod rust_holders;
 mod rust_modules;
 mod types;
 
@@ -66,6 +67,7 @@ use imports::Bound;
 pub use js_project::JsProject;
 use library_methods::is_library_method;
 pub use rust_crates::RustCrates;
+use rust_holders::Holder;
 use rust_modules::Namespace;
 use types::Ty;
 
@@ -1198,7 +1200,8 @@ impl CallResolver {
             }
             Bound::Value(..) => Err(Unlinked::ThroughVariable),
             Bound::Module(_) | Bound::RustModules(_) | Bound::Unknown => Err(Unlinked::Unresolved),
-            Bound::External => Err(Unlinked::Library),
+            // `Circle(1)` calls no function that anybody wrote.
+            Bound::Variant(_) | Bound::External => Err(Unlinked::Library),
         }
     }
 
@@ -1391,6 +1394,19 @@ impl CallResolver {
         self.member_of_type(site, self.eval(site, receiver, 0), name)
     }
 
+    /// Why the method `name` of a library's value has no edge: it is the
+    /// library's, unless a project trait in Rust has one of that name, which an
+    /// `impl` may give the library's type (`result.or_log()`).
+    fn not_of_library(&self, site: &Site, name: &str) -> Unlinked {
+        let is_open = site.family == "rs"
+            && !is_library_method("rs", name)
+            && !self.trait_methods("rs", name).is_empty();
+        match is_open {
+            true => Unlinked::Unresolved,
+            false => Unlinked::Library,
+        }
+    }
+
     /// The method `name` of a value of type `ty`.
     fn member_of_type(&self, site: &Site, ty: Ty, name: &str) -> Targets {
         match ty {
@@ -1403,6 +1419,8 @@ impl CallResolver {
                 _ if self.open_hierarchy_of(class) => self.methods_named(site, name),
                 _ if self.defs[class].family == "rs" => match self.trait_methods("rs", name) {
                     methods if methods.is_empty() => Err(Unlinked::Library),
+                    // `flags.map(f)`: more likely `flags` is an iterator.
+                    _ if is_library_method("rs", name) => Err(Unlinked::LibraryMethod),
                     methods => Ok(pick(methods, CallResolution::NameMatch)),
                 },
                 _ => Err(Unlinked::Library),
@@ -1423,7 +1441,13 @@ impl CallResolver {
                 .map_or(Err(Unlinked::Unresolved), |bound| {
                     self.call_of(bound, CallResolution::Import)
                 }),
-            Ty::Function(_) | Ty::External => Err(Unlinked::Library),
+            Ty::Holding(Holder::Guard, held) => {
+                let held = held.into_iter().next().unwrap_or(Ty::Unknown);
+                self.member_of_type(site, held, name)
+            }
+            Ty::Function(_) | Ty::External | Ty::Holding(..) | Ty::Tuple(_) | Ty::Giving(_) => {
+                Err(self.not_of_library(site, name))
+            }
             Ty::OneOf(types) => {
                 let mut why = Unlinked::Unresolved;
                 let (mut declared, mut named) = (Vec::new(), Vec::new());

@@ -401,6 +401,19 @@ pub enum ExpressionStep {
     Call,
     /// Array index `[]`.
     Index,
+    /// Rust: `x?`.
+    Try,
+    /// Rust: what a pattern takes out of a value: field `0` of `Some` in
+    /// `Some(store)`, field `store` of `Shelf` in `Shelf { store, .. }`, field
+    /// `1` in `(_, store)`.
+    Part {
+        /// The variant or the struct that the pattern names; none for a tuple.
+        variant: Option<String>,
+        /// The name of the field, or its position.
+        field: String,
+    },
+    /// Rust: what a loop takes out of a value, one after another.
+    Item,
     /// `self` / `this` keyword.
     This,
     /// `super` keyword.
