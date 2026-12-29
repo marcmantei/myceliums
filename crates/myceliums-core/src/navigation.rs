@@ -1135,32 +1135,34 @@ pub fn call_chains<'a>(
     })
 }
 
-/// Code definitions in the indexed file `path`.
-///
-/// `path` may be repository-relative (`src/a.rs`, `./src/a.rs`) or end with
-/// the indexed path; an exact match wins over a suffix match.
-pub fn symbols_in_file<'a>(symbols: &'a [CodeSymbol], path: &str) -> Vec<&'a CodeSymbol> {
+/// The indexed `files` that a caller may mean by `path`: the one with this
+/// repository-relative path (`src/a.rs`, `./src/a.rs`), or else each whose path
+/// ends with it (`a.rs`) or that it ends with.
+pub fn indexed_files<'a>(
+    files: impl Iterator<Item = &'a str> + Clone,
+    path: &str,
+) -> BTreeSet<&'a str> {
     let wanted = path.trim().trim_start_matches("./").replace('\\', "/");
     if wanted.is_empty() {
-        return vec![];
+        return BTreeSet::new();
     }
-    let defs = || symbols.iter().filter(|s| is_code_definition(&s.kind));
-    let exact: Vec<&CodeSymbol> = defs().filter(|s| s.file_path == wanted).collect();
-    if !exact.is_empty() {
-        return exact;
+    if let Some(exact) = files.clone().find(|file| *file == wanted) {
+        return BTreeSet::from([exact]);
     }
     let suffix = format!("/{wanted}");
-    let by_suffix: Vec<&CodeSymbol> = defs()
-        .filter(|s| {
-            s.file_path.ends_with(&suffix) || wanted.ends_with(&format!("/{}", s.file_path))
-        })
-        .collect();
-    // A suffix that names files in two directories is not one file.
-    let distinct: BTreeSet<&str> = by_suffix.iter().map(|s| s.file_path.as_str()).collect();
-    if distinct.len() == 1 {
-        by_suffix
-    } else {
-        vec![]
+    files
+        .filter(|file| file.ends_with(&suffix) || wanted.ends_with(&format!("/{file}")))
+        .collect()
+}
+
+/// Code definitions in the one indexed file that `path` names
+/// ([`indexed_files`]); none if it may mean several.
+pub fn symbols_in_file<'a>(symbols: &'a [CodeSymbol], path: &str) -> Vec<&'a CodeSymbol> {
+    let defs = || symbols.iter().filter(|s| is_code_definition(&s.kind));
+    let files = indexed_files(defs().map(|s| s.file_path.as_str()), path);
+    match files.first() {
+        Some(file) if files.len() == 1 => defs().filter(|s| s.file_path == *file).collect(),
+        _ => vec![],
     }
 }
 
@@ -2048,6 +2050,22 @@ mod tests {
         // `.rs` suffix names several files: not one file.
         assert!(symbols_in_file(&s, "rs").is_empty());
         assert!(symbols_in_file(&s, "src/missing.rs").is_empty());
+    }
+
+    #[test]
+    fn a_path_may_mean_every_file_that_ends_with_it() {
+        let files = ["index.ts", "src/index.ts", "src/app.ts"];
+        let meant = |path: &str| -> Vec<&str> {
+            indexed_files(files.iter().copied(), path)
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(meant("./src/index.ts"), ["src/index.ts"]);
+        assert_eq!(meant("index.ts"), ["index.ts"], "the whole path of one");
+        assert_eq!(meant("app.ts"), ["src/app.ts"]);
+        assert_eq!(meant("/repo/src/index.ts"), ["index.ts", "src/index.ts"]);
+        assert!(meant("pp.ts").is_empty(), "only whole names");
+        assert!(meant(" ").is_empty());
     }
 
     #[test]

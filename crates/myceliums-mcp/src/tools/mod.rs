@@ -45,7 +45,7 @@ mod prelude {
         detect_impact, diff_snapshots, export_mermaid, generate_architecture_diagram,
         hybrid_search as core_hybrid_search, hybrid_search_explain as core_hybrid_search_explain,
         link_decision_to_symbol, lint_architecture, list_snapshots, load_decisions,
-        load_service_mappings, load_snapshot, load_snapshot_by_id, parse_codeowners,
+        load_service_mappings, load_snapshot, load_snapshot_by_id, most_central, parse_codeowners,
         rerank_results, run_git_diff, save_decision, save_service_mapping, save_snapshot,
         AdrStatus, ArchDecisionRecord, CommunityDetector, GraphService, KeywordRanking,
         MermaidDiagramType, Ontology, ProcessFilter, ProcessTracer, RenamePlan,
@@ -70,7 +70,7 @@ mod prelude {
     pub(crate) use crate::navigation::resolve as resolve_symbol;
     pub(crate) use crate::output::*;
     pub(crate) use crate::params::*;
-    pub(crate) use crate::repo::{data_dir, registry, repo_info, Graph};
+    pub(crate) use crate::repo::{below_root, data_dir, registry, repo_info, Graph};
     pub(crate) use crate::MyceliumsMcp;
 }
 

@@ -5,6 +5,7 @@
 //! calls, uses or imports something that the other defines.
 
 use crate::navigation::lead_of;
+use crate::resolver::is_ambiguous_call;
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,6 +21,9 @@ pub struct FileDependency {
     pub transitive_deps: Vec<String>,
     /// Files that use this file directly.
     pub dependents: Vec<String>,
+    /// Files in none of the other lists that this one may use or that may use
+    /// it: only calls that several symbols qualify for join them.
+    pub uncertain: Vec<String>,
 }
 
 /// Module-level coupling metrics (Robert Martin's Ca/Ce/I).
@@ -35,8 +39,46 @@ pub struct ModuleCoupling {
     pub instability: f64,
 }
 
-/// Which files use which others: every `(user, used)` once.
+/// Which files use which others: every `(user, used)` once. A call that
+/// several symbols qualify for ([`is_ambiguous_call`]) counts only if they are
+/// overloads in one file. Otherwise a file would use every other one that has
+/// a method of the same name.
 pub(crate) fn file_uses<'a>(
+    symbols: &'a [CodeSymbol],
+    relationships: impl IntoIterator<Item = &'a Relationship>,
+) -> HashSet<(Cow<'a, str>, &'a str)> {
+    let targets: HashMap<&str, (&str, &str)> = symbols
+        .iter()
+        .map(|s| (s.uid.as_str(), (s.name.as_str(), s.file_path.as_str())))
+        .collect();
+    let edges: Vec<&Relationship> = relationships.into_iter().collect();
+    // The edges of one call have the same source, line and name.
+    let call_and_file = |edge: &'a Relationship| {
+        let (name, file) = *targets.get(edge.target_uid.as_str())?;
+        Some((
+            (edge.source_uid.as_str(), edge.metadata.as_str(), name),
+            file,
+        ))
+    };
+    let mut candidate_files: HashMap<_, Vec<&str>> = HashMap::new();
+    let guesses = edges.iter().filter(|edge| is_ambiguous_call(edge));
+    for (call, file) in guesses.filter_map(|edge| call_and_file(edge)) {
+        candidate_files.entry(call).or_default().push(file);
+    }
+    let leads_to_one_file = |edge: &'a Relationship| {
+        let call = call_and_file(edge).map(|(call, _)| call);
+        let files = call.and_then(|call| candidate_files.get(&call));
+        files.is_some_and(|files| files.len() > 1 && files.iter().all(|f| *f == files[0]))
+    };
+    let certain = edges
+        .iter()
+        .copied()
+        .filter(|edge| !is_ambiguous_call(edge) || leads_to_one_file(edge));
+    joined_files(symbols, certain)
+}
+
+/// The files at both ends of every call, use and import, unless it is one file.
+fn joined_files<'a>(
     symbols: &'a [CodeSymbol],
     relationships: impl IntoIterator<Item = &'a Relationship>,
 ) -> HashSet<(Cow<'a, str>, &'a str)> {
@@ -88,12 +130,25 @@ pub fn compute_file_dependencies(
     }
 
     let users = uses.iter().filter(|(_, used)| *used == file_path);
+    let users: HashSet<&str> = users.map(|(user, _)| user.as_ref()).collect();
     let direct = used_by.get(file_path).into_iter().flatten();
+    let guesses = relationships.iter().filter(|edge| is_ambiguous_call(edge));
+    let guesses = joined_files(symbols, guesses);
+    let uncertain: HashSet<&str> = guesses
+        .iter()
+        .filter_map(|(user, used)| match user.as_ref() {
+            user if user == file_path => Some(*used),
+            user if *used == file_path => Some(user),
+            _ => None,
+        })
+        .filter(|file| !transitive.contains(file) && !users.contains(file))
+        .collect();
     FileDependency {
         file_path: file_path.to_string(),
         direct_deps: in_order(direct.copied()),
+        dependents: in_order(users.iter().copied()),
+        uncertain: in_order(uncertain),
         transitive_deps: in_order(transitive),
-        dependents: in_order(users.map(|(user, _)| user.as_ref())),
     }
 }
 
@@ -201,6 +256,59 @@ mod tests {
         for kind in [ContainedBy, Mentions] {
             assert!(used_by_a(kind.clone()).is_empty(), "{kind}");
         }
+    }
+
+    /// #273: `self.cache.fetch()` made a file use every other with a `fetch`.
+    #[test]
+    fn a_call_with_several_candidates_makes_no_file_use_another() {
+        let symbols = ["a", "b", "c"].map(|name| make_symbol(name, name, name));
+        let call = |source: &str, target: &str, resolution: &str| Relationship {
+            kind: RelationshipKind::Calls,
+            metadata: format!("line:1;resolved:{resolution}"),
+            ..make_import(source, target)
+        };
+        let edges = [
+            call("a", "b", "ambiguous"),
+            call("a", "c", "ambiguous"),
+            call("a", "c", "name-match"),
+        ];
+        let of_a = compute_file_dependencies(&symbols, &edges, "a", None);
+        assert_eq!(of_a.direct_deps, ["c"]);
+        // But the answer must not read as "nothing uses b" either.
+        assert_eq!(of_a.uncertain, ["b"]);
+        let of_b = compute_file_dependencies(&symbols, &edges, "b", None);
+        assert!(of_b.dependents.is_empty());
+        assert_eq!(of_b.uncertain, ["a"]);
+        let of_c = compute_file_dependencies(&symbols, &edges, "c", None);
+        assert!(of_c.uncertain.is_empty());
+
+        let modules = compute_module_coupling(&symbols, &edges, false);
+        let names: Vec<&str> = modules.iter().map(|m| m.module_path.as_str()).collect();
+        assert_eq!(names, ["c", "a"]);
+    }
+
+    /// Which of two overloads a call means is not known, but in which file.
+    #[test]
+    fn a_call_of_overloads_uses_their_file() {
+        let place = |uid: &str, file: &str| make_symbol(uid, "format", file);
+        let symbols = [
+            make_symbol("user", "print", "User.java"),
+            place("1", "Text.java"),
+            place("2", "Text.java"),
+            place("3", "Date.java"),
+        ];
+        let call = |line: u32, target: &str| Relationship {
+            kind: RelationshipKind::Calls,
+            metadata: format!("line:{line};resolved:ambiguous"),
+            ..make_import("user", target)
+        };
+        let used = |edges: &[Relationship]| {
+            compute_file_dependencies(&symbols, edges, "User.java", None).direct_deps
+        };
+        assert_eq!(used(&[call(5, "1"), call(5, "2")]), ["Text.java"]);
+        assert!(used(&[call(5, "1"), call(5, "3")]).is_empty());
+        // Two calls on different lines, whose other candidates have no edge.
+        assert!(used(&[call(5, "1"), call(6, "2")]).is_empty());
     }
 
     #[test]

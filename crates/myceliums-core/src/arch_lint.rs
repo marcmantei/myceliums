@@ -4,9 +4,10 @@
 //! circular dependencies, god nodes, isolated modules, high coupling,
 //! unstable dependencies, and high fan-out.
 
-use crate::cycles::detect_cycles;
+use crate::cycles::{detect_cycles, way_round};
 use crate::dependencies::{compute_module_coupling, file_uses};
-use crate::god_nodes::compute_god_nodes;
+use crate::god_nodes::{compute_god_nodes, GodNodeItem};
+use crate::resolver::is_ambiguous_call;
 use myceliums_storage::{CodeSymbol, Relationship};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -68,6 +69,9 @@ const ALL_RULES: &[&str] = &[
 ];
 
 /// Run architecture quality checks on the knowledge graph.
+///
+/// No rule counts a call that several symbols qualify for
+/// ([`is_ambiguous_call`]): a finding must not rest on a guess.
 ///
 /// If `rules` is `Some`, only the listed rules are checked.
 /// `god_node_threshold` defaults to 20 — symbols with degree above this are flagged.
@@ -138,14 +142,23 @@ fn check_circular_dependencies(
             rule_id: "circular_dependency".to_string(),
             severity: LintSeverity::Error,
             message: format!(
-                "Circular dependency of {} symbols, such as {} → {}",
+                "Circular dependency of {} symbols, such as {}",
                 cycle.size,
-                cycle.round.join(" → "),
-                cycle.round.first().map_or("", String::as_str),
+                way_round(&cycle.round, " → "),
             ),
             affected_entities: cycle.member_names,
         });
     }
+}
+
+/// The symbols with the number of their calls, without the ambiguous ones.
+fn degrees(
+    symbols: &[CodeSymbol],
+    relationships: &[Relationship],
+    threshold: u32,
+) -> Vec<GodNodeItem> {
+    let calls = relationships.iter().filter(|r| !is_ambiguous_call(r));
+    compute_god_nodes(symbols, calls, usize::MAX, threshold)
 }
 
 fn check_god_nodes(
@@ -154,8 +167,7 @@ fn check_god_nodes(
     threshold: u32,
     findings: &mut Vec<LintFinding>,
 ) {
-    let god_nodes = compute_god_nodes(symbols, relationships, usize::MAX, threshold);
-    for node in god_nodes {
+    for node in degrees(symbols, relationships, threshold) {
         if node.is_high_coupling {
             findings.push(LintFinding {
                 rule_id: "god_node".to_string(),
@@ -176,8 +188,7 @@ fn check_high_fan_out(
     threshold: u32,
     findings: &mut Vec<LintFinding>,
 ) {
-    let god_nodes = compute_god_nodes(symbols, relationships, usize::MAX, threshold);
-    for node in god_nodes {
+    for node in degrees(symbols, relationships, threshold) {
         if node.out_degree > threshold {
             findings.push(LintFinding {
                 rule_id: "high_fan_out".to_string(),
@@ -294,6 +305,30 @@ mod tests {
             .iter()
             .any(|f| f.rule_id == "circular_dependency"));
         assert!(report.error_count > 0);
+    }
+
+    /// #273: a finding rested on calls of which most have another target.
+    #[test]
+    fn no_rule_counts_a_call_with_several_candidates() {
+        // a and b call each other, and a calls one function in each of 25 files.
+        let mut symbols = vec![make_symbol("a", "a"), make_symbol("b", "b")];
+        symbols.extend((0..25).map(|i| CodeSymbol {
+            file_path: format!("src/{i}.rs"),
+            ..make_symbol(&format!("t{i}"), "target")
+        }));
+        let mut calls = vec![make_call("a", "b"), make_call("b", "a")];
+        calls.extend((0..25).map(|i| make_call("a", &format!("t{i}"))));
+        let rules = |calls: &[Relationship]| {
+            let report = lint_architecture(&symbols, calls, None, 20);
+            let rules = report.findings.into_iter().map(|finding| finding.rule_id);
+            rules.collect::<Vec<_>>()
+        };
+        let every_rule = ["circular_dependency", "god_node", "high_fan_out"];
+        assert_eq!(rules(&calls), every_rule);
+        for call in &mut calls {
+            call.metadata = "line:1;resolved:ambiguous".to_string();
+        }
+        assert!(rules(&calls).is_empty());
     }
 
     #[test]

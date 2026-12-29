@@ -179,16 +179,18 @@ pub mod wiki_export;
 
 // ── Internal modules (not part of the public API) ────────────────────
 
+pub(crate) mod annotations;
 // Without vectors nobody asks which checkouts belong together.
 #[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
 pub(crate) mod checkout;
 pub(crate) mod content;
+pub(crate) mod implicit_use;
 pub(crate) mod leiden;
 pub(crate) mod resolver;
 pub(crate) mod search_threads;
 pub use resolver::{
-    language_family, CallResolution, CallResolutionStats, JsProject, UnlinkedCall, UnlinkedReason,
-    MAX_AMBIGUOUS_TARGETS,
+    is_ambiguous_call, language_family, CallResolution, CallResolutionStats, JsProject,
+    UnlinkedCall, UnlinkedReason, MAX_AMBIGUOUS_TARGETS,
 };
 #[allow(dead_code)]
 pub(crate) mod ssa;
@@ -206,7 +208,7 @@ pub use arch_diagram::{
 };
 pub use arch_lint::{lint_architecture, LintFinding, LintReport, LintSeverity};
 pub use cache::{check_cache, get_head_commit, CacheDecision, QueryCache};
-pub use centrality::{compute_centrality, NodeCentrality};
+pub use centrality::{compute_centrality, most_central, NodeCentrality};
 pub use codeowners::{
     compute_ownership, parse_codeowners, FileOwnership, OwnershipEntry, OwnershipReport,
 };
@@ -218,7 +220,7 @@ pub use community::{
 };
 pub use config::ProjectConfig;
 pub use contracts::{detect_contracts, ContractsReport};
-pub use cycles::{detect_cycles, DependencyCycle};
+pub use cycles::{detect_cycles, first_names, way_round, DependencyCycle};
 pub use demotion::{TestPolicy, TestRanking, DEFAULT_TEST_WEIGHT};
 pub use dependencies::{
     compute_file_dependencies, compute_module_coupling, FileDependency, ModuleCoupling,

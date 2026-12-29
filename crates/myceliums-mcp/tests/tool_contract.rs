@@ -510,6 +510,34 @@ async fn files_depend_on_the_files_whose_code_they_call() {
     assert!(text.contains(direct) && text.contains(users), "{text}");
 }
 
+/// #273: a path with `./`, an absolute one and a typo got the answer of a
+/// file that nothing uses.
+#[tokio::test]
+async fn dependencies_are_those_of_the_file_that_the_path_means() {
+    let client = connect().await;
+    let args = |path: &str| json!({"repo_id": harness::REPO_ID, "file_path": path});
+    let file = harness::fixture::USER_SERVICE_FILE;
+    let expected = ok_text(&client, "get_dependencies", args(file)).await;
+    let absolute = harness::fixture_repo_path().join(file);
+    let absolute = absolute.to_string_lossy();
+    for path in [&format!("./{file}"), &*absolute, "services/user.ts"] {
+        let text = ok_text(&client, "get_dependencies", args(path)).await;
+        assert_eq!(text, expected, "{path}");
+    }
+
+    let typo = args("src/services/usr.ts");
+    for tool in ["get_dependencies", "impact_of_change"] {
+        let result = call(&client, tool, typo.clone()).await.unwrap();
+        let text = text_of(&result);
+        assert_eq!(result.is_error, Some(true), "{tool}: {text}");
+        assert!(
+            text.contains("`src/services/usr.ts` is not in the index"),
+            "{text}"
+        );
+        assert!(text.contains("\nNext: pass the path relative to"), "{text}");
+    }
+}
+
 /// #255: "Nothing in the index imports it" was the answer for types and
 /// constants that half the project imports.
 #[tokio::test]

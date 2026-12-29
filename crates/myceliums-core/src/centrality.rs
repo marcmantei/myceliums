@@ -1,11 +1,12 @@
-//! How central the symbols are in the graph of calls, imports and files.
+//! How central the symbols are in the graph of calls, other uses, imports and
+//! files.
 //!
 //! The graph has no directions, and two symbols are neighbours or not: neither
 //! the kind nor the number of the relationships between them matters. In a real
 //! repository many pairs have several, such as two functions that call each
 //! other (#255).
 
-use myceliums_storage::{Relationship, RelationshipKind};
+use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -34,12 +35,33 @@ pub struct NodeCentrality {
     pub eigenvector: f64,
 }
 
-/// The centrality of every symbol and file that calls, imports or contains
-/// another one or is called, imported or contained by one.
+/// The centrality of every symbol and file that calls, uses, imports or
+/// contains another one, or that another one calls, uses, imports or contains.
+/// It does not depend on the order of `relationships`.
 pub fn compute_centrality<'a>(
     relationships: impl IntoIterator<Item = &'a Relationship>,
 ) -> HashMap<String, NodeCentrality> {
     Graph::new(relationships).centrality(SOURCES)
+}
+
+/// The `symbols` that have a centrality, those with the highest `score` first.
+/// Equal ones are in the order of their names, then files, lines and uids: a
+/// list that is read page by page has to have the same order every time.
+pub fn most_central<'a>(
+    symbols: &'a [CodeSymbol],
+    centrality: &'a HashMap<String, NodeCentrality>,
+    score: impl Fn(&NodeCentrality) -> f64,
+) -> Vec<(&'a CodeSymbol, &'a NodeCentrality)> {
+    let mut ranked: Vec<_> = symbols
+        .iter()
+        .filter_map(|symbol| Some((symbol, centrality.get(&symbol.uid)?)))
+        .collect();
+    let place = |s: &'a CodeSymbol| (&s.name, &s.file_path, s.start_line, &s.uid);
+    ranked.sort_unstable_by(|(a, of_a), (b, of_b)| {
+        let highest_first = score(of_b).total_cmp(&score(of_a));
+        highest_first.then_with(|| place(a).cmp(&place(b)))
+    });
+    ranked
 }
 
 /// What `relationships` join, each pair once: the uids, and the links between
@@ -72,11 +94,11 @@ struct Graph<'a> {
 
 impl<'a> Graph<'a> {
     fn new(relationships: impl IntoIterator<Item = &'a Relationship>) -> Self {
-        use RelationshipKind::{Calls, ContainedBy, Imports};
+        use RelationshipKind::{Calls, ContainedBy, Imports, LeadsTo};
         let (uids, links) = numbered(
             relationships
                 .into_iter()
-                .filter(|r| matches!(r.kind, Calls | Imports | ContainedBy)),
+                .filter(|r| matches!(r.kind, Calls | LeadsTo | Imports | ContainedBy)),
         );
         let mut neighbours = vec![Vec::new(); uids.len()];
         for (a, b) in links {
@@ -317,6 +339,69 @@ mod tests {
         assert_eq!(centrality.len(), 4);
         close(centrality["b"].betweenness, 2.0 / 3.0);
         close(centrality["c"].betweenness, 2.0 / 3.0);
+    }
+
+    /// #273: a component that is only rendered had no neighbour but its file.
+    #[test]
+    fn what_uses_a_symbol_without_a_call_is_its_neighbour() {
+        let used = [
+            related("page", "layout", RelationshipKind::LeadsTo),
+            related("layout", "format", RelationshipKind::Calls),
+        ];
+        close(compute_centrality(&used)["layout"].betweenness, 1.0);
+    }
+
+    /// #273: equal scores came in the order of a hash map, another one with
+    /// every call, so that pages repeated some symbols and left others out.
+    #[test]
+    fn equal_symbols_have_one_order() {
+        let symbol = |uid: &str, name: &str, file: &str, line| CodeSymbol {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: myceliums_storage::SymbolKind::Function,
+            file_path: file.to_string(),
+            start_line: line,
+            end_line: line,
+            signature: String::new(),
+            content: String::new(),
+            repo_id: "test".to_string(),
+            metadata: None,
+        };
+        let symbols = [
+            symbol("6", "load", "b.py", 9),
+            symbol("5", "load", "b.py", 9),
+            symbol("7", "load", "b.py", 3),
+            symbol("8", "load", "a.py", 9),
+            symbol("9", "hub", "z.py", 1),
+            symbol("4", "alone", "a.py", 1),
+            symbol("3", "init", "z.py", 1),
+        ];
+        let star = calls(&[("9", "3"), ("9", "5"), ("9", "6"), ("9", "7"), ("9", "8")]);
+        let centrality = compute_centrality(&star);
+        let ranked = most_central(&symbols, &centrality, |of| of.degree);
+        let uids: Vec<&str> = ranked.iter().map(|(s, _)| s.uid.as_str()).collect();
+        assert_eq!(uids, ["9", "3", "8", "7", "5", "6"]);
+    }
+
+    #[test]
+    fn the_scores_do_not_depend_on_the_order_of_the_relationships() {
+        let name = |i: usize| format!("{:03}", i % 700);
+        let mut relationships: Vec<Relationship> = (0..2100)
+            .map(|i| related(&name(i), &name(i * i + 7), RelationshipKind::Calls))
+            .collect();
+        let scores = |relationships: &[Relationship]| {
+            let mut scores: Vec<_> = compute_centrality(relationships)
+                .into_values()
+                .map(|c| (c.uid, [c.degree, c.betweenness, c.closeness, c.eigenvector]))
+                .collect();
+            scores.sort_by(|a, b| a.0.cmp(&b.0));
+            scores
+        };
+        let expected = scores(&relationships);
+        relationships.reverse();
+        relationships.rotate_left(1000);
+        assert_eq!(scores(&relationships), expected);
     }
 
     #[test]

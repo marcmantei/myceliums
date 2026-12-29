@@ -1,8 +1,8 @@
 //! Dart extraction.
 
 use super::common::name_position;
-use super::{CallReference, ImportInfo, ParsedSymbol, SourceParser};
-use myceliums_storage::SymbolKind;
+use super::{siblings_before, CallReference, ImportInfo, ParsedSymbol, SourceParser};
+use myceliums_storage::{SymbolKind, SymbolMetadata};
 use tree_sitter::Node;
 
 impl SourceParser {
@@ -110,7 +110,7 @@ impl SourceParser {
                         signature: self.extract_dart_signature(node, source),
                         content: self.node_text(node, source).to_string(),
                         parent_name: parent.map(|s| s.to_string()),
-                        metadata: None,
+                        metadata: self.dart_annotations(node, source),
                     });
                 }
             }
@@ -260,6 +260,23 @@ impl SourceParser {
         for child in node.children(cursor) {
             self.extract_dart_imports(child, source, imports);
         }
+    }
+
+    /// The annotations of the function with the signature `node`, such as
+    /// `@override`. They stand before it, or in a class before the signature
+    /// of the method that contains it.
+    fn dart_annotations(&self, node: Node, source: &[u8]) -> Option<SymbolMetadata> {
+        let method = node.parent().filter(|p| p.kind() == "method_signature");
+        let mut decorators: Vec<String> = siblings_before(method.unwrap_or(node))
+            .filter(|sibling| sibling.kind() != "comment")
+            .take_while(|sibling| sibling.kind() == "annotation")
+            .map(|annotation| self.node_text(annotation, source).trim().to_string())
+            .collect();
+        decorators.reverse();
+        (!decorators.is_empty()).then(|| SymbolMetadata {
+            decorators,
+            ..SymbolMetadata::default()
+        })
     }
 
     fn extract_dart_signature(&self, node: Node, source: &[u8]) -> String {

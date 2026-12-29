@@ -234,58 +234,31 @@ impl MyceliumsMcp {
             .await
             .map_err(|e| ToolError::internal("centrality computation failed", e))?;
 
-        let uid_to_symbol: HashMap<&str, &myceliums_storage::CodeSymbol> =
-            symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
-
-        let mut nodes: Vec<CentralityNodeOutput> = centrality
-            .values()
-            .filter_map(|c| {
-                uid_to_symbol
-                    .get(c.uid.as_str())
-                    .map(|sym| CentralityNodeOutput {
-                        name: sym.name.clone(),
-                        qualified_name: sym.qualified_name.clone(),
-                        kind: sym.kind.to_string(),
-                        file_path: sym.file_path.clone(),
-                        degree: c.degree,
-                        betweenness: c.betweenness,
-                        closeness: c.closeness,
-                        eigenvector: c.eigenvector,
-                    })
+        let ranked = most_central(&symbols, &centrality, |of| match metric {
+            CentralityMetric::Degree => of.degree,
+            CentralityMetric::Closeness => of.closeness,
+            CentralityMetric::Eigenvector => of.eigenvector,
+            CentralityMetric::Betweenness => of.betweenness,
+        });
+        let total_nodes = ranked.len();
+        let page = Page::new(params.top_n, params.offset, Budget::new(15, 200)).take(ranked);
+        let nodes = page
+            .items
+            .into_iter()
+            .map(|(symbol, of)| CentralityNodeOutput {
+                name: symbol.name.clone(),
+                qualified_name: symbol.qualified_name.clone(),
+                kind: symbol.kind.to_string(),
+                file_path: symbol.file_path.clone(),
+                degree: of.degree,
+                betweenness: of.betweenness,
+                closeness: of.closeness,
+                eigenvector: of.eigenvector,
             })
             .collect();
 
-        // Sort by chosen metric; ties by name, so pages are stable across
-        // calls (centrality comes out of a hash map).
-        nodes.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
-        match metric {
-            CentralityMetric::Degree => nodes.sort_by(|a, b| {
-                b.degree
-                    .partial_cmp(&a.degree)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            CentralityMetric::Closeness => nodes.sort_by(|a, b| {
-                b.closeness
-                    .partial_cmp(&a.closeness)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            CentralityMetric::Eigenvector => nodes.sort_by(|a, b| {
-                b.eigenvector
-                    .partial_cmp(&a.eigenvector)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            CentralityMetric::Betweenness => nodes.sort_by(|a, b| {
-                b.betweenness
-                    .partial_cmp(&a.betweenness)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-        }
-
-        let total_nodes = nodes.len();
-        let page = Page::new(params.top_n, params.offset, Budget::new(15, 200)).take(nodes);
-
         let output = CentralityOutput {
-            nodes: page.items,
+            nodes,
             total_nodes,
             metric: metric.as_str().to_string(),
         };
@@ -445,15 +418,11 @@ impl MyceliumsMcp {
     ) -> TextResult {
         let graph = self.graph_for(params.repo_id.as_deref()).await?;
 
+        let file = graph.indexed_file(&params.file_path).await?;
         let symbols = graph.symbols().await?;
         let relationships = graph.relationships().await?;
 
-        let dep = compute_file_dependencies(
-            &symbols,
-            &relationships,
-            &params.file_path,
-            params.max_depth,
-        );
+        let dep = compute_file_dependencies(&symbols, &relationships, &file, params.max_depth);
 
         let totals = [
             dep.direct_deps.len(),
@@ -471,6 +440,7 @@ impl MyceliumsMcp {
             transitive_deps,
             dependents,
             totals,
+            uncertain: dep.uncertain,
         };
         let body = with_notice(format::format_dependencies(&output), notice.as_deref());
         self.graph_text(&graph, body).await
@@ -776,25 +746,7 @@ fn path_scope(
 ) -> Result<PathScope, ToolError> {
     let mut path = raw.trim().replace('\\', "/");
     if std::path::Path::new(&path).is_absolute() {
-        let roots = [
-            Some(root.to_string()),
-            std::fs::canonicalize(root)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned()),
-        ];
-        let canonical = std::fs::canonicalize(&path)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-        let relative = roots.iter().flatten().find_map(|r| {
-            [Some(path.clone()), canonical.clone()]
-                .into_iter()
-                .flatten()
-                .find_map(|p| {
-                    let rest = p.strip_prefix(r.trim_end_matches('/'))?;
-                    (rest.is_empty() || rest.starts_with('/')).then(|| rest.to_string())
-                })
-        });
-        path = relative.ok_or_else(|| {
+        path = below_root(&path, root).ok_or_else(|| {
             ToolError::recoverable(
                 format!("Path `{raw}` is outside the repository at {root}."),
                 "pass a path inside the repository, relative to its root (e.g. src/utils/)",
@@ -879,6 +831,8 @@ impl MyceliumsMcp {
                 .exclude_patterns
                 .iter()
                 .flat_map(|patterns| patterns.split(',').map(str::trim))
+                // Every name contains the empty text after a last comma.
+                .filter(|part| !part.is_empty())
                 .collect();
             let mut unused = unused::without_use(&symbols, &relationships);
             unused.retain(|s| {

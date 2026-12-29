@@ -9,8 +9,8 @@ use crate::{
 };
 use myceliums_core::explore::Exploration;
 use myceliums_core::{
-    ArchDecisionRecord, ArchDiagram, ContractsReport, HotspotItem, LintReport, OwnershipReport,
-    CHURN_COMMITS,
+    first_names, way_round, ArchDecisionRecord, ArchDiagram, ContractsReport, HotspotItem,
+    LintReport, OwnershipReport, CHURN_COMMITS,
 };
 
 pub fn format_analyze(o: &AnalyzeOutput) -> String {
@@ -1906,11 +1906,15 @@ pub fn format_cycles(output: &CyclesOutput) -> String {
             cycle.size,
             cycle.files.len(),
         ));
-        let round = cycle.round.iter().chain(cycle.round.first());
-        let round: Vec<&str> = round.map(String::as_str).collect();
-        out.push_str(&format!("  Round:   {}\n", round.join(" -> ")));
-        out.push_str(&format!("  Symbols: {}\n", cycle.members.join(", ")));
-        out.push_str(&format!("  Files:   {}\n\n", cycle.files.join(", ")));
+        out.push_str(&format!("  Round:   {}\n", way_round(&cycle.round, " -> ")));
+        out.push_str(&format!(
+            "  Symbols: {}\n",
+            first_names(&cycle.members, ", ")
+        ));
+        out.push_str(&format!(
+            "  Files:   {}\n\n",
+            first_names(&cycle.files, ", ")
+        ));
     }
 
     out
@@ -1941,6 +1945,14 @@ pub fn format_dependencies(output: &DependenciesOutput) -> String {
     ));
     for dep in &output.dependents {
         out.push_str(&format!("  {}\n", dep));
+    }
+
+    if !output.uncertain.is_empty() {
+        out.push_str(&format!(
+            "\nUncertain ({}), joined only by calls that several functions qualify for: {}\n",
+            output.uncertain.len(),
+            first_names(&output.uncertain, ", ")
+        ));
     }
 
     out
@@ -2080,7 +2092,7 @@ pub fn format_lint_results(report: &LintReport) -> String {
         if !f.affected_entities.is_empty() {
             out.push_str(&format!(
                 "           Affected: {}\n",
-                f.affected_entities.join(", ")
+                first_names(&f.affected_entities, ", ")
             ));
         }
     }
@@ -2525,6 +2537,45 @@ mod tests {
         assert!(text.contains("src/a.rs"));
     }
 
+    /// #273: the answer for 100,000 functions that call each other had 1.2
+    /// million characters, `limit: 1` or not.
+    #[test]
+    fn a_large_cycle_is_named_by_twenty_members() {
+        let names = |what: &str| (0..5000).map(|i| format!("{what}{i}")).collect::<Vec<_>>();
+        let output = CyclesOutput {
+            cycles: vec![CycleItemOutput {
+                members: names("member"),
+                size: 5000,
+                files: names("file"),
+                round: names("step"),
+            }],
+            total_count: 1,
+        };
+        let text = format_cycles(&output);
+        assert!(text.contains("Cycle 1 (5000 symbols, 5000 files):\n"));
+        assert!(
+            text.contains(" -> step19 (+4980 more) -> step0\n"),
+            "{text}"
+        );
+        assert!(text.contains(", member19 (+4980 more)\n"), "{text}");
+        assert!(text.contains(", file19 (+4980 more)\n"), "{text}");
+
+        let finding = myceliums_core::LintFinding {
+            rule_id: "circular_dependency".to_string(),
+            severity: myceliums_core::LintSeverity::Error,
+            message: "Circular dependency of 5000 symbols".to_string(),
+            affected_entities: names("member"),
+        };
+        let text = format_lint_results(&LintReport {
+            findings: vec![finding],
+            rules_checked: vec!["circular_dependency".to_string()],
+            error_count: 1,
+            warning_count: 0,
+            info_count: 0,
+        });
+        assert!(text.ends_with(", member19 (+4980 more)\n"), "{text}");
+    }
+
     #[test]
     fn test_format_dependencies_output() {
         let output = DependenciesOutput {
@@ -2533,6 +2584,7 @@ mod tests {
             transitive_deps: vec!["src/utils.rs".to_string(), "src/core.rs".to_string()],
             dependents: vec!["src/test.rs".to_string()],
             totals: [1, 2, 1],
+            uncertain: vec!["src/twin.rs".to_string()],
         };
         let text = format_dependencies(&output);
         assert!(text.contains("src/main.rs"));
@@ -2541,6 +2593,8 @@ mod tests {
         assert!(text.contains("Reverse dependents (1)"));
         assert!(text.contains("src/utils.rs"));
         assert!(text.contains("src/test.rs"));
+        assert!(text.contains("\nUncertain (1), "));
+        assert!(text.ends_with(": src/twin.rs\n"));
     }
 
     #[test]
