@@ -146,13 +146,13 @@ Measured with rust-analyzer's [index](#against-a-compiler-219). A pair is a func
 | axum (`c53176c`) | 3,492 | 25.6 % | **91.3 %** | 4.1 % | 3.0 % | 4 of 2,698 |
 | tokio (`c7f8285`) | 14,339 | 29.3 % | **74.1 %** | 13.9 % | 4.8 % | 31 of 6,152 |
 | alacritty (`407c398`) | 3,219 | 69.0 % | **96.8 %** | 4.1 % | 2.2 % | 1 of 2,412 |
-| helix (`ffcec2e`) | 12,592 | 58.5 % | **93.2 %** | 3.7 % | 2.1 % | 9 of 8,484 |
+| helix (`ffcec2e`) | 8,877 | 48.0 % | **90.7 %** | 8.6 % | 4.1 % | 9 of 4,769 |
 | rayon (`599425d`) | 3,787 | 34.4 % | **72.2 %** | 4.4 % | 1.9 % | 5 of 1,780 |
 | zellij (`f9f665b`) | 80,542 | 57.1 % | **96.2 %** | 4.5 % | 1.7 % | 17 of 46,816 |
 | starship (`93b5897`) | 7,464 | 81.5 % | **96.2 %** | 2.3 % | 1.8 % | 1 of 4,890 |
 | typst (`172df91`) | 16,088 | 41.5 % | **80.3 %** | 6.6 % | 4.9 % | 9 of 8,634 |
 
-The rules were made with the first nine: measuring projects that nobody had looked at showed each time what was missing. starship and typst were measured afterwards and changed none of them. tokio writes most of its modules and `use` declarations inside of macro calls (`cfg_sync! { pub mod sync; }`), which the analysis does not read, and rayon gives the types of the standard library methods of its own (`numbers.par_iter()`).
+The rules were made with the first nine: measuring projects that nobody had looked at showed each time what was missing. starship and typst were measured afterwards and changed none of them. helix is measured without the grammars that its build script fetches into the checkout. tokio writes most of its modules and `use` declarations inside of macro calls (`cfg_sync! { pub mod sync; }`), which the analysis does not read, and rayon gives the types of the standard library methods of its own (`numbers.par_iter()`).
 
 The numbers include smaller corrections that the comparison led to: a method with the name of a field (`tester.line_number(false)`), `use { … }` without a path before the braces, and calls in macro arguments whose receiver or path plain names spell out (`assert_eq!(store.count(), 1)`). About half of what is missing in zellij and in Myceliums is called on the parameter of a closure (`stores.iter().map(|store| store.load())`).
 

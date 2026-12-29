@@ -31,7 +31,7 @@ Install the project's dependencies first, and for Python the project itself (`pi
 | Python | `npx @sourcegraph/scip-python index . --project-name=my-app` | |
 | Go | `scip-go index` | `go install github.com/scip-code/scip-go/cmd/scip-go@latest` |
 | Java, Kotlin, Scala | `scip-java index` | runs the project's build |
-| Rust | `rust-analyzer scip .` | runs build scripts and macros |
+| Rust | `rust-analyzer scip .` | runs build scripts and macros, even where its settings turn them off |
 | C, C++ | `scip-clang --compdb-path=compile_commands.json` | |
 
 The first three are tested with the versions above. The others write the same format, as do [more indexers](https://github.com/scip-code/scip#tools-using-scip); they have not been tried yet.
