@@ -24,8 +24,9 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
-/// Default maximum file size in bytes (512 KB) applied when no config is present.
-pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 512 * 1024;
+/// Default maximum file size in bytes (1 MB) applied when no config is present:
+/// more than people write by hand, less than most bundles.
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 1024 * 1024;
 
 /// Directory and file names the walk never enters, besides hidden ones
 /// (a leading `.`).
@@ -440,7 +441,7 @@ mod tests {
         assert!(scope.affects_index(dir.path(), Path::new(CONFIG_FILENAME)));
         assert!(scope.affects_index(dir.path(), Path::new("gone.ts")));
         assert!(!scope.affects_index(dir.path(), Path::new(".mcp.json")));
-        std::fs::write(dir.path().join("big.ts"), vec![b'a'; 600 * 1024]).unwrap();
+        std::fs::write(dir.path().join("big.ts"), vec![b'a'; 1025 * 1024]).unwrap();
         assert!(!scope.affects_index(dir.path(), Path::new("big.ts")));
     }
 

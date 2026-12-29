@@ -464,7 +464,7 @@ fn print_built(built: &BuiltIndex, skips_embeddings: bool) {
         println!("  SCIP:          {scip}");
     }
     if let Some(skipped) = result.skip_summary() {
-        println!("  Skipped:       {skipped}");
+        println!("  Skipped:       {skipped}; limits: [analysis] in .myceliums.toml");
     }
     let mut kept = String::new();
     if result.embeddings_reused > 0 {

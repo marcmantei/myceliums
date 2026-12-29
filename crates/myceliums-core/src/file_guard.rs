@@ -4,6 +4,8 @@
 //! and minified/bundled files before parsing.
 
 use crate::config::AnalysisSection;
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Reason why a file was skipped from analysis.
@@ -77,6 +79,30 @@ pub fn should_skip_file(
     }
 
     None
+}
+
+/// The files an analysis leaves out for a known reason, relative to the
+/// analyzed directory.
+pub type LeftOut = HashMap<FileSkipReason, Vec<String>>;
+
+/// `"2 oversized file (a.py, b.py), 1 parse timeout (c.m)"`: how many files
+/// are left out for each reason, the most frequent first, and the names of the
+/// first three.
+pub fn describe_left_out(left_out: &LeftOut) -> String {
+    const NAMED: usize = 3;
+    let mut reasons: Vec<_> = left_out.iter().collect();
+    reasons.sort_by_key(|(reason, files)| (Reverse(files.len()), reason.to_string()));
+    let reasons: Vec<String> = reasons
+        .into_iter()
+        .map(|(reason, files)| {
+            let mut names = files[..files.len().min(NAMED)].join(", ");
+            if files.len() > NAMED {
+                names.push_str(&format!(", {} more", files.len() - NAMED));
+            }
+            format!("{} {reason} ({names})", files.len())
+        })
+        .collect();
+    reasons.join(", ")
 }
 
 /// What the analysis reads in a file.
@@ -268,6 +294,22 @@ mod tests {
         assert_eq!(
             should_skip_file(path, &binary, &config),
             Some(FileSkipReason::BinaryFile)
+        );
+    }
+
+    #[test]
+    fn left_out_files_are_counted_and_the_first_three_named() {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let left_out = LeftOut::from([
+            (FileSkipReason::ParseTimeout, names(&["stall.m"])),
+            (
+                FileSkipReason::OversizedFile,
+                names(&["a.py", "b.py", "c.py", "d.py"]),
+            ),
+        ]);
+        assert_eq!(
+            describe_left_out(&left_out),
+            "4 oversized file (a.py, b.py, c.py, 1 more), 1 parse timeout (stall.m)"
         );
     }
 }

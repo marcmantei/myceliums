@@ -21,9 +21,9 @@ Created with `myc init`. All fields are optional. Omitted fields use their defau
 |-------|------|---------|-------------|
 | `include` | list of strings | `[]` (include all) | Glob patterns for files/directories to include. Empty means include everything |
 | `exclude` | list of strings | see below | Glob patterns for files/directories to exclude |
-| `max_file_size_kb` | integer | `512` | Maximum file size in KB to analyze (0 = no limit) |
-| `parse_timeout_secs` | integer | `30` | Cap on the processor time tree-sitter may spend parsing one file, in seconds (0 = no limit). Time in which the machine does something else does not count. Each file's budget grows with its size: 0.5 s plus 20 ms per KiB (about 1 s for a 25 KiB file, 10.7 s for 512 KiB), never more than this cap, so a small file that trips a pathological case in tree-sitter's error recovery costs half a second, not the full cap. Applies to every tree-sitter parse, including notebook code cells. A file over budget is skipped with a warning and counted as `parse timeout`; a notebook code cell over budget is skipped with a warning only. The per-KiB allowance was calibrated on well-formed code; files with many syntax errors recover more slowly and may hit the cap sooner. Files whose syntax tree is nested more than 10,000 levels deep are skipped the same way (`too deeply nested`) |
-| `max_line_length_bytes` | integer | `5120` | Maximum line length in bytes (0 = no limit). Lines exceeding this are skipped |
+| `max_file_size_kb` | integer | `1024` | Maximum file size in KB to analyze (0 = no limit). `myc analyze` names the files above it |
+| `parse_timeout_secs` | integer | `30` | Cap on the processor time tree-sitter may spend parsing one file, in seconds (0 = no limit). Time in which the machine does something else does not count. Each file's budget grows with its size: 0.5 s plus 20 ms per KiB (about 1 s for a 25 KiB file, 21 s for 1 MiB), never more than this cap, so a small file that trips a pathological case in tree-sitter's error recovery costs half a second, not the full cap. Applies to every tree-sitter parse, including notebook code cells. A file over budget is skipped with a warning and counted as `parse timeout`; a notebook code cell over budget is skipped with a warning only. The per-KiB allowance was calibrated on well-formed code; files with many syntax errors recover more slowly and may hit the cap sooner. Files whose syntax tree is nested more than 10,000 levels deep are skipped the same way (`too deeply nested`) |
+| `max_line_length_bytes` | integer | `5120` | Maximum line length in bytes (0 = no limit). A file with a longer line is left out, and `myc analyze` names it |
 | `skip_patterns` | list of strings | see below | File name patterns to skip (substring match) |
 | `batch_size`, `channel_buffer_size` | integer | unset | **Deprecated, ignored.** An analysis writes its index in as few portions as possible: small ones saved no memory and took most of the time (#184). Still accepted so existing files parse; `myc` logs a deprecation warning for a value other than the `500` and `8` that `myc init` used to write. Remove the lines |
 | `scip` | list of strings | `[]` | [SCIP indexes](../guides/scip-indexes.md) of the project, as paths in it: a compiler then decides which symbol the calls in the files they cover mean. An absolute path or one with `..` is an error |
@@ -240,7 +240,7 @@ exclude = [
     ".venv/**",
     "venv/**",
 ]
-max_file_size_kb = 512
+max_file_size_kb = 1024
 parse_timeout_secs = 30
 max_line_length_bytes = 5120
 skip_patterns = ["min.js", "min.css", "bundle.js", "map"]

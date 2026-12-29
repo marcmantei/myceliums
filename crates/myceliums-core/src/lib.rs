@@ -237,7 +237,7 @@ pub use embeddings::{
     EMBEDDING_MODELS, LEGACY_LOCAL_EMBEDDING_MODEL, RERANKER_MODELS,
 };
 pub use error::MyceliumError;
-pub use file_guard::{should_skip_file, FileSkipReason};
+pub use file_guard::{should_skip_file, FileSkipReason, LeftOut};
 pub use freshness::{Freshness, FreshnessState};
 pub use git_metadata::{GitMetadata, GitMetadataExtractor};
 pub use global_config::GlobalConfig;

@@ -271,7 +271,7 @@ impl AnalysisSection {
     }
 
     fn default_max_file_size_kb() -> u64 {
-        512
+        crate::index_scope::DEFAULT_MAX_FILE_SIZE_BYTES / 1024
     }
 
     fn default_parse_timeout_secs() -> u64 {
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let cfg = ProjectConfig::default();
-        assert_eq!(cfg.analysis.max_file_size_kb, 512);
+        assert_eq!(cfg.analysis.max_file_size_kb, 1024);
         assert_eq!(cfg.community.min_community_size, 3);
         assert!(!cfg.analysis.exclude.is_empty());
         assert_eq!(cfg.analysis.ann_threshold, None);
