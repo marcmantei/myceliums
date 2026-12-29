@@ -1164,6 +1164,45 @@ struct RemoteEmbeddingItem {
     embedding: Vec<f32>,
 }
 
+/// The answer of an embedding server that does not take the texts of a
+/// request: too many at once, or one longer than its model reads (#243).
+/// Fewer or shorter texts may pass, which is not so for any other error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct TextsRefused(String);
+
+impl TextsRefused {
+    /// Whether a server answers with `status` when it does not take a text:
+    /// 400 (OpenAI, vLLM, Ollama, llama.cpp), 413 and 422 (TEI) and 500
+    /// (earlier llama.cpp versions).
+    fn is_meant_by(status: reqwest::StatusCode) -> bool {
+        matches!(status.as_u16(), 400 | 413 | 422 | 500)
+    }
+
+    fn is(error: &crate::MyceliumError) -> bool {
+        matches!(error, crate::MyceliumError::Other(e) if e.is::<Self>())
+    }
+}
+
+/// A text of at most this many bytes is not cut any shorter for a server that
+/// refuses it: whatever its language, every model reads it whole.
+const SHORT_TEXT_BYTES: usize = 256;
+
+/// So many texts in a row that a server does not take, however short, are no
+/// longer about the texts: the run ends with the server's answer.
+const REFUSED_IN_A_ROW: usize = 3;
+
+/// The vectors a server computed for a list of texts.
+#[derive(Default)]
+struct RemoteVectors {
+    /// Per text, in order; `None` for one the server does not take.
+    vectors: Vec<Option<Vec<f32>>>,
+    /// Texts it took only cut short.
+    cut: usize,
+    /// What it answered to the last text it does not take.
+    refusal: Option<String>,
+}
+
 impl RemoteEmbedder {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let url = format!("{}/embeddings", self.base_url.trim_end_matches('/'));
@@ -1181,11 +1220,15 @@ impl RemoteEmbedder {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            bail!(
+            let answer = format!(
                 "Embedding API returned {}: {}",
                 status,
                 truncate_content(&body, 500)
             );
+            if TextsRefused::is_meant_by(status) {
+                return Err(anyhow::Error::new(TextsRefused(answer)).into());
+            }
+            bail!("{answer}");
         }
         let parsed: RemoteEmbeddingResponse = response
             .json()
@@ -1246,7 +1289,8 @@ pub struct EmbedStats {
     pub reused_texts: usize,
     /// Symbols with at least one body chunk.
     pub chunked_symbols: usize,
-    /// Texts the window cut: their tail is in no vector.
+    /// Texts the window (or, for a remote provider, the server) cut: their
+    /// tail is in no vector.
     pub truncated_texts: usize,
     /// Tokens the model processed (special tokens included, padding not).
     pub tokens: usize,
@@ -1258,15 +1302,28 @@ pub struct EmbedStats {
 /// the body chunks of the long ones.
 #[derive(Debug, Clone, Default)]
 pub struct IndexVectors {
-    /// Per input symbol, in order.
-    pub primary: Vec<Vec<f32>>,
+    /// Per input symbol, in order; `None` for one whose text the embedding
+    /// server does not take, however short ([`IndexVectors::refusal`]).
+    pub primary: Vec<Option<Vec<f32>>>,
     /// Body chunks of chunked symbols, by symbol then chunk number.
     pub chunks: Vec<SymbolChunk>,
+    /// What the embedding server answered to the last such text.
+    pub refusal: Option<String>,
     /// Counts and timing.
     pub stats: EmbedStats,
 }
 
 impl IndexVectors {
+    /// The uid and the vector of every embedded symbol for the store, given the
+    /// symbols in order.
+    pub fn into_symbol_rows(self, symbols: &[&CodeSymbol]) -> Vec<(String, Vec<f32>)> {
+        symbols
+            .iter()
+            .zip(self.primary)
+            .filter_map(|(symbol, vector)| Some((symbol.uid.clone(), vector?)))
+            .collect()
+    }
+
     /// The chunk rows for the store, given the embedded symbols in order.
     pub fn chunk_rows(&self, symbols: &[&CodeSymbol]) -> Vec<ChunkVector> {
         self.chunks
@@ -1415,6 +1472,97 @@ impl Embedder {
         Ok(vectors)
     }
 
+    /// Embeds the documents `texts` on a server, at most `max_texts` per
+    /// request, and reports to `progress` how many are done.
+    ///
+    /// A server refuses a request as a whole, for too many texts or for one
+    /// that is longer than its model reads. The texts of a refused request go
+    /// again in two halves, and one that is refused on its own is cut in half
+    /// until the server takes it, so that no text costs another its vector
+    /// (#243). What a text is cut to depends on the text and the server alone.
+    async fn embed_remotely(
+        &self,
+        texts: &[String],
+        max_texts: usize,
+        stopped: &(dyn Fn() -> bool + Send + Sync),
+        progress: &(dyn Fn(usize) + Send + Sync),
+    ) -> Result<RemoteVectors> {
+        let mut out = RemoteVectors::default();
+        let mut refused_in_a_row = 0;
+        let max_texts = max_texts.max(1);
+        // The requests to make, the next one last.
+        let mut requests: Vec<std::ops::Range<usize>> = (0..texts.len())
+            .step_by(max_texts)
+            .map(|from| from..texts.len().min(from + max_texts))
+            .rev()
+            .collect();
+        while let Some(request) = requests.pop() {
+            if stopped() {
+                return Err(crate::AnalysisCancelled.into());
+            }
+            let sent = &texts[request.clone()];
+            match self.embed_texts(sent, EmbedInput::Passage).await {
+                Ok(vectors) => {
+                    out.vectors.extend(vectors.into_iter().map(Some));
+                    refused_in_a_row = 0;
+                }
+                Err(e) if !TextsRefused::is(&e) => return Err(e),
+                Err(_) if sent.len() > 1 => {
+                    let half = request.start + sent.len() / 2;
+                    requests.push(half..request.end);
+                    requests.push(request.start..half);
+                }
+                Err(refusal) => match self.embed_beginning(&sent[0], stopped).await? {
+                    Some((vector, bytes)) => {
+                        out.vectors.push(Some(vector));
+                        out.cut += usize::from(bytes < sent[0].len());
+                        refused_in_a_row = 0;
+                    }
+                    None => {
+                        refused_in_a_row += 1;
+                        if refused_in_a_row == REFUSED_IN_A_ROW {
+                            return Err(refusal);
+                        }
+                        out.vectors.push(None);
+                        out.refusal = Some(refusal.to_string());
+                    }
+                },
+            }
+            // Refused texts count once the server has taken another: one that
+            // takes nothing gets nowhere.
+            if refused_in_a_row == 0 {
+                progress(out.vectors.len());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Embeds as much of the beginning of `text` as the server takes: all of
+    /// it, if the error before was a passing one, else a half, a quarter, and
+    /// so on. Returns the vector and how many bytes it stands for; `None` when
+    /// the server does not take [`SHORT_TEXT_BYTES`] either.
+    async fn embed_beginning(
+        &self,
+        text: &str,
+        stopped: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<(Vec<f32>, usize)>> {
+        let mut rest = text;
+        loop {
+            if stopped() {
+                return Err(crate::AnalysisCancelled.into());
+            }
+            match self
+                .embed_texts(&[rest.to_string()], EmbedInput::Passage)
+                .await
+            {
+                Ok(mut vectors) => return Ok(vectors.pop().map(|vector| (vector, rest.len()))),
+                Err(e) if !TextsRefused::is(&e) => return Err(e),
+                Err(_) if rest.len() <= SHORT_TEXT_BYTES => return Ok(None),
+                Err(_) => rest = text::cut(rest, rest.len() / 2),
+            }
+        }
+    }
+
     fn check_dims(&self, vectors: &[Vec<f32>]) -> Result<()> {
         for v in vectors {
             if v.len() != self.meta.dim {
@@ -1468,7 +1616,11 @@ impl Embedder {
                 &|| false,
             )
             .await?;
-        Ok(vectors.primary)
+        let refusal = vectors.refusal.unwrap_or_default();
+        let vector = |vector: Option<Vec<f32>>| {
+            Ok(vector.ok_or_else(|| anyhow!("a symbol was not embedded: {refusal}"))?)
+        };
+        vectors.primary.into_iter().map(vector).collect()
     }
 
     /// Embed `symbols` the way the index records: each symbol's document
@@ -1611,7 +1763,8 @@ impl Embedder {
         }
 
         let total = texts.len();
-        let vectors = match &self.kind {
+        let mut refusal = None;
+        let vectors: Vec<Option<Vec<f32>>> = match &self.kind {
             EmbedderKind::Local(model) => {
                 // Tokenized and embedded a slice at a time: what tokenization
                 // holds is bounded by the slice, not the repository.
@@ -1626,7 +1779,7 @@ impl Embedder {
                     stats.tokens += encoded.iter().map(|e| e.len()).sum::<usize>();
                     stats.truncated_texts += encoded.iter().filter(|e| e.truncated).count();
                     let before = out.len();
-                    out.extend(model.embed_encoded(
+                    let vectors = model.embed_encoded(
                         &encoded,
                         options.batch,
                         &mut |done| {
@@ -1635,28 +1788,32 @@ impl Embedder {
                             }
                         },
                         &stopped,
-                    )?);
+                    )?;
+                    self.check_dims(&vectors)?;
+                    out.extend(vectors.into_iter().map(Some));
                 }
                 out
             }
             EmbedderKind::Remote(_) => {
-                let mut out = Vec::with_capacity(total);
-                for batch in texts.chunks(options.batch.max_texts.max(1)) {
-                    if stopped() {
-                        return Err(crate::AnalysisCancelled.into());
-                    }
-                    out.extend(self.embed_texts(batch, EmbedInput::Passage).await?);
+                let report = |done: usize| {
                     if let Some(report) = progress {
-                        report(out.len(), total);
+                        report(done, total);
                     }
-                }
-                out
+                };
+                let answer = self
+                    .embed_remotely(&texts, options.batch.max_texts, &stopped, &report)
+                    .await?;
+                stats.truncated_texts = answer.cut;
+                refusal = answer.refusal;
+                answer.vectors
             }
         };
-        self.check_dims(&vectors)?;
 
         let mut primary: Vec<Option<Vec<f32>>> = vec![None; symbols.len()];
-        for ((symbol, index, hash), mut vector) in slots.into_iter().zip(vectors) {
+        for ((symbol, index, hash), vector) in slots.into_iter().zip(vectors) {
+            let Some(mut vector) = vector else {
+                continue;
+            };
             // Persisted geometry is cosine (issue #29).
             l2_normalize(&mut vector);
             if index == 0 {
@@ -1671,10 +1828,6 @@ impl Embedder {
             }
         }
         chunks.sort_by_key(|c| (c.symbol, c.index));
-        let primary = primary
-            .into_iter()
-            .map(|v| v.ok_or_else(|| anyhow!("a symbol's header chunk was not embedded")))
-            .collect::<anyhow::Result<Vec<_>>>()?;
         stats.seconds = started.elapsed().as_secs_f64();
         info!(
             "Embedded {} symbols as {} texts ({} reused, {} symbols chunked) in {:.1}s",
@@ -1683,6 +1836,7 @@ impl Embedder {
         Ok(IndexVectors {
             primary,
             chunks,
+            refusal,
             stats,
         })
     }

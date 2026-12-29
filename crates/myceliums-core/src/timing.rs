@@ -62,6 +62,14 @@ impl TimingReport {
         self
     }
 
+    /// Adds the embedding that followed once the index was in use
+    /// ([`crate::BuiltIndex::embed_pending`]).
+    pub fn with_embedding(mut self, embedding_ms: f64) -> Self {
+        self.embedding_generation_ms += embedding_ms;
+        self.total_ms += embedding_ms;
+        self
+    }
+
     /// The phases on one line, in seconds: `discover 0.1 s, parse 12.3 s,
     /// resolve 4.5 s, communities 2.1 s, processes 0.4 s, embed 30.2 s`.
     /// `embed` replaces the embedding time when the run did not embed
@@ -188,6 +196,9 @@ mod tests {
              embed skipped"
         );
         assert!(report.phase_line(None).ends_with("embed 0.0 s"));
+        let embedded = report.with_embedding(700.0);
+        assert_eq!(embedded.total_ms, 3000.0);
+        assert!(embedded.phase_line(None).ends_with("embed 0.7 s"));
     }
 
     #[test]

@@ -236,7 +236,9 @@ On the very first `myc analyze` or semantic/hybrid search, the configured embedd
 
 The first `myc analyze` of a repository embeds every symbol, which takes the longest: about 4.4× as long as with the fast option, `multilingual-e5-small` (see [Semantic search](#semantic-search--meaning-based-ai-model)). `myc analyze` says so before it starts and shows embedding progress. Later runs reuse the vectors of unchanged symbols, and a new git worktree or clone takes those of the project's other checkouts.
 
-The MCP `analyze` tool does not wait for the model: it builds the graph, answers, and then embeds in the background. The graph tools answer at once. Semantic and hybrid search cover the symbols embedded so far, and the Index line of every result and `server_stats` show the progress. What it embedded is stored every 1,024 symbols or 20 seconds. If it stops (the server exits, the download fails), the next `analyze` resumes it; a server that exits stops it within a model batch.
+The graph does not wait for the model: it is in use as soon as it is built, and semantic and hybrid search cover the symbols embedded so far. What is embedded is stored every 1,024 symbols or 20 seconds. If `myc analyze` is interrupted, or the model or the embedding server fails, the next run goes on from there.
+
+The MCP `analyze` tool answers once the graph is built and then embeds in the background. The Index line of every result and `server_stats` show the progress. If it stops (the server exits, the download fails), the next `analyze` resumes it; a server that exits stops it within a model batch.
 
 ---
 

@@ -83,9 +83,9 @@ pub fn format_analyze(o: &AnalyzeOutput) -> String {
         .saturating_sub(o.symbols_embedded + o.embeddings_pending);
     if o.embedding_failures > 0 {
         out.push_str(&format!(
-            "\n⚠ Embedding failures: {} — {} of {} symbols have no vector and are \
-             invisible to semantic/hybrid search",
-            o.embedding_failures, o.symbols_embedded, o.symbols_total
+            "\n⚠ {} of {} symbols could not be embedded and are invisible to \
+             semantic/hybrid search",
+            o.embedding_failures, o.symbols_total
         ));
     } else if missing > 0 {
         // Not embedded on purpose (skip_embeddings): say so, or "0/N" reads

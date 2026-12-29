@@ -50,13 +50,24 @@ The `Embeddings` line shows `embedded/total` symbols. Embedding a symbol can
 fail (model load errors, provider timeouts, storage errors); when it does, the
 symbol has **no vector** and is **invisible to `semantic-search` and hybrid
 `search`** — those modes can only return symbols that were embedded. A partial
-index is reported explicitly:
+index is reported explicitly, with the reason:
 
 ```
   Embeddings:    900 (900/1240 symbols)
-  ⚠ Embedding failures: 340 — 900 of 1240 symbols have no vector and are invisible to semantic/hybrid search
+  ⚠ 340 of 1240 symbols could not be embedded and are invisible to semantic and hybrid search: Embedding request to http://127.0.0.1:8080/v1/embeddings failed. `myc analyze --force` embeds them and keeps the others.
 ```
 
+- **The graph is in use before the model runs.** `myc analyze` puts the new
+  index in place, then embeds and stores the vectors every 1,024 symbols or 20
+  seconds. A run that is interrupted, or whose model or server fails, keeps
+  what it has embedded, and the next one goes on from there (#243).
+- **A text that an embedding server refuses costs no other symbol its vector**
+  (`provider = "openai-compatible"`). The texts of a refused request (HTTP 400,
+  413, 422 or 500) are sent again in smaller requests. One that is refused on
+  its own is longer than the model reads, and is cut in half until the server
+  takes it. A symbol of which the server does not even take 256 bytes stays
+  without a vector and counts as a failure; three such in a row end the run,
+  because then it is not about the texts (#243).
 - **A re-analysis keeps existing vectors.** Symbols whose embedding text is
   unchanged take their vector over from the index being replaced (same model
   only), shown as `Embeddings: 1240 (1243/1243 symbols, 1240 kept from the

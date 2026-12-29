@@ -8,7 +8,8 @@ use myceliums_core::cache::{self, CacheDecision};
 use myceliums_core::config::{self, ProjectConfig};
 use myceliums_core::progress::ProgressReporter;
 use myceliums_core::{
-    AnalysisLock, BuildOptions, BuiltIndex, CheckoutIndex, IndexBuild, LockOutcome, NewWorktree,
+    AnalysisLock, BuildOptions, BuiltIndex, CheckoutIndex, EmbedOptions, EmbeddingStats,
+    IndexBuild, LockOutcome, NewWorktree,
 };
 use myceliums_storage::{RepoInfo, RepoRegistry, Store};
 use std::path::{Path, PathBuf};
@@ -315,9 +316,15 @@ pub(crate) async fn cmd_analyze(
                 // Reusing a cached index must not weaken the strict
                 // contract: verify the *stored* accounting instead of
                 // returning success without ever checking coverage.
+                let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
                 if embedding_policy.is_strict() {
-                    let db_path = RepoRegistry::repo_db_path(&data_dir(), &repo_id);
                     enforce_strict_embeddings(&db_path, &repo_id).await?;
+                } else if !embedding_policy.skips_embeddings() {
+                    let store = Store::open_existing(&db_path, &repo_id).await?;
+                    let stats = EmbeddingStats::load(&store).await?;
+                    if let Some(warning) = stats.and_then(|stats| stats.partial_index_warning()) {
+                        eprintln!("  ⚠ {warning}; --force embeds them");
+                    }
                 }
                 return Ok(());
             }
@@ -343,13 +350,17 @@ pub(crate) async fn cmd_analyze(
         println!("Using config from {}", config_path.display());
     }
     let embedding = config.as_ref().map(|config| config.embedding.clone());
+    let embed_options = config
+        .as_ref()
+        .map(|config| &config.analysis)
+        .map(|a| EmbedOptions::new(a.embedding_batch_size, a.embedding_batch_tokens))
+        .unwrap_or_default();
     let options = BuildOptions {
         skip_embeddings: embedding_policy.skips_embeddings(),
         skip_communities,
         scip,
     };
     let build = IndexBuild::prepare(&data_dir(), &abs_path, config, options).await?;
-    let progress = progress_reporter();
     if !is_terminal() {
         println!("Analyzing {} ...", abs_path.display());
     }
@@ -360,7 +371,20 @@ pub(crate) async fn cmd_analyze(
             println!("{notice}");
         }
     }
-    let built = build.with_progress(progress).run(&lock).await?;
+    // The model can take hours: the graph is of use before, and what is
+    // embedded by the time somebody interrupts this is not lost (#243).
+    let build = build.embed_later().with_progress(progress_reporter());
+    let mut built = build.run(&lock).await?;
+    if built.analysis.embeddings_pending > 0 {
+        println!(
+            "The graph is ready to use. Embedding {} symbols for the search by meaning; if this \
+             is interrupted, the next `myc analyze` goes on from there.",
+            built.analysis.embeddings_pending
+        );
+        built
+            .embed_pending(&data_dir(), embed_options, &*progress_reporter())
+            .await?;
+    }
     print_built(&built, embedding_policy.skips_embeddings());
 
     // Strict mode (CI): a partial index is a build failure, not a warning.
@@ -425,7 +449,7 @@ fn progress_reporter() -> Arc<dyn ProgressReporter> {
     if is_terminal() {
         Arc::new(IndicatifReporter::new())
     } else {
-        Arc::new(PlainReporter)
+        Arc::new(PlainReporter::default())
     }
 }
 
@@ -465,14 +489,10 @@ fn print_built(built: &BuiltIndex, skips_embeddings: bool) {
             "  Embeddings:    {} ({}/{} symbols{kept})",
             result.embedding_count, result.symbols_embedded, result.symbols_total
         );
-        if result.embedding_failures > 0 {
+        if let Some(warning) = embedding_warning(result) {
             // Impossible to miss: a partial index degrades search silently, so
             // shout about it here.
-            eprintln!(
-                "  ⚠ Embedding failures: {} — {} of {} symbols have no vector \
-                 and are invisible to semantic and hybrid search",
-                result.embedding_failures, result.symbols_embedded, result.symbols_total
-            );
+            eprintln!("  ⚠ {warning}");
         }
     }
     if result.mentions_count > 0 {
@@ -494,6 +514,19 @@ fn print_built(built: &BuiltIndex, skips_embeddings: bool) {
     }
     println!();
     println!("Repository ID: {}", built.info.id);
+}
+
+/// How many symbols could not be embedded and why, if there are any.
+fn embedding_warning(result: &analyzer::AnalysisResult) -> Option<String> {
+    let failures = result.embedding_failures;
+    (failures > 0).then(|| {
+        let reason = result.embedding_error.as_deref().unwrap_or("unknown error");
+        format!(
+            "{failures} of {} symbols could not be embedded and are invisible to semantic and \
+             hybrid search: {reason}. `myc analyze --force` embeds them and keeps the others.",
+            result.symbols_total
+        )
+    })
 }
 
 /// Fail when a cached index is not fully embedded.
@@ -620,6 +653,9 @@ async fn update_index(project: &Path, skip_embeddings: bool) -> Result<()> {
         built.analysis.file_count,
         built.analysis.relationship_count
     );
+    if let Some(warning) = embedding_warning(&built.analysis) {
+        eprintln!("    ⚠ {warning}");
+    }
     Ok(())
 }
 
@@ -738,6 +774,23 @@ mod tests {
             stats.record(&store).await.unwrap();
             assert_eq!(outdated_vectors(root.path(), &db, "r").await, reason);
         }
+    }
+
+    /// #243: the warning named the number of vectors as that of the symbols
+    /// without one, and no reason.
+    #[test]
+    fn a_partial_index_says_how_many_symbols_are_missing_and_why() {
+        let mut result = analyzer::AnalysisResult {
+            symbols_total: 100,
+            symbols_embedded: 93,
+            ..Default::default()
+        };
+        assert_eq!(embedding_warning(&result), None);
+        result.embedding_failures = 7;
+        result.embedding_error = Some("Embedding API returned 401: no key".to_string());
+        let warning = embedding_warning(&result).unwrap();
+        assert!(warning.starts_with("7 of 100 symbols"), "{warning}");
+        assert!(warning.contains("returned 401: no key"), "{warning}");
     }
 
     #[test]
