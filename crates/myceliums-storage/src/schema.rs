@@ -31,12 +31,13 @@ pub const SYMBOL_CLASSIFICATION_VERSION: u32 = 1;
 /// a call is linked (#220). `3`: so are the handlers of routes and the
 /// listeners of events. `4`: a call that only the name of a library method
 /// leads to the project has no edge. `5`: Rust paths follow the module tree,
-/// also into other crates. An index recorded under an older version
+/// also into other crates. `6`: in Rust, what comes out of a `Result`, an
+/// `Option`, a lock or a list has its type. An index recorded under an older version
 /// ([`crate::RepoInfo::call_record_version`], `0` before #169) has no such
 /// record, so its walks would look complete; the cache check re-analyzes it
 /// instead of reusing it. Bump whenever the record changes what an existing
 /// index would hold.
-pub const CALL_RECORD_VERSION: u32 = 5;
+pub const CALL_RECORD_VERSION: u32 = 6;
 
 /// L2-normalize a vector in place to unit length.
 ///

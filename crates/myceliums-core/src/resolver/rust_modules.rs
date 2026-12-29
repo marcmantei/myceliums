@@ -21,7 +21,7 @@ use myceliums_storage::{CodeSymbol, SymbolKind, SymbolMetadata, Visibility};
 use super::imports::{closest, is_wildcard, join_relative, stem, Bound};
 use super::types::{type_name, Ty, MAX_ALTERNATIVES};
 use super::{language_family, parent_dir, CallResolver, Def, DefId, Site};
-use crate::parser::FILE_SCOPE;
+use crate::parser::{BindingValue, FILE_SCOPE};
 
 /// A module, by its place in [`RustModules::modules`].
 pub(super) type ModuleId = usize;
@@ -130,8 +130,8 @@ pub(super) struct RustModules {
     /// inline.
     in_file: HashMap<String, Vec<ModuleId>>,
     uses: Vec<Use>,
-    /// The names that some module declares or imports: no glob import brings
-    /// another.
+    /// The names that some module declares or imports, and those of variants:
+    /// no glob import brings another.
     known: HashSet<String>,
     /// Root of a crate → macro → its definitions in the crate.
     macros: HashMap<ModuleId, HashMap<String, Vec<DefId>>>,
@@ -383,6 +383,12 @@ impl CallResolver {
         let context = self.files.get(file);
         let bindings = context.map_or(&[][..], |context| &context.bindings);
         for (index, binding) in bindings.iter().enumerate() {
+            if let (Some(of), BindingValue::Type(ty)) = (&binding.owner, &binding.value) {
+                // A variant is declared as one of its enum.
+                if of == ty && !tree.known.contains(&binding.name) {
+                    tree.known.insert(binding.name.clone());
+                }
+            }
             let module = tree.at(file, binding.scope.0).filter(|&module| {
                 binding.owner.is_none() && tree.modules[module].lines == binding.scope
             });
@@ -704,6 +710,10 @@ impl CallResolver {
                     name => self.rust_member(search.asking, &from, name, namespace)?,
                 },
                 Bound::External => return Some(Bound::External),
+                // `use Shape::Circle;`
+                Bound::Defs(enums) if search.of_use.is_some() && rest.is_empty() => {
+                    return self.variant_of(&enums, name);
+                }
                 // What a type declares is not a name of a module.
                 _ => return None,
             };
@@ -954,7 +964,6 @@ impl CallResolver {
         }
         let mut seen: HashSet<ModuleId> = HashSet::new();
         let mut open = VecDeque::from([(module, globs)]);
-        let mut is_variant = false;
         while let Some((module, globs)) = open.pop_front() {
             let mut found: Option<Bound> = None;
             for glob in globs.iter().map(|&index| &self.rust.uses[index]) {
@@ -964,7 +973,7 @@ impl CallResolver {
                 let targets = match &glob.means[Namespace::Type as usize] {
                     Some(Bound::RustModules(targets)) => targets,
                     Some(Bound::Defs(enums)) => {
-                        is_variant |= enums.iter().any(|&id| self.has_variant(id, name));
+                        found = either(found, self.variant_of(enums, name));
                         continue;
                     }
                     _ => continue,
@@ -994,8 +1003,15 @@ impl CallResolver {
                 return found;
             }
         }
-        // `Circle` after `use Shape::*;` is no definition of its own.
-        is_variant.then_some(Bound::Unknown)
+        None
+    }
+
+    /// The variant `name` of one of the types `enums`.
+    fn variant_of(&self, enums: &[DefId], name: &str) -> Option<Bound> {
+        let mut enums = enums.iter().copied();
+        enums
+            .find(|&id| self.has_variant(id, name))
+            .map(Bound::Variant)
     }
 
     /// The macro `name` that code in `module` calls: of its file, else of a
@@ -1068,6 +1084,7 @@ impl CallResolver {
                 Some(Bound::RustModules(modules)) if members.is_empty() => {
                     return (Ty::RustModules(modules), members);
                 }
+                Some(Bound::Variant(of)) => return (Ty::Class(of), members),
                 Some(Bound::External) => return (Ty::External, &[]),
                 Some(_) => break,
             }
@@ -1137,7 +1154,7 @@ fn joined(mut known: Vec<usize>, more: Vec<usize>) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use super::super::{CallResolutionStats, CallResolver, RustCrates};
@@ -1145,7 +1162,9 @@ mod tests {
 
     /// What the calls in a Rust repository, given as (path, contents), resolve
     /// to: `caller → callee label`, both as `file:name`, and the counts.
-    fn rust_calls(files: &[(&str, &str)]) -> (Vec<String>, CallResolutionStats) {
+    pub(in super::super) fn rust_calls(
+        files: &[(&str, &str)],
+    ) -> (Vec<String>, CallResolutionStats) {
         let mut resolver = CallResolver::new();
         let owned = |(path, text): &(&str, &str)| (path.to_string(), text.to_string());
         resolver.set_rust_crates(RustCrates::from_files(files.iter().map(owned)));
@@ -2006,16 +2025,17 @@ fn glob() { use store_core::*; close_store(); }
         );
     }
 
-    /// What only the name of a trait's method says stays a guess, and of two
-    /// traits with such a method either may be in scope.
+    /// What only the name of a trait's method says stays a guess, and none
+    /// where the library has a method of the name. Of two traits with such a
+    /// method either may be in scope.
     #[test]
     fn a_method_of_a_trait_is_no_certain_target() {
         let edges = edges_of(&[(
             "src/lib.rs",
             "#[cfg(unix)]\nstruct Pipe(u8);\n#[cfg(windows)]\nstruct Pipe(u8, u8);\n\
              impl std::io::Write for Pipe { fn flush(&mut self) {} }\n\
-             trait Sink { fn write_all(&mut self); }\n\
-             fn send(pipe: &mut Pipe) { pipe.write_all(); }\n\
+             trait Sink { fn write_all(&mut self); fn write_line(&mut self); }\n\
+             fn send(pipe: &mut Pipe) { pipe.write_all(); pipe.write_line(); }\n\
              trait Named { fn name(&self) {} }\ntrait Titled { fn name(&self) {} }\n\
              struct Book;\nimpl Named for Book {}\nimpl Titled for Book {}\n\
              fn print(book: &Book) { book.name(); }",
@@ -2025,7 +2045,7 @@ fn glob() { use store_core::*; close_store(); }
             [
                 "src/lib.rs:print → src/lib.rs:Named.name ambiguous",
                 "src/lib.rs:print → src/lib.rs:Titled.name ambiguous",
-                "src/lib.rs:send → src/lib.rs:Sink.write_all name-match",
+                "src/lib.rs:send → src/lib.rs:Sink.write_line name-match",
             ]
         );
     }

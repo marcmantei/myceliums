@@ -122,25 +122,39 @@ Which method `store.open()` means depends on what `store` is:
 - A `dyn Store + Send`, an `impl Store` and a value of the type parameter `S: Store` have the methods of their traits, also as the field of a `Server<S>`. In an `impl Server<Disk>` the type of that field is unknown.
 - A variable begins after its value: in `let line = line.trim();` the second `line` is the one before.
 
+A type also says what is in a value, and the resolver follows how it comes out (#280):
+
+| The type says | It comes out by |
+|---|---|
+| `Result<Store, E>`, `Option<Store>` | `?`, `unwrap()`, `expect(…)`, `unwrap_or…(…)`, and the patterns `Some(store)`, `Ok(store)` and `Err(error)`, also after `as_ref()`, `ok()`, `map_err(…)` or `context(…)` |
+| `Mutex<Store>`, `RwLock`, `RefCell`, `OnceLock`, `Weak` | `lock()`, `read()`, `borrow()`, `get_or_init(…)`, `upgrade()`, with or without an `unwrap()` |
+| `Vec<Store>`, `[Store]`, `HashSet`, `impl Iterator<Item = Store>` | a loop, an index, `first()`, `get(…)`, `pop()`, `next()`, also after `iter()`, `filter(…)`, `rev()` or `enumerate()` |
+| `HashMap<Key, Store>`, `BTreeMap` | the same, `values()`, `keys()`, `entry(…).or_default()` |
+| `(Key, Store)`, `struct Shelf(Store)`, `enum Screen { List(Store) }` | `pair.1`, `shelf.0`, and the patterns `(_, store)`, `Shelf(store)`, `Screen::List(store)` |
+
+Where the type does not say it, as with a `Receiver<Store>`, `Self::Item` or what `map(…)` makes of a value, the value is unknown, not a library's. A call on it goes by the name of the method, or the walks count it as one without an edge.
+
 Editing a `Cargo.toml` makes the index outdated, as editing a `package.json` does.
 
 Measured with rust-analyzer's [index](#against-a-compiler-219). A pair is a function and one that it calls:
 
 | Project | Pairs the compiler knows | … with an edge, before | after | Edges it contradicts, before | after | … labelled `exact`, after |
 |---|---:|---:|---:|---:|---:|---:|
-| Myceliums | 12,952 | 67.6 % | **92.9 %** | 2.4 % | 2.3 % | 0 of 5,468 |
-| ripgrep (`496a9db`) | 5,775 | 59.9 % | **93.4 %** | 4.3 % | 2.7 % | 0 of 4,047 |
-| clap (`275db34`) | 12,818 | 22.7 % | **93.1 %** | 12.6 % | 2.8 % | 14 of 9,340 |
-| axum (`c53176c`) | 3,464 | 25.7 % | **90.2 %** | 3.9 % | 3.1 % | 4 of 2,627 |
-| tokio (`c7f8285`) | 14,011 | 29.7 % | **66.8 %** | 13.6 % | 5.6 % | 30 of 4,705 |
-| alacritty (`407c398`) | 3,216 | 69.0 % | **94.5 %** | 3.9 % | 2.4 % | 1 of 2,309 |
-| helix (`ffcec2e`) | 12,442 | 59.0 % | **91.2 %** | 3.5 % | 2.3 % | 8 of 7,948 |
-| rayon (`599425d`) | 3,787 | 34.4 % | **70.0 %** | 4.3 % | 2.3 % | 5 of 1,673 |
-| zellij (`f9f665b`) | 80,217 | 57.1 % | **91.5 %** | 4.5 % | 2.5 % | 16 of 40,432 |
+| Myceliums | 12,952 | 67.6 % | **98.6 %** | 2.4 % | 1.1 % | 0 of 6,677 |
+| ripgrep (`496a9db`) | 5,775 | 59.9 % | **98.6 %** | 4.3 % | 2.0 % | 3 of 4,399 |
+| clap (`275db34`) | 12,848 | 22.8 % | **94.2 %** | 14.1 % | 2.3 % | 14 of 9,677 |
+| axum (`c53176c`) | 3,492 | 25.6 % | **91.3 %** | 4.1 % | 3.0 % | 4 of 2,698 |
+| tokio (`c7f8285`) | 14,339 | 29.3 % | **74.1 %** | 13.9 % | 4.8 % | 31 of 6,152 |
+| alacritty (`407c398`) | 3,219 | 69.0 % | **96.8 %** | 4.1 % | 2.2 % | 1 of 2,412 |
+| helix (`ffcec2e`) | 12,592 | 58.5 % | **93.2 %** | 3.7 % | 2.1 % | 9 of 8,484 |
+| rayon (`599425d`) | 3,787 | 34.4 % | **72.2 %** | 4.4 % | 1.9 % | 5 of 1,780 |
+| zellij (`f9f665b`) | 80,542 | 57.1 % | **96.2 %** | 4.5 % | 1.7 % | 17 of 46,816 |
+| starship (`93b5897`) | 7,464 | 81.5 % | **96.2 %** | 2.3 % | 1.8 % | 1 of 4,890 |
+| typst (`172df91`) | 16,088 | 41.5 % | **80.3 %** | 6.6 % | 4.9 % | 9 of 8,634 |
 
-The rules were made with the first two. Measuring the next five showed what was missing: alternatives, pointers, type parameters, macros of another crate. The last two were measured when that was done, and changed one rule: a glob import is an alternative to an item under `#[cfg]`. tokio writes most of its modules and `use` declarations inside of macro calls (`cfg_sync! { pub mod sync; }`), which the analysis does not read, and rayon gives the types of the standard library methods of its own (`numbers.par_iter()`).
+The rules were made with the first nine: measuring projects that nobody had looked at showed each time what was missing. starship and typst were measured afterwards and changed none of them. tokio writes most of its modules and `use` declarations inside of macro calls (`cfg_sync! { pub mod sync; }`), which the analysis does not read, and rayon gives the types of the standard library methods of its own (`numbers.par_iter()`).
 
-The numbers include smaller corrections that the comparison led to: a method with the name of a field (`tester.line_number(false)`), `use { … }` without a path before the braces, and calls in macro arguments whose receiver or path plain names spell out (`assert_eq!(store.count(), 1)`). About two thirds of the pairs without an edge in Myceliums call a method on what comes out of a `Result` or an `Option` (`let store = Store::open(path)?;`).
+The numbers include smaller corrections that the comparison led to: a method with the name of a field (`tester.line_number(false)`), `use { … }` without a path before the braces, and calls in macro arguments whose receiver or path plain names spell out (`assert_eq!(store.count(), 1)`). About half of what is missing in zellij and in Myceliums is called on the parameter of a closure (`stores.iter().map(|store| store.load())`).
 
 ## Language families
 
@@ -428,7 +442,7 @@ No type inference: a receiver's type is known only when a declaration in view sa
 | Python | call forms; `import`/`from … import` (absolute, relative, `*`, re-exports); parameter annotations, assignments, module-level annotated values, `self.x = …` fields, `cls` in classmethods; return annotations; base classes | untyped parameters (most real code: method calls fall back to the name); bases that are parameters or call results (members fall back to the name); return types without annotations; `super()` beyond the first base; decorators that replace functions; `__getattr__`, monkeypatching |
 | TypeScript / JavaScript | call forms, `new`, `super(...)`; named, default and namespace imports, `require`, `export … from` re-exports; parameter, variable and field annotations, constructor parameter properties, `this.x = …`; declared return types; `extends`/`implements`; interface and abstract methods | inferred types (`const x = f()` where `f` declares no return type); types of destructured values; class fields holding arrow functions are not methods (no symbol, no caller); calls inside top-level arrow functions passed as arguments (`describe`/`it` callbacks) have no named caller: their file is it ([uses without a call](#uses-without-a-call-220)) |
 | Go | call forms; import paths to package directories, aliases, dot imports; receivers, parameters, `:=`/`var` declarations, composite literals, struct fields; result types; embedding; interface method sets | interface dispatch links the interface method, not implementations; type parameters; variables holding closures; build tags (a type declared in two variant files: calls inside each file stay in it, a call from elsewhere links one variant) |
-| Rust | call forms, paths (`Type::f`, `a::b::f`, `Self::f`); `use` paths, `mod`, `extern crate`, other crates of the repository; parameters, `let` bindings, statics and consts, struct fields; return types (`-> Self`); pointers and guards (`Arc<T>`, `Box<T>`); trait objects, `impl Trait` and type parameters by their traits; `impl Trait for Type` (trait default methods; its methods override the trait's, so dispatch reaches them); calls written in macro arguments (bare calls, and those whose receiver or path is spelled out in names: `store.count()`) | items inside of a macro call (`cfg_rt! { mod task; }`), which are not in the index; what comes out of a `Result`, an `Option` or a lock (`open()?.count()`); the values of loops, closures and patterns; type arguments (`Server<Disk>`); methods reached through a `Deref` of the project's own; other calls inside macros; trait impls for library types |
+| Rust | call forms, paths (`Type::f`, `a::b::f`, `Self::f`); `use` paths, `mod`, `extern crate`, other crates of the repository; parameters, `let` bindings, statics and consts, struct fields; return types (`-> Self`); pointers and guards (`Arc<T>`, `Box<T>`); what comes out of a `Result`, an `Option`, a lock, a list, a map or a tuple, by `?`, `unwrap()`, a loop or a pattern; trait objects, `impl Trait` and type parameters by their traits; `impl Trait for Type` (trait default methods; its methods override the trait's, so dispatch reaches them); calls written in macro arguments (bare calls, and those whose receiver or path is spelled out in names: `store.count()`) | items inside of a macro call (`cfg_rt! { mod task; }`), which are not in the index; the parameters of closures, and what a closure makes of a value; type arguments (`Server<Disk>`) and associated types (`Self::Item`); methods reached through a `Deref` of the project's own; other calls inside macros; trait impls for library types |
 | Java | call forms, `new`, `super(...)`; class, static and wildcard imports, same-package classes; parameters, locals, `var`, fields, record components; return types; `extends`/`implements`; implicit `this`, `Outer.this`; annotation elements; overloads by argument count, varargs included; methods apart from variables and fields of the same name | overloads with the same count (needs argument types); generics (type arguments, type-parameter bounds); types of lambda parameters; members inherited from library classes; static wildcard imports |
 | other languages | caller by position, language family, scope preference (file, imports, directory, family) | call forms, receivers and bindings: a call on an object may link to any function or method of that name; their accuracy is not measured |
 
