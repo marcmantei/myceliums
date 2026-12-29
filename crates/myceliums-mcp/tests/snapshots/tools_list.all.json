@@ -587,12 +587,16 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Which functions and methods are never called? Candidates with no incoming CALLS edge, optionally under path. Entry points and callbacks look unused too: skip them with exclude_patterns.",
+    "description": "Which functions does nothing use? Surest first: mentions 0 = the name occurs nowhere else in the project. A framework may still call one.",
     "inputSchema": {
       "properties": {
         "exclude_patterns": {
-          "description": "Comma-separated name substrings to skip (known entry points)",
+          "description": "Comma-separated name parts to skip",
           "type": "string"
+        },
+        "include_tests": {
+          "description": "Also list test code",
+          "type": "boolean"
         },
         "limit": {
           "description": "Page size (default 20)",
@@ -618,6 +622,13 @@
       "$defs": {
         "DeadCodeItem": {
           "properties": {
+            "decorators": {
+              "description": "Decorators or attributes, which may hand it on to its caller.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "end_line": {
               "format": "uint32",
               "minimum": 0,
@@ -628,6 +639,15 @@
             },
             "kind": {
               "type": "string"
+            },
+            "mentions": {
+              "description": "How often the name occurs elsewhere in the project's files; absent if\nthey cannot be read.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "name": {
               "type": "string"
@@ -670,10 +690,17 @@
           ]
         },
         "symbols": {
+          "description": "The surest first: functions whose name occurs nowhere else, then such methods.",
           "items": {
             "$ref": "#/$defs/DeadCodeItem"
           },
           "type": "array"
+        },
+        "tests_left_out": {
+          "description": "Functions in test code that nothing calls; include_tests lists them.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "total_count": {
           "format": "uint32",
@@ -684,7 +711,8 @@
       "required": [
         "index_status",
         "symbols",
-        "total_count"
+        "total_count",
+        "tests_left_out"
       ],
       "title": "DeadCodeOutput",
       "type": "object"

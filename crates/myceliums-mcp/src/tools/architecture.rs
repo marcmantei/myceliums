@@ -1,12 +1,13 @@
 //! Structural metrics and architecture views: centrality, cycles, coupling, hotspots, lint, drift, ownership.
 
 use super::prelude::*;
+use myceliums_core::unused;
 
 #[tool_router(router = architecture_router, vis = "pub(crate)")]
 impl MyceliumsMcp {
     #[tool(
         name = "find_dead_code",
-        description = "Which functions and methods are never called? Candidates with no incoming CALLS edge, optionally under path. Entry points and callbacks look unused too: skip them with exclude_patterns.",
+        description = "Which functions does nothing use? Surest first: mentions 0 = the name occurs nowhere else in the project. A framework may still call one.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -865,76 +866,41 @@ impl MyceliumsMcp {
         params: &FindDeadCodeParams,
     ) -> Result<Json<DeadCodeOutput>, ToolError> {
         let graph = self.graph_for(params.repo_id.as_deref()).await?;
-        let repo_id = graph.repo_id().to_string();
-        let symbols = graph.symbols().await?;
-
-        let relationships = graph.relationships().await?;
+        let index_status = self.index_status(&graph).await?;
+        let root = repo_info(graph.repo_id())?.path;
         let path = match params.path.as_deref() {
-            Some(raw) => {
-                let files = graph.files().await?;
-                let root = repo_info(&repo_id)?.path;
-                path_scope(raw, &root, &files)?
-            }
+            Some(raw) => path_scope(raw, &root, &graph.files().await?)?,
             None => PathScope::All,
         };
-
-        // Pre-build set of UIDs that are called or used without a call (#220)
-        // — O(R) instead of O(S*R)
-        let mut called_uids: std::collections::HashSet<&str> = relationships
-            .iter()
-            .filter(|r| myceliums_core::navigation::FLOW.contains(&r.kind))
-            .map(|r| r.target_uid.as_str())
-            .collect();
-        // An implementation of a called interface or base method is called
-        // through dispatch (#190).
-        let dispatch = myceliums_core::dispatch::DispatchIndex::new(&relationships);
-        let dispatched: Vec<&str> = called_uids
-            .iter()
-            .flat_map(|uid| dispatch.implementations(uid).iter().map(|o| o.other))
-            .collect();
-        called_uids.extend(dispatched);
-
-        let dead_code: Vec<DeadCodeItem> = symbols
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    myceliums_storage::SymbolKind::Function | myceliums_storage::SymbolKind::Method
-                )
+        let symbols = graph.symbols().await?;
+        let relationships = graph.relationships().await?;
+        let params = params.clone();
+        // Reads the project's files: not on the threads that answer other calls.
+        tokio::task::spawn_blocking(move || {
+            let excluded: Vec<&str> = params
+                .exclude_patterns
+                .iter()
+                .flat_map(|patterns| patterns.split(',').map(str::trim))
+                .collect();
+            let mut unused = unused::without_use(&symbols, &relationships);
+            unused.retain(|s| {
+                path.contains(&s.file_path) && !excluded.iter().any(|part| s.name.contains(part))
+            });
+            let with_tests = unused.len();
+            unused.retain(|s| params.include_tests.unwrap_or_default() || !s.is_test());
+            let total = unused.len();
+            let ranked = unused::surest_first(unused, &symbols, root.as_ref());
+            let page = Page::new(params.limit, params.offset, Budget::LIST).take(ranked);
+            Json(DeadCodeOutput {
+                index_status,
+                symbols: page.items.into_iter().map(DeadCodeItem::from).collect(),
+                total_count: total as u32,
+                tests_left_out: (with_tests - total) as u32,
+                notice: page.notice,
             })
-            .filter(|s| !called_uids.contains(s.uid.as_str()))
-            .filter(|s| path.contains(&s.file_path))
-            .filter(|s| {
-                // Filter by exclude_patterns if provided
-                if let Some(ref patterns) = params.exclude_patterns {
-                    let exclude = patterns.split(',').collect::<Vec<_>>();
-                    !exclude
-                        .iter()
-                        .any(|pattern| s.name.contains(pattern.trim()))
-                } else {
-                    true
-                }
-            })
-            .map(|s| DeadCodeItem {
-                name: s.name.clone(),
-                qualified_name: s.qualified_name.clone(),
-                kind: s.kind.to_string(),
-                file_path: s.file_path.clone(),
-                start_line: s.start_line,
-                end_line: s.end_line,
-                signature: s.signature.clone(),
-            })
-            .collect();
-
-        let total = dead_code.len() as u32;
-        let page = Page::new(params.limit, params.offset, Budget::LIST).take(dead_code);
-
-        Ok(Json(DeadCodeOutput {
-            index_status: self.index_status(&graph).await?,
-            symbols: page.items,
-            total_count: total,
-            notice: page.notice,
-        }))
+        })
+        .await
+        .map_err(|e| ToolError::internal("the search for unused functions failed", e))
     }
 
     /// Drift between two recorded states of `repo_id`'s graph (see
