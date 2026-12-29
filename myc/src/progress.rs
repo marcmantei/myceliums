@@ -1,5 +1,6 @@
 //! Progress reporting for `myc analyze` on stderr.
 
+use myceliums_core::progress::EmbeddingProgress;
 use std::time::{Duration, Instant};
 
 /// Progress bar reporter using `indicatif`. Draws on stderr so stdout
@@ -121,30 +122,32 @@ impl myceliums_core::progress::ProgressReporter for IndicatifReporter {
                 self.set_bar(bar);
             }
             AnalysisPhase::ReplacingIndex => self.finish(),
-            AnalysisPhase::GeneratingEmbeddings { current, total } => {
+            AnalysisPhase::GeneratingEmbeddings(embedded) => {
+                let (done, total) = (embedded.done as u64, embedded.total as u64);
                 let mut guard = self.bar.lock().unwrap();
                 if let Some(ref bar) = *guard {
-                    if bar.length() == Some(total as u64) {
-                        bar.set_position(current as u64);
+                    if bar.length() == Some(total) {
+                        bar.set_position(done);
+                        bar.set_message(bar_message(embedded));
                         return;
                     }
                 }
                 if let Some(old) = guard.take() {
                     old.finish_and_clear();
                 }
-                let bar = ProgressBar::new(total as u64)
+                let bar = ProgressBar::new(total)
                     .with_style(
                         ProgressStyle::with_template(
-                            "{spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} embeddings ({eta}) {msg}",
+                            "{spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} embeddings, {msg}",
                         )
                         .unwrap()
                         .progress_chars("=>-")
                         .tick_chars("\u{25d0}\u{25d3}\u{25d1}\u{25d2}\u{2714}"),
                     )
-                    .with_message("Generating embeddings (a first index takes the longest)...");
+                    .with_message(bar_message(embedded));
                 bar.set_draw_target(ProgressDrawTarget::stderr());
                 bar.enable_steady_tick(std::time::Duration::from_millis(120));
-                bar.set_position(current as u64);
+                bar.set_position(done);
                 *guard = Some(bar);
             }
             AnalysisPhase::Complete { symbols, files } => {
@@ -158,6 +161,15 @@ impl myceliums_core::progress::ProgressReporter for IndicatifReporter {
     }
 }
 
+/// What the bar of the embedding says next to the count.
+fn bar_message(embedded: EmbeddingProgress) -> String {
+    match embedded.time_left {
+        Some(left) => time_left(left),
+        None if embedded.done < embedded.total => "a first index takes the longest".to_string(),
+        None => "adding them to the index".to_string(),
+    }
+}
+
 /// Time between two lines of a [`PlainReporter`] about the embedding.
 const PLAIN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -165,8 +177,8 @@ const PLAIN_INTERVAL: Duration = Duration::from_secs(60);
 /// run that takes long there shows it (#172), and how far the embedding is.
 #[derive(Default)]
 pub(crate) struct PlainReporter {
-    /// When the embedding began, and when it was last heard of.
-    embedding: std::sync::Mutex<Option<(Instant, Instant)>>,
+    /// When the embedding was last heard of.
+    embedding: std::sync::Mutex<Option<Instant>>,
 }
 
 impl myceliums_core::progress::ProgressReporter for PlainReporter {
@@ -175,13 +187,13 @@ impl myceliums_core::progress::ProgressReporter for PlainReporter {
         match phase {
             AnalysisPhase::DetectingCommunities => eprintln!("Detecting communities..."),
             AnalysisPhase::TracingProcesses => eprintln!("Tracing processes..."),
-            AnalysisPhase::GeneratingEmbeddings { current, total } => {
+            AnalysisPhase::GeneratingEmbeddings(embedded) => {
                 let now = Instant::now();
                 let mut embedding = self.embedding.lock().unwrap();
-                let (began, last) = embedding.get_or_insert((now, now));
-                if now - *last >= PLAIN_INTERVAL && current < total {
+                let last = embedding.get_or_insert(now);
+                if now - *last >= PLAIN_INTERVAL && embedded.done < embedded.total {
                     *last = now;
-                    eprintln!("{}", embedding_line(current, total, now - *began));
+                    eprintln!("{}", embedding_line(embedded));
                 }
             }
             _ => {}
@@ -190,13 +202,17 @@ impl myceliums_core::progress::ProgressReporter for PlainReporter {
 }
 
 /// `Embedded 1200 of 5600 symbols, about 12 min left`.
-fn embedding_line(current: usize, total: usize, elapsed: Duration) -> String {
-    let mut line = format!("Embedded {current} of {total} symbols");
-    if current > 0 {
-        let left = elapsed.as_secs_f64() * (total - current) as f64 / current as f64;
-        line += &format!(", about {:.0} min left", (left / 60.0).ceil());
+fn embedding_line(embedded: EmbeddingProgress) -> String {
+    let mut line = format!("Embedded {} of {} symbols", embedded.done, embedded.total);
+    if let Some(left) = embedded.time_left {
+        line += &format!(", {}", time_left(left));
     }
     line
+}
+
+/// `about 12 min left`, begun minutes counted.
+fn time_left(left: Duration) -> String {
+    format!("about {:.0} min left", (left.as_secs_f64() / 60.0).ceil())
 }
 
 #[cfg(test)]
@@ -205,14 +221,17 @@ mod tests {
 
     #[test]
     fn a_log_says_how_far_the_embedding_is() {
-        let minutes = |n: u64| Duration::from_secs(60 * n);
+        let mut embedded = EmbeddingProgress {
+            done: 0,
+            total: 5000,
+            time_left: None,
+        };
+        assert_eq!(embedding_line(embedded), "Embedded 0 of 5000 symbols");
+        embedded.done = 1000;
+        embedded.time_left = Some(Duration::from_secs(11 * 60 + 5));
         assert_eq!(
-            embedding_line(1000, 5000, minutes(3)),
+            embedding_line(embedded),
             "Embedded 1000 of 5000 symbols, about 12 min left"
-        );
-        assert_eq!(
-            embedding_line(0, 5000, minutes(3)),
-            "Embedded 0 of 5000 symbols"
         );
     }
 }

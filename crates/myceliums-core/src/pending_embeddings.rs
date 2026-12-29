@@ -23,6 +23,7 @@
 use crate::embedding_stats::EmbeddingStats;
 use crate::embeddings::{embedding_stopped, get_embedder_for, EmbedOptions, IndexEmbeddingMeta};
 use crate::error::{MyceliumError, Result};
+use crate::progress::EmbeddingProgress;
 use myceliums_storage::{ChunkVector, CodeSymbol, Store};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -34,8 +35,8 @@ pub const PENDING_SLICE_SYMBOLS: usize = 256;
 /// Symbols that are put in order of their length before they are sliced. A
 /// model batch is padded to its longest text, so symbols of about one length
 /// in a slice save work: 15 % of the tokens on a repository of 36,000 symbols
-/// (#243). Not all symbols at once, because the time left is estimated from
-/// how long the ones before took.
+/// (#243). Not all symbols at once: the search by meaning covers what is
+/// embedded so far, and that should not be the longest symbols alone.
 const SORTED_SYMBOLS: usize = 16 * PENDING_SLICE_SYMBOLS;
 
 /// Staged vectors are written once this many symbols are embedded...
@@ -45,8 +46,37 @@ pub const PERSIST_SYMBOLS: usize = 1024;
 /// loses at most.
 pub const PERSIST_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Called with `(done, total)` pending symbols as [`embed_pending`] proceeds.
-pub type PendingProgress<'a> = &'a (dyn Fn(usize, usize) + Send + Sync);
+/// Called with the pending symbols embedded so far as [`embed_pending`]
+/// proceeds.
+pub type PendingProgress<'a> = &'a (dyn Fn(EmbeddingProgress) + Send + Sync);
+
+/// The texts of the pending symbols, in the order they are embedded. The time
+/// left is estimated from their bytes and not from their number: a model reads
+/// a long text for a hundred times as long as a short one, and the long ones
+/// come first ([`SORTED_SYMBOLS`]).
+struct Workload {
+    /// The bytes before each symbol; the last entry counts all of them.
+    bytes_before: Vec<usize>,
+}
+
+impl Workload {
+    fn of(bytes: impl Iterator<Item = usize>) -> Self {
+        let mut bytes_before = vec![0];
+        bytes_before.extend(bytes.scan(0, |sum, bytes| {
+            *sum += bytes;
+            Some(*sum)
+        }));
+        Self { bytes_before }
+    }
+
+    /// How long the symbols after the first `done` take if these took
+    /// `elapsed`; nothing before there is a pace, or when none is left.
+    fn time_left(&self, done: usize, elapsed: Duration) -> Option<Duration> {
+        let total = *self.bytes_before.last()?;
+        let read = *self.bytes_before.get(done)?;
+        (0 < read && read < total).then(|| elapsed.mul_f64((total - read) as f64 / read as f64))
+    }
+}
 
 /// What a run of [`embed_pending`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,12 +173,16 @@ pub async fn embed_pending(
     let uids: Vec<String> = pending.iter().map(|s| s.uid.clone()).collect();
     store.delete_chunk_vectors_of(&uids).await?;
     store.ensure_chunks_table().await?;
-    let report = |done: usize| {
+    let report = |done: usize, time_left: Option<Duration>| {
         if let Some(progress) = progress {
-            progress(done, pending.len());
+            progress(EmbeddingProgress {
+                done,
+                total: pending.len(),
+                time_left,
+            });
         }
     };
-    report(0);
+    report(0, None);
     let embedder = match get_embedder_for(meta.clone()).await {
         Ok(embedder) => embedder,
         Err(e) if e.is_cancelled() || stopped() => {
@@ -160,6 +194,10 @@ pub async fn embed_pending(
             return Err(e);
         }
     };
+    let workload = Workload::of(pending.iter().map(|s| embedder.text_bytes(s)));
+    // Without the time the model took to download and to load.
+    let began = Instant::now();
+    let report = |done| report(done, workload.time_left(done, began.elapsed()));
     let mut staged: Vec<ChunkVector> = Vec::new();
     let mut staged_symbols = 0;
     let mut last_write = Instant::now();
@@ -432,7 +470,8 @@ pub(crate) mod tests {
         );
 
         let seen = std::sync::Mutex::new(Vec::new());
-        let progress = |done: usize, total: usize| seen.lock().unwrap().push((done, total));
+        let progress =
+            |p: EmbeddingProgress| seen.lock().unwrap().push((p.done, p.total, p.time_left));
         let outcome = embed_pending(&store, EmbedOptions::default(), Some(&progress), &|| false)
             .await
             .unwrap();
@@ -445,11 +484,24 @@ pub(crate) mod tests {
         let stats = EmbeddingStats::load(&store).await.unwrap().unwrap();
         assert!(!stats.is_partial(), "{stats:?}");
         let seen = seen.into_inner().unwrap();
-        assert_eq!(seen.first(), Some(&(0, result.symbols_total)));
+        assert_eq!(seen.first(), Some(&(0, result.symbols_total, None)));
         assert_eq!(
             seen.last(),
-            Some(&(result.symbols_total, result.symbols_total))
+            Some(&(result.symbols_total, result.symbols_total, None))
         );
+    }
+
+    /// The longest texts come first: by their number, the first ten of a
+    /// hundred symbols would announce nine times as long for the rest.
+    #[test]
+    fn the_time_left_goes_by_the_text_and_not_by_the_number_of_symbols() {
+        let lengths = std::iter::repeat_n(9_000, 10).chain(std::iter::repeat_n(100, 90));
+        let workload = Workload::of(lengths);
+        let left = |done, seconds| workload.time_left(done, Duration::from_secs(seconds));
+        assert_eq!(left(0, 5), None, "no pace yet");
+        assert_eq!(left(5, 50), Some(Duration::from_secs(60)));
+        assert_eq!(left(10, 100), Some(Duration::from_secs(10)));
+        assert_eq!(left(100, 110), None, "nothing is left");
     }
 
     #[tokio::test]
@@ -465,7 +517,7 @@ pub(crate) mod tests {
 
         // Stopped after the first slice, as a server shutting down would be.
         let done = AtomicUsize::new(0);
-        let progress = |d: usize, _: usize| done.store(d, Ordering::SeqCst);
+        let progress = |p: EmbeddingProgress| done.store(p.done, Ordering::SeqCst);
         let stop = || done.load(Ordering::SeqCst) >= PENDING_SLICE_SYMBOLS;
         let first = embed_pending(&store, EmbedOptions::default(), Some(&progress), &stop)
             .await
@@ -701,7 +753,7 @@ pub(crate) mod tests {
         let before = IndexFingerprint::read(&db);
 
         let done = AtomicUsize::new(0);
-        let progress = |d: usize, _: usize| done.store(d, Ordering::SeqCst);
+        let progress = |p: EmbeddingProgress| done.store(p.done, Ordering::SeqCst);
         let stop = || done.load(Ordering::SeqCst) >= PENDING_SLICE_SYMBOLS;
         embed_pending(&store, EmbedOptions::default(), Some(&progress), &stop)
             .await

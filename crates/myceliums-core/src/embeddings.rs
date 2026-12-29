@@ -1851,6 +1851,19 @@ impl Embedder {
             .unwrap_or(8192)
     }
 
+    /// About how many bytes of text the model reads for `symbol`: the header,
+    /// and as much of the content as its windows take. What the time to embed
+    /// it is estimated from.
+    pub(crate) fn text_bytes(&self, symbol: &CodeSymbol) -> usize {
+        let budget = match self.meta.chunking {
+            Some(chunking) => {
+                content_byte_budget(chunking.window_tokens as usize) * chunking.max_chunks as usize
+            }
+            None => content_byte_budget(self.max_input_tokens()),
+        };
+        HEADER_TOKEN_RESERVE * BYTES_PER_TOKEN + symbol.content.len().min(budget)
+    }
+
     /// Build a searchable text from a [`CodeSymbol`].
     pub fn symbol_text(sym: &CodeSymbol) -> String {
         build_embedding_text(sym)

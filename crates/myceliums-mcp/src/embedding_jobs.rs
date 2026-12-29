@@ -23,7 +23,7 @@
 //! whoever waited for it ([`wait_until_stopped`]) can claim the repository.
 
 use crate::analysis::RunningGuard;
-use myceliums_core::{EmbedOptions, GraphService, PendingOutcome};
+use myceliums_core::{EmbedOptions, EmbeddingProgress, GraphService, PendingOutcome};
 use myceliums_storage::Store;
 use std::collections::HashMap;
 use std::future::Future;
@@ -51,6 +51,8 @@ pub(crate) struct Job {
     pub done: usize,
     /// Symbols the job started with.
     pub total: usize,
+    /// How long the rest takes, as of the last report.
+    time_left: Option<Duration>,
     started: Instant,
     finished: Option<Duration>,
     /// What the embedding server answered to a text it does not take.
@@ -61,16 +63,6 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    /// Time left, extrapolated from the rate so far (once there is one).
-    fn eta(&self) -> Option<Duration> {
-        if self.done == 0 || self.done >= self.total {
-            return None;
-        }
-        let elapsed = self.started.elapsed().as_secs_f64();
-        let left = elapsed * (self.total - self.done) as f64 / self.done as f64;
-        Some(Duration::from_secs_f64(left))
-    }
-
     /// One line on the job, for the Index line and `server_stats`.
     pub(crate) fn line(&self) -> String {
         match &self.state {
@@ -94,12 +86,12 @@ impl Job {
                         }
                     })
                     .unwrap_or_default();
-                let eta = self
-                    .eta()
+                let left = self
+                    .time_left
                     .map(|left| format!(", about {} left", minutes(left)))
                     .unwrap_or_default();
                 format!(
-                    "Embeddings: building in the background with {}, {}/{} symbols{eta}{download}; \
+                    "Embeddings: building in the background with {}, {}/{} symbols{left}{download}; \
                      semantic and hybrid search cover the symbols embedded so far.",
                     self.model, self.done, self.total
                 )
@@ -260,10 +252,11 @@ pub(crate) fn start(job: PendingJob) {
         let store = Store::open_existing(&db_path, &repo_id)
             .await
             .map_err(|e| format!("cannot open the index: {e}"))?;
-        let progress = |done: usize, total: usize| {
+        let progress = |embedded: EmbeddingProgress| {
             update(&repo_id, |job| {
-                job.done = done;
-                job.total = total;
+                job.done = embedded.done;
+                job.total = embedded.total;
+                job.time_left = embedded.time_left;
             })
         };
         myceliums_core::embed_pending(&store, options, Some(&progress), &|| {
@@ -287,6 +280,7 @@ fn start_with(
             model: job.model.clone(),
             done: 0,
             total: job.pending,
+            time_left: None,
             started: Instant::now(),
             finished: None,
             refusal: None,
@@ -375,7 +369,8 @@ mod tests {
             model: "jina-embeddings-v2-base-code".to_string(),
             done,
             total,
-            started: Instant::now() - Duration::from_secs(120),
+            time_left: None,
+            started: Instant::now(),
             finished: Some(Duration::from_secs(300)),
             refusal: None,
             state,
@@ -385,9 +380,13 @@ mod tests {
 
     #[test]
     fn the_status_line_says_how_far_the_job_is() {
-        let running = job(100, 400, JobState::Running).line();
-        assert!(running.contains("100/400 symbols"), "{running}");
-        assert!(running.contains("about 6 min left"), "{running}");
+        let mut running = job(100, 400, JobState::Running);
+        running.time_left = Some(Duration::from_secs(370));
+        let running = running.line();
+        assert!(
+            running.contains("100/400 symbols, about 6 min left;"),
+            "{running}"
+        );
         assert!(
             running.contains("jina-embeddings-v2-base-code"),
             "{running}"
