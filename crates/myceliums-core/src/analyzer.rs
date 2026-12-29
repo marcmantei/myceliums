@@ -260,10 +260,7 @@ impl Analyzer {
         resolver: &mut CallResolver,
         files: &[(PathBuf, SourceLanguage)],
     ) -> Vec<String> {
-        let has_js = files.iter().any(|(path, _)| {
-            crate::resolver::language_family(&path.to_string_lossy()) == Some("js")
-        });
-        if !has_js {
+        if !has_family(files, "js") {
             return Vec::new();
         }
         let project = crate::resolver::JsProject::load(&self.repo_path);
@@ -283,6 +280,22 @@ impl Analyzer {
         let extra = project.extra_config_files().to_vec();
         resolver.set_js_project(project);
         extra
+    }
+
+    /// When the analysis has Rust files: give the resolver the crates that
+    /// the repository's `Cargo.toml` files declare, so that a call into
+    /// another crate of the workspace gets its edge (#262).
+    fn register_rust_crates(
+        &self,
+        resolver: &mut CallResolver,
+        files: &[(PathBuf, SourceLanguage)],
+    ) {
+        if !has_family(files, "rs") {
+            return;
+        }
+        let crates = crate::resolver::RustCrates::load(&self.repo_path);
+        info!("Rust: {} packages", crates.count());
+        resolver.set_rust_crates(crates);
     }
 
     /// Records the `extends` bases the resolver read under names that are
@@ -906,6 +919,7 @@ impl Analyzer {
         self.check_cancelled()?;
         let resolution_configs = self.register_js_project(&mut resolver, &source_files);
         self.record_resolution_configs(&resolution_configs).await;
+        self.register_rust_crates(&mut resolver, &source_files);
         let file_discovery_ms = file_discovery_timer.elapsed_ms();
         info!(
             "Discovered {} source files ({:.2}ms)",
@@ -1837,6 +1851,7 @@ impl Analyzer {
             .collect();
 
         self.register_js_project(&mut resolver, &source_files);
+        self.register_rust_crates(&mut resolver, &source_files);
         // Changed config files whose names link to symbols (#179).
         let changed_resources: Vec<(PathBuf, String, crate::name_refs::ResourceKind)> =
             changed_paths
@@ -2812,6 +2827,13 @@ impl Analyzer {
 
         Ok(enriched_count)
     }
+}
+
+/// Whether one of `files` is of the language family `family`.
+fn has_family(files: &[(PathBuf, SourceLanguage)], family: &str) -> bool {
+    files
+        .iter()
+        .any(|(path, _)| crate::language_family(&path.to_string_lossy()) == Some(family))
 }
 
 /// The cap on the per-file tree-sitter budget configured by

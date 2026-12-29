@@ -681,6 +681,7 @@ impl SourceParser {
                                     local_name: local,
                                     source_module: module.clone(),
                                     original_name: Some(original),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -691,6 +692,7 @@ impl SourceParser {
                                     local_name: self.node_text(name, source).to_string(),
                                     source_module: module.clone(),
                                     original_name: Some("*".to_string()),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -702,6 +704,7 @@ impl SourceParser {
                         local_name: "*".to_string(),
                         source_module: module,
                         original_name: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -727,6 +730,7 @@ impl SourceParser {
                                     local_name: self.node_text(clause_child, source).to_string(),
                                     source_module: module.clone(),
                                     original_name: None,
+                                    ..Default::default()
                                 });
                             }
                             // `import * as ns from "./m"`: the original name
@@ -739,6 +743,7 @@ impl SourceParser {
                                         local_name: self.node_text(name, source).to_string(),
                                         source_module: module.clone(),
                                         original_name: Some("*".to_string()),
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -757,6 +762,7 @@ impl SourceParser {
                                                 local_name: local,
                                                 source_module: module.clone(),
                                                 original_name: Some(original),
+                                                ..Default::default()
                                             });
                                         }
                                     }
@@ -800,6 +806,7 @@ impl SourceParser {
                                                         .to_string(),
                                                     source_module: module,
                                                     original_name: None,
+                                                    ..Default::default()
                                                 });
                                             }
                                         }

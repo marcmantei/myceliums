@@ -248,6 +248,7 @@ impl SourceParser {
                             local_name: alias.unwrap_or_else(|| local.clone()),
                             source_module: module,
                             original_name: None,
+                            ..Default::default()
                         });
                     }
                 }

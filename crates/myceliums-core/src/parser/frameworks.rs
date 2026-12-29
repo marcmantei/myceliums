@@ -437,6 +437,7 @@ fn is_handler(node: Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ExpressionStep;
     use super::*;
 
     /// The routes and events of `source`, each with its line and what runs
@@ -459,9 +460,8 @@ mod tests {
                 }
                 How::Route | How::Event => {
                     let class = match name.chain.as_deref() {
-                        Some([super::super::ExpressionStep::Ident(class), ..]) => {
-                            format!("{class}.")
-                        }
+                        Some([ExpressionStep::Ident(class), ..]) => format!("{class}."),
+                        Some([ExpressionStep::Path(names), ..]) => names.join("::") + "::",
                         _ => String::new(),
                     };
                     let to = format!("{} -> {class}{}", name.caller_name, name.callee_name);
@@ -713,7 +713,7 @@ fn config(cfg: &mut ServiceConfig) {
                 "5: GET /users/:id -> find_user",
                 "8: GET /api/ping -> ping",
                 "9: PUT /me -> update_me",
-                "10: GET /tags -> app.index",
+                "10: GET /tags -> app::tags::controllers::index",
                 "11: DELETE /users/{id} -> ban",
             ]
         );

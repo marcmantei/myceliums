@@ -146,6 +146,7 @@ fn parse_markdown(source: &str) -> ParseResult {
                 local_name: link_text,
                 source_module: target,
                 original_name: None,
+                ..Default::default()
             });
         }
     }
@@ -278,6 +279,7 @@ fn parse_asciidoc(source: &str) -> ParseResult {
                     .unwrap_or_default(),
                 source_module: target.to_string(),
                 original_name: None,
+                ..Default::default()
             });
         }
     }

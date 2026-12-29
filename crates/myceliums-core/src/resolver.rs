@@ -37,11 +37,14 @@
 
 mod class_members;
 mod compiled;
+mod config_files;
 mod imports;
 mod js_project;
 mod library_methods;
 mod name_uses;
 mod overrides;
+mod rust_crates;
+mod rust_modules;
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -60,9 +63,10 @@ use crate::parser::{
 };
 use crate::scip::ScipNames;
 use imports::Bound;
-pub(crate) use js_project::is_config_file as is_resolution_config_name;
 pub use js_project::JsProject;
 use library_methods::is_library_method;
+pub use rust_crates::RustCrates;
+use rust_modules::Namespace;
 use types::Ty;
 
 /// How the resolver picked the target of a CALLS edge.
@@ -482,6 +486,8 @@ struct Def {
     is_prototype: bool,
     /// Part of the project's tests.
     is_test: bool,
+    /// What only Rust says of it.
+    rust: rust_modules::RustItem,
 }
 
 impl Def {
@@ -525,6 +531,12 @@ impl Def {
     }
 }
 
+/// Whether the resolver reads files of this name to find out what an import
+/// means (#169, #262). Editing one can change every call edge.
+pub(crate) fn is_resolution_config_name(name: &str) -> bool {
+    js_project::is_config_file(name) || rust_crates::is_manifest(name)
+}
+
 /// A base type as written, and where it is resolved: at the definition
 /// itself (`None`), or at a `file:line` elsewhere (a Rust `impl Trait for
 /// Type`, whose trait is in scope there).
@@ -547,9 +559,20 @@ struct FileContext {
     aliases: Vec<(String, String)>,
     /// Parameters, locals and fields with their types or initialisers.
     bindings: Vec<TypeBinding>,
+    /// Name → its bindings, in the order they begin.
+    bindings_by_name: HashMap<String, Vec<usize>>,
+    /// Rust: the type parameters by name, in the lines of their items.
+    type_parameters: HashMap<String, Vec<TypeBinding>>,
     /// Return and base types of the file's definitions, where the symbol
     /// metadata does not carry them.
     declared: Vec<DeclaredTypes>,
+}
+
+impl FileContext {
+    /// Which of the bindings are called `name`, in the order they begin.
+    fn bindings_of(&self, name: &str) -> &[usize] {
+        self.bindings_by_name.get(name).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Where a call is made (or a declaration is evaluated).
@@ -577,6 +600,9 @@ pub struct CallResolver {
     index: imports::PathIndex,
     /// Workspace packages and tsconfig path aliases (#169).
     js: JsProject,
+    /// The crates of the repository (#262), and the modules they consist of.
+    rust_crates: RustCrates,
+    rust: rust_modules::RustModules,
     /// What a compiler says the names refer to (#219).
     scip: ScipNames,
     prepared: bool,
@@ -584,6 +610,8 @@ pub struct CallResolver {
     /// Which class has which methods.
     members: class_members::ClassMembers,
     base_memo: types::BaseMemo,
+    /// File → the lines where the innermost function changes, and to which.
+    function_lines: HashMap<String, Vec<(u32, Option<DefId>)>>,
     stats: CallResolutionStats,
     /// (method, overridden method, ambiguous) triples, once computed for this
     /// preparation (#190).
@@ -622,6 +650,10 @@ impl CallResolver {
         let traits = overrides::MethodTraits::of(symbol, &metadata.decorators, arity);
         let is_signature = metadata.decorators.iter().any(|d| d.ends_with("overload"));
         let is_c = family == "c";
+        let rust = match family.as_str() {
+            "rs" => rust_modules::RustItem::of(symbol, &metadata),
+            _ => Default::default(),
+        };
         self.defs.push(Def {
             uid: symbol.uid.clone(),
             name: symbol.name.clone(),
@@ -653,6 +685,7 @@ impl CallResolver {
             },
             is_prototype: is_c && symbol.content.trim_end().ends_with(';'),
             is_test: metadata.test,
+            rust,
         });
         self.by_name
             .entry(symbol.name.clone())
@@ -681,7 +714,22 @@ impl CallResolver {
         let context = self.files.entry(path.to_string()).or_default();
         context.imports.extend(imports.iter().cloned());
         context.aliases.extend(aliases.iter().cloned());
-        context.bindings.extend(bindings.iter().cloned());
+        for binding in bindings {
+            match &binding.value {
+                crate::parser::BindingValue::TypeParameter(_) => {
+                    let named = context.type_parameters.entry(binding.name.clone());
+                    named.or_default().push(binding.clone());
+                }
+                _ => {
+                    let named = context.bindings_by_name.entry(binding.name.clone());
+                    named.or_default().push(context.bindings.len());
+                    context.bindings.push(binding.clone());
+                }
+            }
+        }
+        for named in context.bindings_by_name.values_mut() {
+            named.sort_unstable_by_key(|&index| (context.bindings[index].scope.0, index));
+        }
         context.declared.extend(declared.iter().cloned());
         self.prepared = false;
     }
@@ -691,6 +739,12 @@ impl CallResolver {
     /// it a bare specifier is always a library.
     pub fn set_js_project(&mut self, project: JsProject) {
         self.js = project;
+    }
+
+    /// Pass 1: the crates of the repository (see [`RustCrates`]). Without them
+    /// the name of a crate is always a library's.
+    pub fn set_rust_crates(&mut self, crates: RustCrates) {
+        self.rust_crates = crates;
     }
 
     /// Before pass 1: what a compiler says the names in the project refer to
@@ -727,7 +781,11 @@ impl CallResolver {
             }
         }
         self.leave_out_signatures();
+        self.index_function_lines();
         self.index_classes();
+        let paths = self.by_file.keys().chain(self.files.keys());
+        self.index = imports::PathIndex::new(paths);
+        self.prepare_rust_modules();
         for def in &mut self.defs {
             def.bases = def.own_bases.clone();
         }
@@ -736,7 +794,9 @@ impl CallResolver {
         for file in files {
             let context = &self.files[file];
             for declared in &context.declared {
-                let target = if declared.elsewhere {
+                let target = if declared.elsewhere && file.ends_with(".rs") {
+                    self.rust_class_at(file, declared.line, &declared.name)
+                } else if declared.elsewhere {
                     self.declared_type(file, &declared.name)
                 } else {
                     self.by_file.get(file).and_then(|ids| {
@@ -760,8 +820,6 @@ impl CallResolver {
                 }));
             }
         }
-        let paths = self.by_file.keys().chain(self.files.keys());
-        self.index = imports::PathIndex::new(paths);
         self.assign_members();
         self.base_memo = types::BaseMemo::default();
         self.override_pairs = None;
@@ -953,6 +1011,7 @@ impl CallResolver {
                 }
             }
             CallForm::SuperConstructor => self.super_constructor(site),
+            CallForm::Macro => self.resolve_macro(site, call),
             CallForm::Unknown => self.resolve_by_name(site, call),
         }?;
         let mut targets = self.by_arity(targets, call.arg_count);
@@ -1097,6 +1156,15 @@ impl CallResolver {
                 _ => Err(Unlinked::ThroughVariable),
             };
         }
+        if site.family == "rs" {
+            let bound = self.rust_in_scope(site, name, Namespace::Value);
+            let is_here = |defs: &[DefId]| defs.iter().all(|&id| self.defs[id].file == site.file);
+            let how = match &bound {
+                Some(Bound::Defs(defs)) if is_here(defs) => CallResolution::NameMatch,
+                _ => CallResolution::Import,
+            };
+            return bound.map_or(Err(Unlinked::Unresolved), |bound| self.call_of(bound, how));
+        }
         if implicit_this(site.family) {
             let members = self.enclosing_members(site, name, 0);
             if !members.is_empty() {
@@ -1108,29 +1176,50 @@ impl CallResolver {
             return Ok(pick(local, CallResolution::NameMatch));
         }
         if let Some(bound) = self.imported(site, name) {
-            return match bound {
-                Bound::Defs(defs) => {
-                    let callable: Vec<DefId> = defs
-                        .into_iter()
-                        .filter(|&id| self.defs[id].is_callable())
-                        .collect();
-                    if callable.is_empty() {
-                        // An imported constant or variable, called.
-                        Err(Unlinked::ThroughVariable)
-                    } else {
-                        Ok(pick(callable, CallResolution::Import))
-                    }
-                }
-                Bound::Value(..) => Err(Unlinked::ThroughVariable),
-                Bound::Module(_) | Bound::Unknown => Err(Unlinked::Unresolved),
-                Bound::External => Err(Unlinked::Library),
-            };
+            return self.call_of(bound, CallResolution::Import);
         }
         if package_scope(site.family) {
             let package = self.in_package(site, name, |d| d.is_callable() && d.container.is_none());
             return Ok(pick(package, CallResolution::NameMatch));
         }
         Err(Unlinked::Unresolved)
+    }
+
+    /// A call of what a name is bound to.
+    fn call_of(&self, bound: Bound, how: CallResolution) -> Targets {
+        match bound {
+            Bound::Defs(mut defs) => {
+                defs.retain(|&id| self.defs[id].is_callable());
+                if defs.is_empty() {
+                    // An imported constant or variable, called.
+                    return Err(Unlinked::ThroughVariable);
+                }
+                Ok(pick(defs, how))
+            }
+            Bound::Value(..) => Err(Unlinked::ThroughVariable),
+            Bound::Module(_) | Bound::RustModules(_) | Bound::Unknown => Err(Unlinked::Unresolved),
+            Bound::External => Err(Unlinked::Library),
+        }
+    }
+
+    /// `check!()`, `store::check!()`: a macro of the project, else a library's.
+    fn resolve_macro(&self, site: &Site, call: &CallReference) -> Targets {
+        let name = call.callee_name.as_str();
+        let chain = call.chain.as_deref();
+        let (bound, how) = match chain.and_then(|chain| receiver_steps(chain, name)) {
+            Some(receiver) => match self.eval(site, receiver, 0) {
+                Ty::RustModules(from) => {
+                    let member = self.rust_module_member(site, &from, name, Namespace::Macro);
+                    (member.or(Some(Bound::Unknown)), CallResolution::Import)
+                }
+                _ => (None, CallResolution::Import),
+            },
+            None => (
+                self.rust_in_scope(site, name, Namespace::Macro),
+                CallResolution::NameMatch,
+            ),
+        };
+        self.call_of(bound.unwrap_or(Bound::External), how)
     }
 
     /// The target of an SSA alias in the call's file (`handler =
@@ -1245,8 +1334,8 @@ impl CallResolver {
                 return Some(bound);
             }
         }
-        // A wildcard import (`from m import *`, `use m::*`, Go's `import .`)
-        // binds every top-level name of its module.
+        // A wildcard import (`from m import *`, Go's `import .`) binds every
+        // top-level name of its module.
         context
             .imports
             .iter()
@@ -1284,7 +1373,7 @@ impl CallResolver {
             Some(Bound::Module(files)) => {
                 return self.top_level_in(&files, name, Def::is_class_like)
             }
-            Some(Bound::Value(..) | Bound::Unknown | Bound::External) => return Vec::new(),
+            Some(_) => return Vec::new(),
             None => {}
         }
         if package_scope(site.family) {
@@ -1299,7 +1388,12 @@ impl CallResolver {
     /// class's), on a module its top-level function, on a library value
     /// nothing; on a receiver of unknown type any method of that name.
     fn resolve_member(&self, site: &Site, receiver: &[ExpressionStep], name: &str) -> Targets {
-        match self.eval(site, receiver, 0) {
+        self.member_of_type(site, self.eval(site, receiver, 0), name)
+    }
+
+    /// The method `name` of a value of type `ty`.
+    fn member_of_type(&self, site: &Site, ty: Ty, name: &str) -> Targets {
+        match ty {
             // A member the class and its project bases do not declare: from
             // a library base class — unless a base is unresolved (then the
             // receiver is as good as untyped) or, in Rust, a project trait
@@ -1324,7 +1418,30 @@ impl CallResolver {
                 Some(Bound::External) => Err(Unlinked::Library),
                 _ => Err(Unlinked::Unresolved),
             },
+            Ty::RustModules(from) => self
+                .rust_module_member(site, &from, name, Namespace::Value)
+                .map_or(Err(Unlinked::Unresolved), |bound| {
+                    self.call_of(bound, CallResolution::Import)
+                }),
             Ty::Function(_) | Ty::External => Err(Unlinked::Library),
+            Ty::OneOf(types) => {
+                let mut why = Unlinked::Unresolved;
+                let (mut declared, mut named) = (Vec::new(), Vec::new());
+                for ty in types {
+                    match self.member_of_type(site, ty, name) {
+                        Ok(targets) => targets.into_iter().for_each(|(id, how)| match how {
+                            CallResolution::NameMatch => named.push(id),
+                            _ => declared.push(id),
+                        }),
+                        Err(reason) => why = reason,
+                    }
+                }
+                match (declared.is_empty(), named.is_empty()) {
+                    (false, _) => Ok(pick(declared, CallResolution::Exact)),
+                    (true, false) => Ok(pick(named, CallResolution::NameMatch)),
+                    (true, true) => Err(why),
+                }
+            }
             Ty::Unknown => self.methods_named(site, name),
         }
     }
@@ -1510,6 +1627,15 @@ mod tests {
         symbol(file, name, SymbolKind::Class, lines)
     }
 
+    /// `pub`, in a language where a name is private without it.
+    fn public(symbol: CodeSymbol) -> CodeSymbol {
+        let metadata = r#"{"visibility":"Public"}"#.to_string();
+        CodeSymbol {
+            metadata: Some(metadata),
+            ..symbol
+        }
+    }
+
     /// A call of `callee` at `file:line`, made from `caller`.
     fn call(file: &str, line: u32, caller: &str, callee: &str, form: CallForm) -> CallReference {
         CallReference {
@@ -1545,11 +1671,16 @@ mod tests {
         ExpressionStep::Ident(name.to_string())
     }
 
+    fn path(name: &str) -> ExpressionStep {
+        ExpressionStep::Path(rust_modules::path_names(name))
+    }
+
     fn import(local: &str, module: &str, original: Option<&str>) -> ImportInfo {
         ImportInfo {
             local_name: local.to_string(),
             source_module: module.to_string(),
             original_name: original.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -1882,8 +2013,8 @@ mod tests {
     fn rust_use_paths_bind_items_and_modules() {
         let mut resolver = resolver(&[
             function("src/service.rs", "run", (1, 9)),
-            function("src/auth.rs", "parse", (1, 2)),
-            function("src/config.rs", "parse", (1, 2)),
+            public(function("src/auth.rs", "parse", (1, 2))),
+            public(function("src/config.rs", "parse", (1, 2))),
         ]);
         resolver.register_file(
             "src/service.rs",
@@ -1902,7 +2033,7 @@ mod tests {
         );
         let calls = [
             call("src/service.rs", 2, "run", "parse_token", CallForm::Bare),
-            member("src/service.rs", 3, "run", vec![ident("config")], "parse"),
+            member("src/service.rs", 3, "run", vec![path("config")], "parse"),
         ];
         assert_eq!(
             edges(&mut resolver, &calls),
@@ -3362,7 +3493,12 @@ mod tests {
 
     fn rust_greeter(record_impl: bool) -> CallResolver {
         let mut resolver = resolver(&[
-            symbol("src/greet.rs", "Greeter", SymbolKind::Interface, (1, 5)),
+            public(symbol(
+                "src/greet.rs",
+                "Greeter",
+                SymbolKind::Interface,
+                (1, 5),
+            )),
             method("src/greet.rs", "Greeter.hello", (2, 4)),
             class("src/bot.rs", "Bot", (2, 2)),
             method("src/bot.rs", "Bot.run", (4, 6)),

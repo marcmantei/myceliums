@@ -155,7 +155,7 @@ Only files the analysis would index or holds count — the same selection as
 `.myceliums.toml`'s `include`/`exclude`/`skip_patterns` and size limit applied
 (an indexed file that grew past the limit counts: the next analysis drops it) —
 plus the files that decide what the analysis makes of them: `.myceliums.toml`
-itself, a configured SCIP index, `package.json`, `tsconfig.json` and the like.
+itself, a configured SCIP index, `package.json`, `tsconfig.json`, `Cargo.toml` and the like.
 The routing block `myc setup-claude` / `myc setup-codex` keep in a Markdown file
 (AGENTS.md; CLAUDE.md in installs from before #200) is not indexed, so a
 Markdown file whose text outside the block is what the analysis indexed is no

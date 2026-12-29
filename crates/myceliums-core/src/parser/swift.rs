@@ -293,6 +293,7 @@ impl SourceParser {
                     local_name,
                     source_module: module,
                     original_name: None,
+                    ..Default::default()
                 });
             }
             return;

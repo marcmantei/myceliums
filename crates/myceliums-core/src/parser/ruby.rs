@@ -251,6 +251,7 @@ impl SourceParser {
                                             local_name,
                                             source_module: module,
                                             original_name: Some(method_name.to_string()),
+                                            ..Default::default()
                                         });
                                     }
                                 }
@@ -268,6 +269,7 @@ impl SourceParser {
                                         local_name: module_name.clone(),
                                         source_module: module_name,
                                         original_name: Some(method_name.to_string()),
+                                        ..Default::default()
                                     });
                                 }
                             }

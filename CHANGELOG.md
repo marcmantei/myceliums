@@ -8,6 +8,10 @@ pull requests.
 
 ## [Unreleased]
 
+### Fixed
+- **Rust: a call into another crate of the repository has its edge (#262, #238).** `use store_core::open_store;` names a crate, and Myceliums took every crate for a library's: in a Cargo workspace `find_callers` answered "0 direct" for a function that other crates call, and did not say that something was missing. The analysis now reads the `Cargo.toml` files and follows the module tree as the compiler does. A path of any length leads to its function (`a::b::deep()`, `crate::a::b::other()`, `super::f()`), through re-exports, preludes and `#[cfg]` alternatives, and so do methods whose `impl` block is in another directory than the type. `Arc<Store>`, `dyn Store + Send` and a type parameter `S: Store` have the methods of `Store`. Of the calls between functions that rust-analyzer knows, 92.9 % now have an edge in Myceliums itself (67.6 % before), 93.1 % in clap (22.7 %) and 91.2 % in helix (59.0 %), and in all nine projects measured it contradicts a smaller share of the edges than before. Editing a `Cargo.toml` makes the index outdated. An existing index is analyzed once more. See [Cargo workspaces](docs/guides/call-resolution-limitations.md#cargo-workspaces-the-repositorys-own-crates).
+- **Library API:** `myceliums_core::RustCrates` holds the crates of a repository. `ImportInfo` has a `scope` and `is_public`, `ExpressionStep` a `Path`, `CallForm` a `Macro` and `BindingValue` a `TypeParameter`.
+
 ## [0.4.0] - 2026-12-29
 
 The index now follows the code by itself, and one question answers what used to take an agent many searches.

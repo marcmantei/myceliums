@@ -373,6 +373,7 @@ impl SourceParser {
                             local_name,
                             source_module,
                             original_name: None,
+                            ..Default::default()
                         });
                     }
                     if child.kind() == "namespace_use_group" {
@@ -396,6 +397,7 @@ impl SourceParser {
                                     local_name: local,
                                     source_module: full_path,
                                     original_name: None,
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -411,6 +413,7 @@ impl SourceParser {
                         local_name: ns_name.clone(),
                         source_module: ns_name,
                         original_name: Some("namespace".to_string()),
+                        ..Default::default()
                     });
                 }
             }
@@ -443,6 +446,7 @@ impl SourceParser {
                                             local_name,
                                             source_module: module,
                                             original_name: Some(func_name.to_string()),
+                                            ..Default::default()
                                         });
                                     }
                                 }
@@ -472,6 +476,7 @@ impl SourceParser {
                                     local_name,
                                     source_module: module,
                                     original_name: Some(kind_name),
+                                    ..Default::default()
                                 });
                             }
                         }

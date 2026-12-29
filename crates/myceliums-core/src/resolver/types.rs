@@ -23,11 +23,12 @@
 //! the method name.
 
 use super::imports::Bound;
+use super::rust_modules::{path_names, ModuleId, Namespace};
 use super::{implicit_this, package_scope, CallResolver, Def, DefId, Site};
 use crate::parser::{BindingValue, ExpressionStep, TypeBinding};
 use myceliums_storage::SymbolKind;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Memoised base classes and open hierarchies, per (class, depth). Every
 /// lookup they make goes deeper, so a memoised answer is the one the
@@ -64,13 +65,72 @@ pub(super) enum Ty {
     Class(DefId),
     /// A module or package: its files.
     Module(Vec<String>),
+    /// Rust: a module or crate; none when the project does not show which.
+    RustModules(Vec<ModuleId>),
     /// A project function or method, not yet called.
     Function(DefId),
     /// A value of a type from outside the project (a literal, a library
     /// type, an array).
     External,
+    /// Rust: one of several, `#[cfg]` decides which.
+    OneOf(Vec<Ty>),
     /// Not known.
     Unknown,
+}
+
+/// How many alternatives of a type are followed. With fewer than that a call
+/// already has too many targets for an edge.
+pub(super) const MAX_ALTERNATIVES: usize = 8;
+
+/// How many traits of a type parameter count.
+const MAX_TRAITS: usize = 32;
+
+impl Ty {
+    /// One of `types`, of those that the project shows if there are any.
+    pub(super) fn one_of(types: impl IntoIterator<Item = Ty>) -> Ty {
+        let mut alternatives: Vec<Ty> = Vec::new();
+        let mut otherwise = Ty::External;
+        for ty in types {
+            let types = match ty {
+                Ty::OneOf(types) => types,
+                Ty::External => continue,
+                Ty::Unknown => {
+                    otherwise = Ty::Unknown;
+                    continue;
+                }
+                ty => vec![ty],
+            };
+            for ty in types {
+                if alternatives.len() < MAX_ALTERNATIVES && !alternatives.contains(&ty) {
+                    alternatives.push(ty);
+                }
+            }
+        }
+        match alternatives.len() {
+            0 => otherwise,
+            1 => alternatives.remove(0),
+            _ => Ty::OneOf(alternatives),
+        }
+    }
+
+    /// The type `T` for an `x: T` that this is.
+    pub(super) fn class(self) -> Ty {
+        match self {
+            Ty::Instance(class) => Ty::Class(class),
+            Ty::OneOf(types) => Ty::one_of(types.into_iter().map(Ty::class)),
+            ty => ty,
+        }
+    }
+
+    /// What `x: T` is, for the type `T` that this is.
+    fn instance(self) -> Ty {
+        match self {
+            Ty::Class(class) => Ty::Instance(class),
+            Ty::OneOf(types) => Ty::one_of(types.into_iter().map(Ty::instance)),
+            Ty::External => Ty::External,
+            _ => Ty::Unknown,
+        }
+    }
 }
 
 impl CallResolver {
@@ -86,11 +146,8 @@ impl CallResolver {
         if *first == ExpressionStep::Super {
             rest = rest.strip_prefix(&[ExpressionStep::Call]).unwrap_or(rest);
         }
-        let mut ty = match first {
-            ExpressionStep::This => match self.enclosing_class(site) {
-                Some(class) => Ty::Instance(class),
-                None => Ty::Unknown,
-            },
+        let ty = match first {
+            ExpressionStep::This => self.self_ty(site, depth),
             // A class with no project base class inherits from a library
             // class (or the language's root object).
             ExpressionStep::Super => match self.enclosing_class(site) {
@@ -106,51 +163,94 @@ impl CallResolver {
                 let called = rest.first() == Some(&ExpressionStep::Call);
                 self.ident_ty(site, name, called, depth + 1)
             }
+            ExpressionStep::Path(path) => {
+                let (ty, members) = self.rust_path_ty(site, path, depth + 1);
+                if !members.is_empty() {
+                    let members = members.iter().cloned().map(ExpressionStep::Field);
+                    let steps: Vec<_> = members.chain(rest.iter().cloned()).collect();
+                    return self.follow(site, ty, &steps, depth);
+                }
+                ty
+            }
             ExpressionStep::Field(_) | ExpressionStep::Call | ExpressionStep::Index => Ty::Unknown,
         };
-        let methods_apart = super::separate_method_namespace(site.file);
+        self.follow(site, ty, rest, depth)
+    }
+
+    /// The type of a value of type `ty` after further steps.
+    fn follow(&self, site: &Site, ty: Ty, rest: &[ExpressionStep], depth: u32) -> Ty {
+        let mut ty = ty;
+        let methods_apart = site.family == "rs" || super::separate_method_namespace(site.file);
         for (i, step) in rest.iter().enumerate() {
-            // `x.name()` in Java is a method even where x has a field `name`.
+            // `x.name()` in Java and Rust is a method even where x has a field
+            // `name`.
             let method = methods_apart && rest.get(i + 1) == Some(&ExpressionStep::Call);
-            ty = match (ty, step) {
-                (Ty::External, _) => return Ty::External,
-                (Ty::Unknown, _) => return Ty::Unknown,
-                (Ty::Instance(class), ExpressionStep::Field(name)) if method => {
-                    self.member_value(class, name, depth + 1)
-                }
-                (Ty::Instance(class), ExpressionStep::Field(name)) => {
-                    match self.field_ty(class, name, depth + 1) {
-                        Some(ty) => ty,
-                        None => self.member_value(class, name, depth + 1),
-                    }
-                }
-                (Ty::Class(class), ExpressionStep::Field(name)) => {
-                    match self.members_of(class, name).as_slice() {
-                        [member] if self.defs[*member].is_class_like() => Ty::Class(*member),
-                        [] if method => self.member_value(class, name, depth + 1),
-                        [] => self
-                            .field_ty(class, name, depth + 1)
-                            .unwrap_or_else(|| self.member_value(class, name, depth + 1)),
-                        members => self.method_value(members),
-                    }
-                }
-                (Ty::Module(files), ExpressionStep::Field(name)) => {
-                    match self.module_member(&files, site.family, name) {
-                        Some(bound) => self.bound_ty(bound, depth + 1),
-                        // The project module declares no such name.
-                        None => Ty::External,
-                    }
-                }
-                (Ty::Class(class), ExpressionStep::Call) => Ty::Instance(class),
-                (Ty::Function(function), ExpressionStep::Call) => {
-                    self.return_ty(function, depth + 1)
-                }
-                // Calling an instance, indexing a typed value, a member of a
-                // function: whatever it is, it is not a project type.
-                _ => Ty::External,
-            };
+            ty = self.after(site, ty, step, method, depth);
+            if matches!(ty, Ty::External | Ty::Unknown) {
+                break;
+            }
         }
         ty
+    }
+
+    /// The type of a value of type `ty` after one further step. `method`: the
+    /// step names a method.
+    fn after(&self, site: &Site, ty: Ty, step: &ExpressionStep, method: bool, depth: u32) -> Ty {
+        match (ty, step) {
+            (Ty::OneOf(types), _) => {
+                let after = |ty| self.after(site, ty, step, method, depth);
+                Ty::one_of(types.into_iter().map(after))
+            }
+            (Ty::External, _) => Ty::External,
+            (Ty::Unknown, _) => Ty::Unknown,
+            // The copy of a value is what the value is, like a call of its class.
+            (Ty::Instance(class), ExpressionStep::Field(name))
+                if method && self.is_copied_by(class, name) =>
+            {
+                Ty::Class(class)
+            }
+            (Ty::Instance(class), ExpressionStep::Field(name)) if method => {
+                self.member_value(class, name, depth + 1)
+            }
+            (Ty::Instance(class), ExpressionStep::Field(name)) => {
+                match self.field_at(site, class, name, depth + 1) {
+                    Some(ty) => ty,
+                    None => self.member_value(class, name, depth + 1),
+                }
+            }
+            (Ty::Class(class), ExpressionStep::Field(name)) => {
+                match self.members_of(class, name).as_slice() {
+                    [member] if self.defs[*member].is_class_like() => Ty::Class(*member),
+                    // `Shape::Circle(1)`, `Shape::default()`
+                    [] if method && self.has_variant(class, name) => Ty::Class(class),
+                    [] if method && self.is_derived_default(class, name) => Ty::Class(class),
+                    [] if method => self.member_value(class, name, depth + 1),
+                    [] => self
+                        .field_at(site, class, name, depth + 1)
+                        .unwrap_or_else(|| self.member_value(class, name, depth + 1)),
+                    members => self.method_value(members),
+                }
+            }
+            (Ty::Module(files), ExpressionStep::Field(name)) => {
+                match self.module_member(&files, site.family, name) {
+                    Some(bound) => self.bound_ty(bound, depth + 1),
+                    // The project module declares no such name.
+                    None => Ty::External,
+                }
+            }
+            (Ty::RustModules(from), ExpressionStep::Field(name)) => {
+                let member = self.rust_module_member(site, &from, name, Namespace::Value);
+                // Nothing visible has the name: still no library's.
+                let missing = Ty::RustModules(Vec::new());
+                member.map_or(missing, |member| self.bound_ty(member, depth + 1))
+            }
+            (Ty::RustModules(_), _) => Ty::Unknown,
+            (Ty::Class(class), ExpressionStep::Call) => Ty::Instance(class),
+            (Ty::Function(function), ExpressionStep::Call) => self.return_ty(function, depth + 1),
+            // Calling an instance, indexing a typed value, a member of a
+            // function: whatever it is, it is not a project type.
+            _ => Ty::External,
+        }
     }
 
     /// Member `name` of `class` as a value: its method; unknown when the
@@ -186,9 +286,10 @@ impl CallResolver {
         match bound {
             Bound::Defs(defs) => match defs.as_slice() {
                 [def] => self.def_ty(*def, depth),
-                _ => Ty::Unknown,
+                defs => self.one_of_defs(defs, depth),
             },
             Bound::Module(files) => Ty::Module(files),
+            Bound::RustModules(modules) => Ty::RustModules(modules),
             Bound::Value(file, index) => match self.files.get(&file) {
                 Some(context) => self.binding_ty(&file, index, &context.bindings[index], depth),
                 None => Ty::Unknown,
@@ -198,15 +299,71 @@ impl CallResolver {
         }
     }
 
+    /// Whether `x.name()` for an `x` of the Rust type `class` is a copy of it.
+    fn is_copied_by(&self, class: DefId, name: &str) -> bool {
+        matches!(name, "clone" | "to_owned")
+            && self.defs[class].family == "rs"
+            && self.methods_on(class, name, 0).is_empty()
+    }
+
+    /// Whether `X::name()` for the Rust type `X` is what `#[derive(Default)]`
+    /// writes: no function of the source.
+    fn is_derived_default(&self, class: DefId, name: &str) -> bool {
+        name == "default"
+            && self.defs[class].family == "rs"
+            && self.methods_on(class, name, 0).is_empty()
+    }
+
+    /// Whether the Rust enum `class` has the variant `name`.
+    pub(super) fn has_variant(&self, class: DefId, name: &str) -> bool {
+        self.defs[class].kind == SymbolKind::Enum && self.rust_fields(class, name).next().is_some()
+    }
+
+    /// The fields or variants `name` of the Rust type `class`, as bindings of
+    /// its file: several where `#[cfg]` decides.
+    fn rust_fields<'a>(
+        &'a self,
+        class: DefId,
+        name: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a TypeBinding)> + 'a {
+        let def = &self.defs[class];
+        let context = self.files.get(&def.file).filter(|_| def.family == "rs");
+        let named = context.into_iter().flat_map(move |context| {
+            let named = context.bindings_of(name).iter();
+            named.map(|&index| (index, &context.bindings[index]))
+        });
+        named.filter(move |(_, binding)| {
+            binding.owner.as_deref() == Some(def.name.as_str())
+                && binding.scope == (def.start, def.end)
+        })
+    }
+
+    /// One of the definitions `defs` used as a value: in Rust, the alternatives
+    /// of one name.
+    pub(super) fn one_of_defs(&self, defs: &[DefId], depth: u32) -> Ty {
+        if defs.iter().any(|&def| self.defs[def].family != "rs") {
+            return Ty::Unknown;
+        }
+        let defs = defs.iter().take(MAX_ALTERNATIVES);
+        Ty::one_of(defs.map(|&def| self.def_ty(def, depth)))
+    }
+
     /// A definition used as a value: a class, a function, or a module-level
     /// variable or constant with the type its declaration gives.
-    fn def_ty(&self, def: DefId, depth: u32) -> Ty {
+    pub(super) fn def_ty(&self, def: DefId, depth: u32) -> Ty {
         let d = &self.defs[def];
         if d.is_class_like() {
             return Ty::Class(def);
         }
         if d.is_function_like() {
             return Ty::Function(def);
+        }
+        if let Some(aliased) = &d.rust.aliased {
+            let site = self.site_at(&d.file, d.start);
+            return match site.map(|site| self.type_ty(&site, aliased, depth + 1)) {
+                Some(Ty::Instance(class)) => Ty::Class(class),
+                _ => Ty::Unknown,
+            };
         }
         match self.module_value(&d.file, &d.name) {
             Some(index) => self.bound_ty(Bound::Value(d.file.clone(), index), depth),
@@ -228,6 +385,10 @@ impl CallResolver {
         let values = !(called && super::separate_method_namespace(site.file));
         if let Some((file, index, binding)) = self.binding(site, name).filter(|_| values) {
             return self.binding_ty(file, index, binding, depth);
+        }
+        if site.family == "rs" {
+            let found = self.rust_in_scope(site, name, Namespace::Value);
+            return found.map_or(Ty::External, |bound| self.bound_ty(bound, depth));
         }
         if implicit_this(site.family) {
             for class in self.enclosing_classes(site).into_iter().filter(|_| values) {
@@ -293,19 +454,26 @@ impl CallResolver {
         name: &str,
     ) -> Option<(&'a str, usize, &'a TypeBinding)> {
         let context = site.context?;
-        context
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| {
+        // For the value of a `let` those that follow it in the line do not exist.
+        let is_later = |i: usize, b: &TypeBinding| {
+            let is_after = site.exclude.is_some_and(|own| i > own);
+            is_after && site.family == "rs" && b.scope.0 == site.line
+        };
+        let named = context.bindings_of(name);
+        let begun = named.partition_point(|&i| context.bindings[i].scope.0 <= site.line);
+        let last_first = named[..begun].iter().rev();
+        last_first
+            .map(|&i| (i, &context.bindings[i]))
+            .find(|&(i, b)| {
                 b.owner.is_none()
                     && !matches!(b.value, BindingValue::Export(_))
-                    && b.name == name
-                    && b.scope.0 <= site.line
                     && site.line <= b.scope.1
-                    && Some(*i) != site.exclude
+                    && Some(i) != site.exclude
+                    && !is_later(i, b)
+                    && !self
+                        .rust
+                        .is_of_another_module(site.file, site.line, b.scope)
             })
-            .max_by_key(|(i, b)| (b.scope.0, *i))
             .map(|(i, b)| (site.file, i, b))
     }
 
@@ -322,26 +490,66 @@ impl CallResolver {
         match &binding.value {
             BindingValue::Type(ty) => self.type_ty(&site, ty, depth + 1),
             BindingValue::Expr(steps) => self.eval(&site, steps, depth + 1),
-            BindingValue::Unknown => Ty::Unknown,
+            BindingValue::Unknown | BindingValue::TypeParameter(_) => Ty::Unknown,
             BindingValue::Export(name) => {
                 self.eval(&site, &[ExpressionStep::Ident(name.clone())], depth + 1)
             }
         }
     }
 
+    /// The type of field `name` of `class` for code at `site`.
+    fn field_at(&self, site: &Site, class: DefId, name: &str, depth: u32) -> Option<Ty> {
+        let def = &self.defs[class];
+        if def.family != "rs" {
+            return self.field_ty(class, name, depth);
+        }
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let fields = self.rust_fields(class, name).take(MAX_ALTERNATIVES);
+        let types: Vec<Ty> = fields
+            .map(|(index, field)| {
+                let ty = self.binding_ty(&def.file, index, field, depth + 1);
+                let Some(parameter) = self.parameter_of(class, field) else {
+                    return ty;
+                };
+                // The `impl<S: Store>` that asks may know more of `S` than the
+                // struct. In `impl Server<Disk>` it is what stands there.
+                let asked = self.parameter_ty(site, &parameter, depth);
+                asked.map_or(Ty::Unknown, |asked| Ty::one_of([ty, asked]))
+            })
+            .collect();
+        (!types.is_empty()).then(|| Ty::one_of(types))
+    }
+
+    /// The type parameter of the Rust type `class` that its `field` is of:
+    /// `store: S`, `store: Arc<S>`.
+    fn parameter_of(&self, class: DefId, field: &TypeBinding) -> Option<String> {
+        let BindingValue::Type(declared) = &field.value else {
+            return None;
+        };
+        let parameter = type_name("rs", pointee(declared).unwrap_or(declared))?;
+        let def = &self.defs[class];
+        let declaring = self.site_at(&def.file, def.start)?;
+        self.is_type_parameter(&declaring, &parameter)
+            .then_some(parameter)
+    }
+
     /// The type of field `name` of `class` or of one of its bases;
     /// `Some(Unknown)` when it is declared or assigned without a visible
     /// type, `None` when no project class in the hierarchy has it.
     ///
-    /// Fields live in the class's file or, for Go and Rust, another file of
-    /// its directory; those are taken from the path index in sorted order,
-    /// so the lookup is deterministic and does not scan every file.
+    /// Fields live in the class's file or, for Go, in another file of its
+    /// directory; those are taken from the path index in
+    /// sorted order, so the lookup is deterministic and does not scan every
+    /// file.
     fn field_ty(&self, class: DefId, name: &str, depth: u32) -> Option<Ty> {
         if depth > MAX_DEPTH {
             return None;
         }
         let def = &self.defs[class];
         let siblings = self.index.files_in(def.dir(), &def.family);
+        let is_field = |binding: &TypeBinding| binding.owner.as_deref() == Some(def.name.as_str());
         let files = std::iter::once(def.file.as_str()).chain(
             siblings
                 .iter()
@@ -353,16 +561,12 @@ impl CallResolver {
             let Some(context) = self.files.get(file) else {
                 continue;
             };
-            let found = context
-                .bindings
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, b)| b.name == name && b.owner.as_deref() == Some(def.name.as_str()));
-            if let Some((index, binding)) = found {
+            let fields = context.bindings_of(name).iter().copied();
+            let last = fields.filter(|&index| is_field(&context.bindings[index]));
+            if let Some(index) = last.max() {
                 // A field assigned from an unknown value may still be
                 // declared with a type elsewhere: keep looking.
-                match self.binding_ty(file, index, binding, depth + 1) {
+                match self.binding_ty(file, index, &context.bindings[index], depth + 1) {
                     Ty::Unknown => untyped = true,
                     ty => return Some(ty),
                 }
@@ -392,6 +596,51 @@ impl CallResolver {
         self.type_ty(&site, declared, depth)
     }
 
+    /// A value of the Rust type or trait `name` (`store::Repo`).
+    fn rust_named_ty(&self, site: &Site, name: &str, depth: u32) -> Ty {
+        let steps = [ExpressionStep::Path(path_names(name))];
+        self.eval(site, &steps, depth).instance()
+    }
+
+    /// The traits of the type parameter `name` at `site`, by its `<S: Store>`
+    /// and by `where`; `None` where no type parameter has the name.
+    fn traits_of<'a>(&self, site: &Site<'a>, name: &str) -> Option<Vec<&'a str>> {
+        let declared = site.context?.type_parameters.get(name)?.iter();
+        let here = declared.filter(|p| p.scope.0 <= site.line && site.line <= p.scope.1);
+        let traits = here.map(|parameter| match &parameter.value {
+            BindingValue::TypeParameter(traits) => traits_in(traits),
+            _ => Vec::new(),
+        });
+        let traits: Vec<&str> = traits.flatten().collect();
+        (!traits.is_empty()).then_some(traits)
+    }
+
+    /// What is known of a value whose type is the type parameter `name`: that it
+    /// has the methods of its traits. `None` where no parameter has the name.
+    pub(super) fn parameter_ty(&self, site: &Site, name: &str, depth: u32) -> Option<Ty> {
+        let traits = self.traits_of(site, name)?.into_iter().take(MAX_TRAITS);
+        // `?Sized` and `'static` say nothing about methods.
+        let traits: Vec<&str> = traits
+            .filter(|one| one.starts_with(|c: char| c.is_alphabetic() || c == ':'))
+            .collect();
+        if traits.is_empty() || depth > MAX_DEPTH {
+            return Some(Ty::Unknown);
+        }
+        Some(Ty::one_of(traits.into_iter().map(|one| {
+            match type_name("rs", one) {
+                // No type parameter is a trait, so this ends.
+                Some(name) if !self.is_type_parameter(site, &name) => {
+                    self.rust_named_ty(site, &name, depth + 1)
+                }
+                _ => Ty::External,
+            }
+        })))
+    }
+
+    pub(super) fn is_type_parameter(&self, site: &Site, name: &str) -> bool {
+        self.traits_of(site, name).is_some()
+    }
+
     /// The instance type a type annotation names, resolved at `site`.
     pub(super) fn type_ty(&self, site: &Site, declared: &str, depth: u32) -> Ty {
         if depth > MAX_DEPTH {
@@ -401,12 +650,27 @@ impl CallResolver {
             return Ty::External;
         };
         if name == "Self" {
-            return self.enclosing_class(site).map_or(Ty::Unknown, Ty::Instance);
+            return self.self_ty(site, depth + 1);
+        }
+        if site.family == "rs" {
+            // `impl Read + Store` has the methods of both.
+            if let traits @ [_, _, ..] = &traits_in(declared)[..] {
+                let traits = traits.iter().map(|one| self.type_ty(site, one, depth + 1));
+                return Ty::one_of(traits);
+            }
+            if let Some(ty) = self.parameter_ty(site, &name, depth + 1) {
+                return ty;
+            }
+            let ty = self.rust_named_ty(site, &name, depth + 1);
+            return match pointee(declared).filter(|_| ty == Ty::External) {
+                Some(pointee) => self.type_ty(site, pointee, depth + 1),
+                None => ty,
+            };
         }
         let segments: Vec<&str> = name
             .split("::")
             .flat_map(|s| s.split('.'))
-            .filter(|s| !s.is_empty() && !matches!(*s, "crate" | "self" | "super"))
+            .filter(|s| !s.is_empty())
             .collect();
         let steps: Vec<ExpressionStep> = segments
             .iter()
@@ -443,11 +707,7 @@ impl CallResolver {
         } else {
             self.eval(site, &steps, depth + 1)
         };
-        match ty {
-            Ty::Class(class) => Ty::Instance(class),
-            Ty::External => Ty::External,
-            _ => Ty::Unknown,
-        }
+        ty.instance()
     }
 
     /// The class whose method or body the site is in.
@@ -456,6 +716,20 @@ impl CallResolver {
             return Some(class);
         }
         self.enclosing_classes(site).first().copied()
+    }
+
+    /// `self` at `site`: a value of the enclosing class. In Rust's
+    /// `impl<S: Store> Save for S` it is one with the methods of `Store`.
+    pub(super) fn self_ty(&self, site: &Site, depth: u32) -> Ty {
+        if let Some(class) = self.enclosing_class(site) {
+            return Ty::Instance(class);
+        }
+        let of_impl = site.caller.filter(|_| site.family == "rs");
+        let of_impl = of_impl.and_then(|caller| self.defs[caller].container.as_deref());
+        let parameter = of_impl.and_then(|declared| type_name("rs", declared));
+        parameter
+            .and_then(|parameter| self.parameter_ty(site, &parameter, depth))
+            .unwrap_or(Ty::Unknown)
     }
 
     /// The base classes of `class` that are project classes (Go: embedded
@@ -505,8 +779,8 @@ impl CallResolver {
     /// project (imported from a library, or a built-in / prelude name bound
     /// nowhere: `Exception`, `Iterator`), or to neither: a project name the
     /// resolver cannot pin down (a module-level value, a name a project
-    /// module exports invisibly, an ambiguous class name, a crate path it
-    /// cannot follow, a base computed by a call).
+    /// module exports invisibly, an ambiguous class name, a base computed by a
+    /// call).
     fn base_kind(&self, site: &Site, text: &str, class: DefId, depth: u32) -> BaseKind {
         if text.contains('(') {
             return BaseKind::Unresolved;
@@ -514,17 +788,13 @@ impl CallResolver {
         match self.type_ty(site, text, depth + 1) {
             Ty::Instance(base) if base != class => return BaseKind::Project(base),
             Ty::Instance(_) => return BaseKind::Library,
+            Ty::External if site.family == "rs" => return BaseKind::Library,
+            _ if site.family == "rs" => return BaseKind::Unresolved,
             _ => {}
         }
         let Some(name) = type_name(site.family, text) else {
             return BaseKind::Library;
         };
-        if ["crate::", "self::", "super::"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
-            return BaseKind::Unresolved;
-        }
         let Some(first) = name
             .split("::")
             .flat_map(|s| s.split('.'))
@@ -587,31 +857,150 @@ impl CallResolver {
         if !own.is_empty() {
             return own;
         }
-        self.bases(class, depth)
-            .into_iter()
-            .map(|base| self.methods_on(base, name, depth + 1))
-            .find(|found| !found.is_empty())
-            .unwrap_or_default()
+        let bases = self.bases(class, depth).into_iter();
+        let mut of_bases = bases.map(|base| self.methods_on(base, name, depth + 1));
+        if self.defs[class].family != "rs" {
+            return of_bases.find(|found| !found.is_empty()).unwrap_or_default();
+        }
+        // Rust: whichever of its traits is in scope.
+        let mut found: Vec<DefId> = of_bases.flatten().collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// Writes down which function is the innermost one in the lines of a file.
+    pub(super) fn index_function_lines(&mut self) {
+        let mut function_lines = HashMap::new();
+        for (file, ids) in &self.by_file {
+            let functions = ids.iter().copied().enumerate();
+            let functions = functions.filter(|&(_, id)| self.defs[id].is_function_like());
+            // Line → the functions that start (`true`) and end there.
+            let mut changes: BTreeMap<u32, Vec<(bool, BySize)>> = BTreeMap::new();
+            for (place, id) in functions {
+                let def = &self.defs[id];
+                let function = (def.end.saturating_sub(def.start), place, id);
+                changes.entry(def.start).or_default().push((true, function));
+                let after = changes.entry(def.end.max(def.start).saturating_add(1));
+                after.or_default().push((false, function));
+            }
+            let mut open: BTreeSet<BySize> = BTreeSet::new();
+            let mut lines: Vec<(u32, Option<DefId>)> = Vec::new();
+            for (line, functions) in changes {
+                for (starts, function) in functions {
+                    match starts {
+                        true => open.insert(function),
+                        false => open.remove(&function),
+                    };
+                }
+                lines.push((line, open.first().map(|&(_, _, id)| id)));
+            }
+            function_lines.insert(file.clone(), lines);
+        }
+        self.function_lines = function_lines;
+    }
+
+    /// The innermost function around `line` of `file`.
+    fn function_at(&self, file: &str, line: u32) -> Option<DefId> {
+        let lines = self.function_lines.get(file)?;
+        let before = lines.partition_point(|&(first, _)| first <= line);
+        lines[..before].last()?.1
     }
 
     /// A site at `file:line`, for evaluating a declaration made there.
     pub(super) fn site_at<'a>(&'a self, file: &'a str, line: u32) -> Option<Site<'a>> {
         let family = super::language_family(file)?;
-        let caller = self.by_file.get(file).and_then(|ids| {
-            ids.iter()
-                .copied()
-                .filter(|&id| self.defs[id].is_function_like() && self.defs[id].contains(line))
-                .min_by_key(|&id| self.defs[id].end - self.defs[id].start)
-        });
         Some(Site {
             file,
             family,
             line,
-            caller,
+            caller: self.function_at(file, line),
             context: self.files.get(file),
             exclude: None,
         })
     }
+}
+
+/// A function by its lines and its place in the file: of all that are open in a
+/// line the least is the innermost one, of equal ones the first.
+type BySize = (u32, usize, DefId);
+
+/// `dyn Sink + Send` for `&(dyn Sink + Send)`, which is no tuple.
+fn trait_object(declared: &str) -> &str {
+    let text = declared.trim();
+    let is_reference = |before: &str| {
+        before.is_empty() || before.starts_with('&') && !before.contains(['<', '(', ','])
+    };
+    let inner = text
+        .split_once("(dyn ")
+        .or_else(|| text.split_once("(impl "));
+    match inner {
+        Some((before, _)) if is_reference(before) && text.ends_with(')') => {
+            &text[before.len() + 1..text.len() - 1]
+        }
+        _ => text,
+    }
+}
+
+/// The traits of `dyn Store + Send` or of the bound `Store + Send`; of any other
+/// type the type itself.
+fn traits_in(declared: &str) -> Vec<&str> {
+    let text = trait_object(declared);
+    let (mut traits, mut start, mut depth, mut before) = (Vec::new(), 0, 0, ' ');
+    for (at, c) in text.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            // Not the arrow in `Fn(u8) -> u8`.
+            '>' if before == '-' => {}
+            '>' | ')' | ']' => depth -= 1,
+            '+' if depth == 0 => {
+                traits.push(text[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    traits.push(text[start..].trim());
+    traits
+}
+
+/// The `Store` of an `Arc<Store>`: what a method call on a pointer of Rust's
+/// standard library reaches.
+fn pointee(declared: &str) -> Option<&str> {
+    let pointer = type_name("rs", declared)?;
+    if !matches!(
+        pointer.rsplit("::").next()?,
+        "Arc"
+            | "Box"
+            | "Cow"
+            | "MutexGuard"
+            | "Pin"
+            | "Rc"
+            | "Ref"
+            | "RefMut"
+            | "RwLockReadGuard"
+            | "RwLockWriteGuard"
+    ) {
+        return None;
+    }
+    let (_, arguments) = declared.split_once('<')?;
+    let mut arguments = arguments.trim_end().strip_suffix('>')?.trim_start();
+    // A lifetime comes first: `Cow<'a, Store>`.
+    if arguments.starts_with('\'') {
+        arguments = arguments.split_once(',')?.1;
+    }
+    // `Box<Store, Arena>`: up to a comma that is not in the type itself.
+    let mut depth = 0;
+    let end = arguments.find(|c| {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    });
+    Some(arguments[..end.unwrap_or(arguments.len())].trim())
 }
 
 /// The class a type annotation names, without references, pointers,
@@ -635,6 +1024,9 @@ pub(super) fn type_name(family: &str, declared: &str) -> Option<String> {
             .split('|')
             .map(str::trim)
             .find(|t| !matches!(*t, "null" | "undefined" | "None" | "nil" | ""))?;
+    }
+    if family == "rs" {
+        text = trait_object(text);
     }
     let text = text.trim_matches(['"', '\'']);
     let mut text = text.trim();
@@ -680,13 +1072,14 @@ pub(super) fn type_name(family: &str, declared: &str) -> Option<String> {
     {
         return None;
     }
-    let generic = if matches!(family, "go" | "python") {
-        '['
-    } else {
-        '<'
+    let after_name: &[char] = match family {
+        "go" | "python" => &['['],
+        // `dyn Sink + Send`: the first bound.
+        "rs" => &['<', '+'],
+        _ => &['<'],
     };
     let text = text
-        .split(generic)
+        .split(after_name)
         .next()?
         .trim()
         .trim_end_matches('?')
@@ -707,6 +1100,9 @@ mod tests {
         let name = |family, text| type_name(family, text);
         assert_eq!(name("rs", "&mut Repo<User>").as_deref(), Some("Repo"));
         assert_eq!(name("rs", "&'a dyn Sink").as_deref(), Some("Sink"));
+        assert_eq!(name("rs", "dyn Sink + Send").as_deref(), Some("Sink"));
+        assert_eq!(name("rs", "&(dyn Sink + Sync)").as_deref(), Some("Sink"));
+        assert_eq!(name("rs", "(Sink, Sink)"), None);
         assert_eq!(name("rs", "Self").as_deref(), Some("Self"));
         assert_eq!(name("rs", "&[String]"), None);
         assert_eq!(

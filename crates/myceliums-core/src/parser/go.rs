@@ -600,6 +600,7 @@ impl SourceParser {
                 local_name,
                 source_module: module,
                 original_name,
+                ..Default::default()
             });
         }
     }

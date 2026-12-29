@@ -2,6 +2,7 @@
 //! (#220): `LEADS_TO` edges, see [`crate::leads_to`].
 
 use super::imports::Bound;
+use super::rust_modules::Namespace;
 use super::types::Ty;
 use super::{
     package_scope, receiver_steps, CallResolution, CallResolver, Def, DefId, Site, Unlinked,
@@ -418,22 +419,29 @@ impl CallResolver {
         }
     }
 
+    /// The definitions that the member `name` of a value of type `ty` can be.
+    fn members_of_type(&self, site: &Site, ty: Ty, name: &str) -> Vec<DefId> {
+        match ty {
+            Ty::Instance(class) | Ty::Class(class) => self.methods_on(class, name, 0),
+            Ty::Module(files) => self
+                .module_member(&files, site.family, name)
+                .map_or_else(Vec::new, |bound| self.bound_definitions(bound)),
+            Ty::RustModules(from) => self
+                .rust_module_member(site, &from, name, Namespace::Value)
+                .map_or_else(Vec::new, |bound| self.bound_definitions(bound)),
+            Ty::OneOf(types) => types
+                .into_iter()
+                .flat_map(|ty| self.members_of_type(site, ty, name))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Member `name` of a receiver whose type is known.
     fn member_of(&self, site: &Site, receiver: &[ExpressionStep], name: &str) -> Vec<DefId> {
         // The extractors of the other languages report no types.
         if self.binds_names(site.family) && !site.file.ends_with(".kt") {
-            let found = match self.eval(site, receiver, 0) {
-                Ty::Instance(class) | Ty::Class(class) => self.methods_on(class, name, 0),
-                Ty::Module(files) => match self.module_member(&files, site.family, name) {
-                    Some(bound) => self.bound_definitions(bound),
-                    None => Vec::new(),
-                },
-                _ => Vec::new(),
-            };
-            if found.is_empty() && site.family == "rs" {
-                return self.in_rust_module(receiver, name);
-            }
-            return found;
+            return self.members_of_type(site, self.eval(site, receiver, 0), name);
         }
         let class = match receiver {
             [ExpressionStep::This] => self.enclosing_class(site),
@@ -443,33 +451,6 @@ impl CallResolver {
             _ => None,
         };
         class.map_or_else(Vec::new, |class| self.methods_on(class, name, 0))
-    }
-
-    /// The function `name` of the Rust module that `receiver` is the path of,
-    /// `app::tags::controllers`, by the place of its file.
-    fn in_rust_module(&self, receiver: &[ExpressionStep], name: &str) -> Vec<DefId> {
-        let mut path = String::new();
-        for step in receiver {
-            match step {
-                ExpressionStep::Ident(word) | ExpressionStep::Field(word) => {
-                    if !matches!(word.as_str(), "crate" | "self" | "super") {
-                        path = format!("{path}/{word}");
-                    }
-                }
-                _ => return Vec::new(),
-            }
-        }
-        // One word can be a module or a type of any crate.
-        if path.matches('/').count() < 2 {
-            return Vec::new();
-        }
-        let is_meant = |id: &DefId| {
-            let def = &self.defs[*id];
-            let module = def.file.strip_suffix(".rs").unwrap_or_default();
-            let module = module.strip_suffix("/mod").unwrap_or(module);
-            def.is_function_like() && def.is_top_level() && module.ends_with(&path)
-        };
-        self.named(name).filter(is_meant).collect()
     }
 
     /// The Ruby class of a path, `Admin::Api::UsersController`: it is declared
@@ -521,6 +502,10 @@ impl CallResolver {
             .is_some_and(|(_, _, binding)| binding.scope.1 != u32::MAX);
         if hidden {
             return Vec::new();
+        }
+        if site.family == "rs" {
+            let found = self.rust_in_scope(site, name, Namespace::Value);
+            return found.map_or_else(Vec::new, |bound| self.bound_definitions(bound));
         }
         // A method needs its receiver, except where the language has an
         // implicit one or the code is in the class's own body.

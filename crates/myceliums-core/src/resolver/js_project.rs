@@ -36,12 +36,10 @@ use std::path::Path;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
+use super::config_files::{config_files, nearest_package, MAX_CONFIG_BYTES};
 use super::parent_dir;
 use crate::index_scope::IndexScope;
 
-/// Config files larger than this are not read (a generated package.json can
-/// be large, a config file is not).
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// How many `extends` links are followed.
 const MAX_EXTENDS: usize = 8;
 /// Directories a package's build writes to: a declared entry inside one is
@@ -172,33 +170,7 @@ impl JsProject {
     /// `dist`, ...), but not the project's include/exclude globs: a
     /// tsconfig at the root serves every package.
     pub fn load(root: &Path) -> Self {
-        let mut files = Vec::new();
-        for entry in IndexScope::walk(root).flatten() {
-            // A symlink may point out of the repository: not followed.
-            if entry.path_is_symlink() || !entry.file_type().is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if !is_config_file(&name) {
-                continue;
-            }
-            if entry
-                .metadata()
-                .map_or(true, |m| m.len() > MAX_CONFIG_BYTES)
-            {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            let rel = entry
-                .path()
-                .strip_prefix(root)
-                .unwrap_or(entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
-            files.push((rel, text));
-        }
+        let files = config_files(root, is_config_file);
         // A base config `extends` names may have any file name
         // (`@repo/typescript-config/base.json`): read it on demand, but
         // never through a symlink or outside the repository (`join` already
@@ -458,20 +430,8 @@ impl JsProject {
             }
         }
         let (name, rest) = specifier.split_at(cut);
-        let candidates = self.packages.get(name)?;
-        let shared = |p: &Package| {
-            parent_dir(importer)
-                .split('/')
-                .zip(p.dir.split('/'))
-                .take_while(|(a, b)| a == b)
-                .count()
-        };
-        let rank = |p: &Package| (shared(p), !is_example_dir(&p.dir));
-        let best = candidates.iter().max_by_key(|p| rank(p))?;
-        if candidates.iter().filter(|p| rank(p) == rank(best)).count() > 1 {
-            return None;
-        }
-        Some((best, rest.trim_start_matches('/')))
+        let nearest = nearest_package(importer, self.packages.get(name)?, |p| &p.dir)?;
+        Some((nearest, rest.trim_start_matches('/')))
     }
 
     /// The `paths`/`baseUrl` a config file ends up with after `extends`.
@@ -569,35 +529,6 @@ fn extends_of(config: &Value) -> Vec<String> {
         Some(Value::Array(bases)) => strings(bases),
         _ => Vec::new(),
     }
-}
-
-/// Directory names that mark example, fixture and test packages: of two
-/// workspace members with one name, one inside such a directory loses.
-const EXAMPLE_DIRS: &[&str] = &[
-    "example",
-    "examples",
-    "fixture",
-    "fixtures",
-    "__fixtures__",
-    "test",
-    "tests",
-    "__tests__",
-    "e2e",
-    "demo",
-    "demos",
-    "playground",
-    "playgrounds",
-    "sandbox",
-    "sample",
-    "samples",
-    "template",
-    "templates",
-];
-
-/// Whether a package directory lies in an example, fixture or test tree.
-fn is_example_dir(dir: &str) -> bool {
-    dir.split('/')
-        .any(|segment| EXAMPLE_DIRS.contains(&segment))
 }
 
 /// Whether a file name is one the resolver reads to resolve bare JS/TS

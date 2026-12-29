@@ -9,7 +9,7 @@
 //! | Python | `shop.models`, `.models` | a `.py` file or a package's `__init__.py`; relative to the importer when dotted |
 //! | JS/TS | `./models`, `../x/index`, `@scope/pkg`, `~utils/x`, `@/x` | the importer's directory; a bare specifier through the importer's tsconfig `paths`/`baseUrl`, then the repository's workspace packages ([`super::JsProject`]), then `@/`, `~/` as a path suffix; any other bare name is a library |
 //! | Go | `example.com/shop/store` | the project directory whose path ends with the import path's tail |
-//! | Rust | `crate::store::Repo`, `model::f`, `super::x` | the longest leading path that is a module file; the rest is an item in it |
+//! | Rust | `crate::store::Repo`, `model::f`, `super::x`, `store_core::open` | the module tree of the crates ([`super::rust_modules`]) |
 //! | Java | `shop.store.Repository`, `static shop.auth.Auth.parse` | the class's file; a static import's member |
 //!
 //! A specifier that matches no project file is a library: the name is bound,
@@ -24,15 +24,19 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::{js_project, language_family, parent_dir, CallResolver, Def, DefId, Site};
+use super::rust_modules::ModuleId;
+use super::{js_project, language_family, parent_dir, CallResolver, DefId, Site};
 use crate::parser::ImportInfo;
 
 /// What an import binds.
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Bound {
     /// Specific definitions: a function, a class, a method.
     Defs(Vec<DefId>),
     /// A module, package or namespace: its files.
     Module(Vec<String>),
+    /// Rust: a module, or the alternatives of one (`#[cfg(unix)] mod imp;`).
+    RustModules(Vec<ModuleId>),
     /// A module-level value of a project file (`current_app: Flask =
     /// LocalProxy(...)`): the file and the index of its binding.
     Value(String, usize),
@@ -86,7 +90,7 @@ fn js_stem(path: &str) -> &str {
 }
 
 /// A path without its file extension.
-fn stem(path: &str) -> &str {
+pub(super) fn stem(path: &str) -> &str {
     let file_start = path.rfind('/').map_or(0, |i| i + 1);
     match path[file_start..].rfind('.') {
         Some(dot) if dot > 0 => &path[..file_start + dot],
@@ -134,7 +138,7 @@ impl PathIndex {
     }
 
     /// Files of `family` filed under the path suffix `key`.
-    fn modules(&self, key: &str, family: &str) -> Vec<String> {
+    pub(super) fn modules(&self, key: &str, family: &str) -> Vec<String> {
         self.modules
             .get(key)
             .into_iter()
@@ -180,7 +184,7 @@ impl PathIndex {
 /// module at a source root, `src/flask/__init__.py`, not a test fixture's
 /// `tests/apps/inner/flask.py`), then the most leading directories shared
 /// with `importer` (the copy in the importer's own tree).
-fn closest(importer: &str, key: &str, paths: Vec<String>) -> Vec<String> {
+pub(super) fn closest(importer: &str, key: &str, paths: Vec<String>) -> Vec<String> {
     let segments = |s: &str| s.split('/').filter(|x| !x.is_empty()).count();
     let depth = |path: &str| {
         let stem = stem(path);
@@ -207,7 +211,7 @@ fn closest(importer: &str, key: &str, paths: Vec<String>) -> Vec<String> {
 }
 
 /// `dir` joined with a relative path, with `.` and `..` folded.
-fn join_relative(dir: &str, relative: &str) -> String {
+pub(super) fn join_relative(dir: &str, relative: &str) -> String {
     let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
     for part in relative.split('/') {
         match part {
@@ -236,7 +240,6 @@ impl CallResolver {
                 Some(files) => Bound::Module(files),
                 None => Bound::External,
             }),
-            "rs" => Some(self.bind_rust(importer, import, depth)),
             "jvm" => self.bind_jvm(importer, import),
             _ => self.bind_by_path(importer, family, import),
         }
@@ -275,13 +278,13 @@ impl CallResolver {
     /// assigned at the top level), as its index.
     pub(super) fn module_value(&self, file: &str, name: &str) -> Option<usize> {
         let context = self.files.get(file)?;
-        context
-            .bindings
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, b)| b.owner.is_none() && b.name == name && b.scope.1 == u32::MAX)
-            .map(|(index, _)| index)
+        let named = context.bindings_of(name).iter().copied();
+        named
+            .filter(|&index| {
+                let binding = &context.bindings[index];
+                binding.owner.is_none() && binding.scope.1 == u32::MAX
+            })
+            .max()
     }
 
     /// Top-level definitions named `name` in `files`, a module-level value of
@@ -575,51 +578,6 @@ impl CallResolver {
             }
         }
         None
-    }
-
-    // --- Rust -------------------------------------------------------------
-
-    fn bind_rust(&self, importer: &str, import: &ImportInfo, depth: u32) -> Bound {
-        let mut segments: Vec<&str> = import.source_module.split("::").collect();
-        let wildcard = segments.last() == Some(&"*");
-        if wildcard {
-            segments.pop();
-        }
-        // `crate::`, `self::`, `super::` all name modules of this crate;
-        // the suffix lookup finds them by path.
-        while matches!(segments.first(), Some(&("crate" | "self" | "super"))) {
-            segments.remove(0);
-        }
-        for k in (1..=segments.len()).rev() {
-            let key = segments[..k].join("/");
-            let files = closest(importer, &key, self.index.modules(&key, "rs"));
-            if files.is_empty() {
-                continue;
-            }
-            return match &segments[k..] {
-                [] => Bound::Module(files),
-                [item] => self
-                    .defined_or_reexported(&files, "rs", item, depth)
-                    .unwrap_or(Bound::Unknown),
-                // `Type::assoc_fn`
-                [ty, item] => {
-                    let defs: Vec<DefId> = self
-                        .named(item)
-                        .filter(|&id| {
-                            let def: &Def = &self.defs[id];
-                            files.contains(&def.file) && def.container.as_deref() == Some(*ty)
-                        })
-                        .collect();
-                    if defs.is_empty() {
-                        Bound::Unknown
-                    } else {
-                        Bound::Defs(defs)
-                    }
-                }
-                _ => Bound::Unknown,
-            };
-        }
-        Bound::External
     }
 
     // --- Java, Kotlin, Scala ------------------------------------------------

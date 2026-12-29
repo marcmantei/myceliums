@@ -222,6 +222,7 @@ impl SourceParser {
                                 local_name,
                                 source_module: module,
                                 original_name: Some("@import".to_string()),
+                                ..Default::default()
                             });
                         }
                     }
@@ -247,6 +248,7 @@ impl SourceParser {
                                 local_name: local_name.clone(),
                                 source_module: header.to_string(),
                                 original_name: Some("@cImport".to_string()),
+                                ..Default::default()
                             });
                         }
                         search = after;
@@ -269,6 +271,7 @@ impl SourceParser {
                             local_name,
                             source_module: module,
                             original_name: Some("@import".to_string()),
+                            ..Default::default()
                         });
                     }
                     return;
