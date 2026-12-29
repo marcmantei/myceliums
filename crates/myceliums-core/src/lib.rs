@@ -244,7 +244,7 @@ pub use git_metadata::{GitMetadata, GitMetadataExtractor};
 pub use global_config::GlobalConfig;
 pub use god_nodes::{compute_god_nodes, GodNodeItem};
 pub use graphml_export::export_graphml;
-pub use hotspot_score::{compute_hotspot_scores, HotspotItem};
+pub use hotspot_score::{commits_per_file, compute_hotspot_scores, HotspotItem, CHURN_COMMITS};
 pub use hybrid_search::{
     attach_graph_edges, reciprocal_rank_fusion, GraphEdge, HybridExplain, HybridParams,
     HybridSearchResult, DEFAULT_RRF_K, DEFAULT_VECTOR_CANDIDATES,

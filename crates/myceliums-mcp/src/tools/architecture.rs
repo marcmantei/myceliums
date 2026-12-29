@@ -226,10 +226,13 @@ impl MyceliumsMcp {
         let symbols = graph.symbols().await?;
         let relationships = graph.relationships().await?;
 
-        let centrality = compute_centrality(&relationships)
-            .map_err(|e| ToolError::internal("centrality computation failed", e))?;
-
         let metric = params.metric.unwrap_or_default();
+
+        // Takes seconds on a large graph: not on the threads that answer other calls.
+        let of_graph = relationships.clone();
+        let centrality = tokio::task::spawn_blocking(move || compute_centrality(of_graph.iter()))
+            .await
+            .map_err(|e| ToolError::internal("centrality computation failed", e))?;
 
         let uid_to_symbol: HashMap<&str, &myceliums_storage::CodeSymbol> =
             symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
@@ -371,7 +374,7 @@ impl MyceliumsMcp {
 
     #[tool(
         name = "detect_circular_dependencies",
-        description = "Detect circular dependencies in the codebase using Tarjan's strongly connected components algorithm. Returns groups of symbols that form dependency cycles. Use to find architectural issues like mutual imports or call cycles.",
+        description = "Detect circular dependencies: groups of symbols that all reach each other through calls, each with a short way round. Files that only import each other are not found: imports have no edges yet.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -392,16 +395,13 @@ impl MyceliumsMcp {
         let include_imports = params.include_imports.unwrap_or(true);
         let min_cycle_size = params.min_cycle_size.unwrap_or(2).max(2);
 
-        let cycles = detect_cycles(
+        let mut cycles = detect_cycles(
             &symbols,
             &relationships,
             include_calls,
             include_imports,
             min_cycle_size,
-        )
-        .map_err(|e| ToolError::internal("cycle detection failed", e))?;
-
-        let mut cycles = cycles;
+        );
         // Stable pages: ties in size ordered by members.
         cycles.sort_by(|a, b| {
             b.size
@@ -417,6 +417,7 @@ impl MyceliumsMcp {
                 members: c.member_names,
                 size: c.size,
                 files: c.files,
+                round: c.round,
             })
             .collect();
 
@@ -430,7 +431,7 @@ impl MyceliumsMcp {
 
     #[tool(
         name = "get_dependencies",
-        description = "Compute file-level dependencies: direct imports, transitive closure (all files reachable via import chains), and reverse dependents (files that import this file). Use before refactoring to understand the full impact of moving or deleting a file.",
+        description = "Which files does this file use, and which use it? Lists the files whose functions and classes its code calls or uses, all files it reaches through them, and the files that use this one. Files that share only a type, a constant or a variable are not listed. Use before moving or deleting a file.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -460,12 +461,8 @@ impl MyceliumsMcp {
             dep.dependents.len(),
         ];
         let page = Page::new(params.limit, params.offset, Budget::new(50, 500));
-        // The core lists come out of hash sets: sort, so pages are stable.
-        let mut lists = vec![dep.direct_deps, dep.transitive_deps, dep.dependents];
-        for list in &mut lists {
-            list.sort();
-        }
-        let (lists, notice) = page.take_lists(lists);
+        let (lists, notice) =
+            page.take_lists(vec![dep.direct_deps, dep.transitive_deps, dep.dependents]);
         let [direct_deps, transitive_deps, dependents]: [Vec<String>; 3] =
             lists.try_into().expect("three lists in, three lists out");
         let output = DependenciesOutput {
@@ -481,7 +478,7 @@ impl MyceliumsMcp {
 
     #[tool(
         name = "get_module_coupling",
-        description = "Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules.",
+        description = "Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories, from the calls and uses between them. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules: the most unstable that others depend on come first.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -499,15 +496,7 @@ impl MyceliumsMcp {
         let relationships = graph.relationships().await?;
 
         let group_by_dir = params.group_by_directory.unwrap_or(false);
-        let mut coupling = compute_module_coupling(&symbols, &relationships, group_by_dir);
-        // Stable pages: ties in instability ordered by path.
-        coupling.sort_by(|a, b| {
-            b.instability
-                .partial_cmp(&a.instability)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.module_path.cmp(&b.module_path))
-        });
-
+        let coupling = compute_module_coupling(&symbols, relationships.iter(), group_by_dir);
         let total_count = coupling.len();
         let page = Page::new(params.limit, params.offset, Budget::new(30, 200)).take(coupling);
 
@@ -565,7 +554,7 @@ impl MyceliumsMcp {
 
     #[tool(
         name = "quality_hotspots",
-        description = "Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring symbols are architecturally critical AND frequently changed — prime candidates for refactoring.",
+        description = "Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring functions, methods and classes of the product code are architecturally critical AND in files that change often — prime candidates for refactoring.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -578,19 +567,28 @@ impl MyceliumsMcp {
         Parameters(params): Parameters<QualityHotspotsParams>,
     ) -> TextResult {
         let graph = self.graph_for(params.repo_id.as_deref()).await?;
+        let root = repo_info(graph.repo_id())?.path;
 
         let symbols = graph.symbols().await?;
         let relationships = graph.relationships().await?;
 
         let page = Page::new(params.top_n, params.offset, Budget::LIST);
-        let hotspots = page.take_open(compute_hotspot_scores(
-            &symbols,
-            &relationships,
-            page.fetch(),
-        ));
+        let fetch = page.fetch();
+        // Runs git and computes: not on the threads that answer other calls.
+        let (hotspots, no_history) = tokio::task::spawn_blocking(move || {
+            let (commits, no_history) = match commits_per_file(root.as_ref()) {
+                Ok(commits) => (commits, None),
+                Err(e) => (HashMap::new(), Some(e.to_string())),
+            };
+            let hotspots = compute_hotspot_scores(&symbols, &relationships, &commits, fetch);
+            (hotspots, no_history)
+        })
+        .await
+        .map_err(|e| ToolError::internal("the hotspot computation failed", e))?;
 
+        let hotspots = page.take_open(hotspots);
         let body = with_notice(
-            format::format_hotspots(&hotspots.items),
+            format::format_hotspots(&hotspots.items, no_history.as_deref()),
             hotspots.notice.as_deref(),
         );
         self.graph_text(&graph, body).await

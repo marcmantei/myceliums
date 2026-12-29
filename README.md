@@ -263,7 +263,7 @@ The MCP `analyze` tool answers once the graph is built and then embeds in the ba
 | `myc communities <repo>` | Show code communities detected by the Leiden algorithm |
 | `myc processes <repo>` | Show traced execution flows from entry points |
 | `myc impact` | Detect which symbols are affected by the current git diff |
-| `myc impact <symbol\|file>` | What calls or imports a symbol or file, transitively, and in which files |
+| `myc impact <symbol\|file>` | What calls or uses a symbol or file, transitively, and in which files |
 | `myc callers <symbol>` / `myc callees <symbol>` | Callers / callees with file:line (`--depth N` for chains, `--json`) |
 | `myc explore <question>` | How does X work? The source of the functions involved and the calls between them, in one answer |
 | `myc context <task text>` | Token-budgeted context pack for a task (`--json` for agent harnesses) |
@@ -702,7 +702,7 @@ graph TD
     
     B --> C["Symbol Extraction<br/>(functions, classes, interfaces, traits, structs, enums, mixins)"]
     
-    C --> D["Relationship Resolution<br/>(calls, imports, implements, member-of, contained-by)"]
+    C --> D["Relationship Resolution<br/>(calls, uses, overrides, member-of, contained-by)"]
     
     D --> E["Community Detection<br/>(Leiden algorithm)"]
     D --> F["Process Tracing<br/>(entry-point → call chain)"]

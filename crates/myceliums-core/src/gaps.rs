@@ -16,6 +16,8 @@
 //!   shows. Here a call by the name of a library method counts too
 //!   (`payload.items()` for the project's `items`). Among the calls made it
 //!   does not: nearly every function maps, copies or joins something;
+//! * **uses that never get an edge** (#255): naming a type, inheriting from a
+//!   class, reading a constant or variable, importing any of them;
 //! * a tool-specific cut (a page, chains longer than the listed window).
 //!
 //! The MCP tools and the `myc` navigation commands render the reasons with
@@ -25,7 +27,7 @@
 
 use crate::navigation::DepthCut;
 use crate::resolver::{CallResolutionStats, UnlinkedCall, UnlinkedReason};
-use myceliums_storage::CodeSymbol;
+use myceliums_storage::{CodeSymbol, SymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Examples listed per reason.
@@ -54,6 +56,11 @@ pub struct Gaps<'a> {
     /// walk counts unlinked call sites by name: the call sites in them are
     /// unknown, wherever the walked symbols are.
     pub unknown_call_site_files: usize,
+    /// Definitions asked about that code can use without an edge: types,
+    /// classes, constants and variables.
+    pub used_without_edge: Vec<&'a CodeSymbol>,
+    /// The file asked about: importing it alone makes no edge.
+    pub imported_without_edge: Option<&'a str>,
 }
 
 impl<'a> Gaps<'a> {
@@ -120,6 +127,25 @@ impl<'a> Gaps<'a> {
         self.unlinked_in.extend(named);
     }
 
+    /// Records who may use the changed definitions without an edge that says
+    /// so. `file` is the file they fill, when the question was about it.
+    pub fn uses_without_edge(&mut self, changed: &[&'a CodeSymbol], file: Option<&'a str>) {
+        use SymbolKind::{Class, Constant, Enum, Interface, TypeAlias, Variable};
+        self.imported_without_edge = file;
+        if file.is_none() {
+            self.used_without_edge = changed
+                .iter()
+                .filter(|symbol| {
+                    matches!(
+                        symbol.kind,
+                        Class | Constant | Enum | Interface | TypeAlias | Variable
+                    )
+                })
+                .copied()
+                .collect();
+        }
+    }
+
     /// Whether anything was left out.
     pub fn is_empty(&self) -> bool {
         self.other.is_empty()
@@ -129,6 +155,8 @@ impl<'a> Gaps<'a> {
             && !self.record_missing
             && self.unknown.is_empty()
             && self.unknown_call_site_files == 0
+            && self.used_without_edge.is_empty()
+            && self.imported_without_edge.is_none()
     }
 
     /// Places the walk did not follow: symbols one more hop would add,
@@ -223,6 +251,26 @@ impl<'a> Gaps<'a> {
                 self.unknown_call_site_files
             ));
         }
+        if !self.used_without_edge.is_empty() {
+            let names: Vec<String> = self
+                .used_without_edge
+                .iter()
+                .take(EXAMPLES)
+                .map(|symbol| format!("`{}`", symbol.name))
+                .collect();
+            out.push(format!(
+                "code that names a type, inherits from a class or reads a constant or variable \
+                 gets no edge to it, so users may be missing: {}{}",
+                names.join(", "),
+                more(self.used_without_edge.len())
+            ));
+        }
+        if let Some(file) = self.imported_without_edge {
+            out.push(format!(
+                "a file that only imports types, classes, constants or variables gets no edge, \
+                 so importers of {file} may be missing"
+            ));
+        }
         out
     }
 
@@ -239,10 +287,10 @@ impl<'a> Gaps<'a> {
         if self.is_empty() {
             return String::new();
         }
-        let mut out = format!(
-            "Incomplete ({} branch(es) not followed):\n",
-            self.branches()
-        );
+        let mut out = match self.branches() {
+            0 => "Incomplete (extent unknown):\n".to_string(),
+            n => format!("Incomplete ({n} branch(es) not followed):\n"),
+        };
         for reason in self.reasons(noun) {
             out.push_str(&format!("  - {reason}\n"));
         }
@@ -250,15 +298,38 @@ impl<'a> Gaps<'a> {
         out
     }
 
-    /// The generic next step for unlinked calls: read them.
-    pub fn read_the_source(&self) -> Option<String> {
+    /// The next steps where only the source knows more: read it.
+    pub fn read_the_source(&self) -> Vec<String> {
+        let mut next = Vec::new();
         if !self.unlinked_out.is_empty() {
-            return Some("read the source at the lines listed above".to_string());
+            next.push("read the source at the lines listed above".to_string());
+        } else if let Some((name, _)) = self.unlinked_in.first() {
+            next.push(format!(
+                "search the source for `{name}(` (grep): those call sites may call it"
+            ));
         }
-        let (name, _) = self.unlinked_in.first()?;
-        Some(format!(
-            "search the source for `{name}(` (grep): those call sites may call it"
-        ))
+        if let Some(symbol) = self.used_without_edge.first() {
+            next.push(format!("search the source for `{}` (grep)", symbol.name));
+        }
+        if let Some(file) = self.imported_without_edge {
+            let module = module_name(file);
+            next.push(format!(
+                "search the source for imports of `{module}` (grep)"
+            ));
+        }
+        next
+    }
+}
+
+/// The name that imports know a file by: its own without the extension, or
+/// that of the directory it stands for.
+fn module_name(file: &str) -> &str {
+    let mut parts = file.rsplit('/');
+    let name = parts.next().unwrap_or(file);
+    let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+    match name {
+        "__init__" | "index" | "mod" => parts.next().unwrap_or(name),
+        _ => name,
     }
 }
 
@@ -337,6 +408,52 @@ mod tests {
         let gaps = Gaps::default();
         assert!(gaps.is_empty());
         assert_eq!(gaps.block("callers", "x"), "");
+    }
+
+    #[test]
+    fn uses_that_get_no_edge_are_named() {
+        let function = sym("run", "src/app.py");
+        let base = CodeSymbol {
+            kind: SymbolKind::Class,
+            ..sym("Base", "src/app.py")
+        };
+        let mut gaps = Gaps::default();
+        gaps.uses_without_edge(&[&function], None);
+        assert!(gaps.is_empty());
+
+        gaps.uses_without_edge(&[&function, &base], None);
+        assert_eq!(
+            gaps.reasons("dependents"),
+            ["code that names a type, inherits from a class or reads a constant or variable gets no edge to it, so users may be missing: `Base`"]
+        );
+        assert_eq!(
+            gaps.read_the_source(),
+            ["search the source for `Base` (grep)"]
+        );
+        assert!(gaps
+            .block("dependents", "x")
+            .starts_with("Incomplete (extent unknown):\n"));
+
+        // Of a file, even one without definitions.
+        let mut gaps = Gaps::default();
+        gaps.uses_without_edge(&[], Some("src/globals.py"));
+        assert_eq!(
+            gaps.reasons("dependents"),
+            ["a file that only imports types, classes, constants or variables gets no edge, so importers of src/globals.py may be missing"]
+        );
+        assert_eq!(
+            gaps.read_the_source(),
+            ["search the source for imports of `globals` (grep)"]
+        );
+    }
+
+    #[test]
+    fn a_file_can_stand_for_its_directory() {
+        assert_eq!(module_name("src/flask/globals.py"), "globals");
+        assert_eq!(module_name("src/flask/json/__init__.py"), "json");
+        assert_eq!(module_name("web/src/components/index.ts"), "components");
+        assert_eq!(module_name("index.js"), "index");
+        assert_eq!(module_name("web/user.service.ts"), "user.service");
     }
 
     #[test]

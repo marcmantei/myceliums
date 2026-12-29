@@ -22,7 +22,7 @@ fn diff_or_git(diff: Option<String>, repo_id: &str) -> Result<String, ToolError>
 impl MyceliumsMcp {
     #[tool(
         name = "impact_of_change",
-        description = "What breaks if I change this? For a symbol or a file: everything that calls or imports it, direct and transitive, grouped by file, then the docs naming it. With neither: the uncommitted diff (git diff HEAD) or the diff you pass.",
+        description = "What breaks if I change this? For a symbol or a file: everything that calls or uses it, direct and transitive, grouped by file, then the docs naming it. With neither: the uncommitted diff (git diff HEAD) or the diff you pass.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -535,10 +535,12 @@ fn with_gaps(body: String, block: &str) -> String {
 }
 
 /// What a dependents walk from `roots` up to `depth` did not follow: the
-/// depth cut, and unlinked call sites named like the roots or like the
-/// dependents short of the depth limit (their callers are what it lists).
+/// depth cut, unlinked call sites named like the roots or like the
+/// dependents short of the depth limit (their callers are what it lists), and
+/// uses of the roots, or of the whole `file` they are, that get no edge.
 fn impact_gaps<'a>(
     roots: &[&'a myceliums_storage::CodeSymbol],
+    file: Option<&'a str>,
     found: &navigation::Walked<'a>,
     depth: u32,
     stats: Option<&myceliums_core::CallResolutionStats>,
@@ -566,9 +568,8 @@ fn impact_gaps<'a>(
     if gaps.needs_full_analysis() {
         next.push(super::graph::full_analysis(repo_id));
     }
-    if let Some(read) = gaps.read_the_source() {
-        next.push(read);
-    }
+    gaps.uses_without_edge(roots, file);
+    next.extend(gaps.read_the_source());
     gaps.block("dependents", &next.join("; then "))
 }
 
@@ -607,15 +608,14 @@ impl MyceliumsMcp {
             (None, None, None) => format!("impact_of_change(repo_id={repo_id:?}, "),
         };
         let stats = crate::index_status::call_resolution(&graph.store()).await;
-        let params_file = params.file_path.clone();
-        let (subject, roots) = match (params.symbol_name, params.file_path) {
+        let (subject, roots, file) = match (params.symbol_name, params.file_path) {
             (Some(name), _) => {
                 let s = navigation::resolve(&symbols, &name)?;
                 let subject = format!(
                     "{} ({}, {}:{}-{})",
                     s.qualified_name, s.kind, s.file_path, s.start_line, s.end_line
                 );
-                (subject, vec![s])
+                (subject, vec![s], None)
             }
             (None, Some(path)) => {
                 // Core's file matching (exact path, else a unique suffix), as
@@ -635,7 +635,8 @@ impl MyceliumsMcp {
                         path
                     }
                 };
-                (format!("{path} ({} definitions)", roots.len()), roots)
+                let subject = format!("{path} ({} definitions)", roots.len());
+                (subject, roots, Some(path))
             }
             (None, None) => {
                 let diff_text = diff_or_git(params.diff, &repo_id)?;
@@ -654,8 +655,15 @@ impl MyceliumsMcp {
                         })
                         .collect();
                     let found = navigation::dependents(&symbols, &relationships, &roots, depth);
-                    let block =
-                        impact_gaps(&roots, &found, depth, stats.as_ref(), &repo_id, &again);
+                    let block = impact_gaps(
+                        &roots,
+                        None,
+                        &found,
+                        depth,
+                        stats.as_ref(),
+                        &repo_id,
+                        &again,
+                    );
                     let docs = crate::docs::section(
                         &graph.store(),
                         &symbols,
@@ -671,15 +679,19 @@ impl MyceliumsMcp {
             }
         };
         let found = navigation::dependents(&symbols, &relationships, &roots, depth);
-        let block = impact_gaps(&roots, &found, depth, stats.as_ref(), &repo_id, &again);
+        let block = impact_gaps(
+            &roots,
+            file.as_deref(),
+            &found,
+            depth,
+            stats.as_ref(),
+            &repo_id,
+            &again,
+        );
         // The docs that name what changes (#180).
-        let docs_label = match (roots.first(), &params_file) {
-            (Some(first), Some(_)) => first.file_path.as_str(),
-            _ => subject.as_str(),
-        };
-        let docs_subject = match (&roots[..], &params_file) {
+        let docs_subject = match (&roots[..], &file) {
             ([one], None) => crate::docs::Subject::Symbol(one),
-            _ => crate::docs::Subject::Several(docs_label),
+            (_, file) => crate::docs::Subject::Several(file.as_deref().unwrap_or(&subject)),
         };
         let docs = crate::docs::section(
             &graph.store(),

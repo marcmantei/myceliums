@@ -73,7 +73,7 @@ skip_patterns = ["min.js", "min.css", "bundle.js", "map"]
 | `resolution` | float | `1.0` | Leiden modularity resolution for the communities stored by `analyze`. Higher values produce more (smaller) communities, lower values produce fewer (larger) communities. Values ≤ 0 count as `1.0` |
 
 Community detection runs the Leiden algorithm for modularity on the symbols
-joined by CALLS (weight 3), IMPORTS (2) and CONTAINED_BY (1) relationships.
+joined by CALLS (weight 3) and CONTAINED_BY (1) relationships.
 Each pass costs time linear in the number of edges; see #172 for
 measurements.
 

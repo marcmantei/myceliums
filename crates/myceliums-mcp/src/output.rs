@@ -225,6 +225,8 @@ pub struct CycleItemOutput {
     pub members: Vec<String>,
     pub size: usize,
     pub files: Vec<String>,
+    /// Members that call or import each other in this order, the last one the first.
+    pub round: Vec<String>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]

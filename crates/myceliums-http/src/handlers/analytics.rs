@@ -63,16 +63,7 @@ pub(crate) async fn get_centrality(
     let symbols = graph.symbols().await.map_err(|e| repo.error(e))?;
     let relationships = graph.relationships().await.map_err(|e| repo.error(e))?;
 
-    let centrality = match myceliums_core::compute_centrality(&relationships) {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(ApiError::internal(
-                "centrality computation failed",
-                e,
-                &repo,
-            ))
-        }
-    };
+    let centrality = myceliums_core::compute_centrality(relationships.iter());
 
     let uid_map: HashMap<&str, &myceliums_storage::CodeSymbol> =
         symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
@@ -281,10 +272,7 @@ pub(crate) async fn get_cycles(
     let symbols = graph.symbols().await.map_err(|e| repo.error(e))?;
     let relationships = graph.relationships().await.map_err(|e| repo.error(e))?;
 
-    let cycles = match myceliums_core::detect_cycles(&symbols, &relationships, true, true, 2) {
-        Ok(c) => c,
-        Err(e) => return Err(ApiError::internal("cycle detection failed", e, &repo)),
-    };
+    let cycles = myceliums_core::detect_cycles(&symbols, &relationships, true, true, 2);
 
     let total_count = cycles.len();
     let cycle_entries: Vec<CycleEntryResponse> = cycles

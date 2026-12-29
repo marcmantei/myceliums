@@ -440,17 +440,16 @@ line.
 What could break if I change this? Give at most one of `symbol_name`,
 `file_path` and `diff` (more is `invalid_params`). Text result.
 
-* **Symbol or file:** every symbol that calls or imports it (for a file: any
+* **Symbol or file:** every symbol that calls or uses it (for a file: any
   symbol the file defines), transitively up to `depth`, in sections *Direct
   dependents* (these must change too if a signature changes) and *Indirect
   dependents* (with `[depth N via X]`), each one line per dependent,
   `qualified_name kind :start-end`, under its file (#181; the file headings
   replace the former *Files with dependents* section, the first line counts
-  the files). IMPORTS edges are marked `[imports]`, name-matched CALLS edges
-  `(resolved: …)`.
+  the files). Name-matched CALLS edges are marked `(resolved: …)`.
 * **Diff (default):** the impact report of the uncommitted diff (`git diff
   HEAD` in the repository) or of the `diff` passed: changed symbols, symbols
-  affected through calls and imports in both directions, files, and a risk
+  affected through calls and uses in both directions, files, and a risk
   score.
 
 When the walk stopped short, an `Incomplete (N branch(es) not followed)`
@@ -458,7 +457,10 @@ block follows the first line: the depth limit (how many dependents one more
 step adds) and unlinked call sites named like the changed symbols or their
 dependents, with a `Next:` line (`impact_of_change(repo_id="r",
 symbol_name="x", depth=3)`; for the uncommitted diff the call without a
-diff, which reads `git diff HEAD` again).
+diff, which reads `git diff HEAD` again). Imports have no edges yet, and
+neither has code that names a type, inherits from a class or reads a constant
+or variable (#255). For those, and for every whole file, the block says that
+users may be missing, and the `Next:` line which name to search for.
 
 **Docs mentioning** (#180). Last, in every mode, the docs that name what
 changes: Markdown, MDX and AsciiDoc sections whose code spans, roles or API
@@ -1023,6 +1025,8 @@ Detect structural weaknesses in the codebase: untested code (functions with no t
 
 Compute centrality metrics (degree, betweenness, closeness, eigenvector) for all symbols in the call graph. Returns the top-N symbols ranked by the chosen metric. Betweenness identifies bridge/bottleneck symbols, closeness measures how central a symbol is, eigenvector highlights symbols connected to other important symbols.
 
+The graph joins symbols that call, use or contain each other. With more than 512 of them, betweenness and closeness are estimates from the paths of 512 evenly chosen ones.
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `repo_id` | string | no | most recent | Repository ID |
@@ -1039,7 +1043,7 @@ Compute quality metrics for the Leiden community partitioning: overall modularit
 
 ### `detect_circular_dependencies`
 
-Detect circular dependencies using Tarjan's strongly connected components algorithm. Returns groups of symbols that form dependency cycles. Use to find architectural issues like mutual imports or call cycles.
+Detect circular dependencies: groups of symbols that all reach each other (strongly connected components). `Round` shows a short way round, on which each symbol calls the next one. Imports have no edges yet, so files that only import each other are not found.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -1050,7 +1054,7 @@ Detect circular dependencies using Tarjan's strongly connected components algori
 
 ### `get_dependencies`
 
-Compute file-level dependencies: direct imports, transitive closure (all files reachable via import chains), and reverse dependents (files that import this file). Use before refactoring to understand the full impact of moving or deleting a file.
+Which files does this file use, and which use it? Lists the files whose functions and classes its code calls or uses, all files it reaches through them, and the files that use this one. Use before moving or deleting a file. Files that share only a type, a constant or a variable are not listed: imports have no edges yet.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -1060,7 +1064,7 @@ Compute file-level dependencies: direct imports, transitive closure (all files r
 
 ### `get_module_coupling`
 
-Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules.
+Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories, from the calls and uses between them. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules: the most unstable that others depend on come first, and what nothing depends on comes last.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -1070,7 +1074,9 @@ Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) 
 
 ### `quality_hotspots`
 
-Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring symbols are architecturally critical AND frequently changed, making them prime candidates for refactoring.
+Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring functions, methods and classes of the product code are architecturally critical AND in files that change often, making them prime candidates for refactoring.
+
+`Score = betweenness × (1 + churn / 100) × (0.5 + instability)`. The churn is how many of the last 2,000 commits changed the file. The instability is the share of the file's links with other files that lead out of it. What only tests use does not count. Without git history, the score is that of a file without changes, and the answer says so.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|

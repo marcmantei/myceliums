@@ -385,9 +385,7 @@ pub async fn cmd_calls(
     if gaps.needs_full_analysis() {
         next.push(full_analysis(&graph.info));
     }
-    if let Some(read) = gaps.read_the_source() {
-        next.push(read);
-    }
+    next.extend(gaps.read_the_source());
     let incomplete = Incomplete::new(&gaps, noun, next);
     let hits = walk.to_hits();
     let freshness = &graph.freshness;
@@ -421,7 +419,7 @@ fn looks_like_path(target: &str) -> bool {
 }
 
 /// `myc impact <symbol|file>`: what depends on a symbol, or on every
-/// definition in a file, over incoming call and import edges.
+/// definition in a file, over incoming calls and uses.
 pub async fn cmd_impact_target(
     target: &str,
     depth: u32,
@@ -435,6 +433,7 @@ pub async fn cmd_impact_target(
     } else {
         vec![]
     };
+    let file = file_roots.first().map(|symbol| symbol.file_path.as_str());
     let (subject, roots) = if !file_roots.is_empty() {
         (format!("file {}", file_roots[0].file_path), file_roots)
     } else if looks_like_path(target)
@@ -483,12 +482,11 @@ pub async fn cmd_impact_target(
                 .map(|h| h.symbol),
         ),
     );
+    gaps.uses_without_edge(&roots, file);
     if gaps.needs_full_analysis() {
         next.push(full_analysis(&graph.info));
     }
-    if let Some(read) = gaps.read_the_source() {
-        next.push(read);
-    }
+    next.extend(gaps.read_the_source());
     let incomplete = Incomplete::new(&gaps, "dependents", next);
     let freshness = &graph.freshness;
     let files_line = format!(

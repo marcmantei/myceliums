@@ -834,9 +834,7 @@ fn trace_gaps(
     if gaps.needs_full_analysis() {
         next.push(full_analysis(call.repo_id));
     }
-    if let Some(read) = gaps.read_the_source() {
-        next.push(read);
-    }
+    next.extend(gaps.read_the_source());
     if next.is_empty() {
         next.push(format!(
             "find_callers(repo_id={:?}, symbol_name={:?}, depth=2)",
@@ -1167,9 +1165,7 @@ impl MyceliumsMcp {
         if gaps.needs_full_analysis() {
             next.push(full_analysis(repo_id));
         }
-        if let Some(read) = gaps.read_the_source() {
-            next.push(read);
-        }
+        next.extend(gaps.read_the_source());
         let incomplete = crate::incomplete::structured(&gaps, noun, next.join("; then "));
         let page = request.take(found);
         // A caller list answers "what must change with it": name the docs

@@ -1,113 +1,245 @@
-use crate::error::Result;
-use anyhow::anyhow;
-use graphrs::algorithms::centrality::betweenness::betweenness_centrality;
-use graphrs::algorithms::centrality::closeness::closeness_centrality;
-use graphrs::algorithms::centrality::eigenvector::eigenvector_centrality;
-use graphrs::{Edge, Graph, GraphSpecs, Node};
+//! How central the symbols are in the graph of calls, imports and files.
+//!
+//! The graph has no directions, and two symbols are neighbours or not: neither
+//! the kind nor the number of the relationships between them matters. In a real
+//! repository many pairs have several, such as two functions that call each
+//! other (#255).
+
 use myceliums_storage::{Relationship, RelationshipKind};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// From how many symbols the shortest paths are followed. In a larger graph,
+/// betweenness and closeness are estimates from an even sample: following the
+/// paths from every symbol of a repository with 50,000 takes minutes.
+const SOURCES: usize = 512;
+
+/// The sources one thread follows before the sums are added up. Fixed, because
+/// the order of additions changes the last digits.
+const SOURCES_PER_TASK: usize = 32;
 
 /// Centrality scores for a single graph node.
 #[derive(Debug, Clone)]
 pub struct NodeCentrality {
     /// Symbol uid.
     pub uid: String,
-    /// Normalized degree centrality.
+    /// Share of the other nodes that are its neighbours.
     pub degree: f64,
-    /// Normalized betweenness centrality.
+    /// Share of the shortest paths between two other nodes that run through it.
     pub betweenness: f64,
-    /// Closeness centrality.
+    /// Inverse of the mean distance to the nodes it reaches, times the share of
+    /// the nodes it reaches (Wasserman and Faust).
     pub closeness: f64,
-    /// Eigenvector centrality.
+    /// Eigenvector centrality: high for the neighbours of central nodes.
     pub eigenvector: f64,
 }
 
-/// Build the undirected `graphrs` graph that both community detection and
-/// centrality share. Filters self-loops, includes CALLS (3.0),
-/// IMPORTS (2.0), and CONTAINED_BY (1.0) edges.
-pub fn build_undirected_graph(relationships: &[Relationship]) -> Result<Graph<String, ()>> {
-    let structural: Vec<(&Relationship, f64)> = relationships
-        .iter()
-        .filter_map(|r| match r.kind {
-            RelationshipKind::Calls => Some((r, 3.0)),
-            RelationshipKind::Imports => Some((r, 2.0)),
-            RelationshipKind::ContainedBy => Some((r, 1.0)),
-            _ => None,
-        })
-        .collect();
-
-    let mut uids: HashSet<String> = HashSet::new();
-    for (rel, _) in &structural {
-        uids.insert(rel.source_uid.clone());
-        uids.insert(rel.target_uid.clone());
-    }
-
-    let nodes: Vec<Arc<Node<String, ()>>> = uids
-        .iter()
-        .map(|uid| Node::from_name(uid.clone()))
-        .collect();
-
-    let edges: Vec<Arc<Edge<String, ()>>> = structural
-        .iter()
-        .filter(|(rel, _)| rel.source_uid != rel.target_uid)
-        .map(|(rel, weight)| {
-            Edge::with_weight(rel.source_uid.clone(), rel.target_uid.clone(), *weight)
-        })
-        .collect();
-
-    let graph =
-        Graph::<String, ()>::new_from_nodes_and_edges(nodes, edges, GraphSpecs::undirected())
-            .map_err(|e| anyhow!("Failed to create graph: {:?}", e))?;
-    Ok(graph)
+/// The centrality of every symbol and file that calls, imports or contains
+/// another one or is called, imported or contained by one.
+pub fn compute_centrality<'a>(
+    relationships: impl IntoIterator<Item = &'a Relationship>,
+) -> HashMap<String, NodeCentrality> {
+    Graph::new(relationships).centrality(SOURCES)
 }
 
-/// Compute all four centrality metrics for every node in the graph.
-///
-/// Returns `None` if there are not enough structural relationships.
-pub fn compute_centrality(
-    relationships: &[Relationship],
-) -> Result<HashMap<String, NodeCentrality>> {
-    let graph = build_undirected_graph(relationships)?;
+/// What `relationships` join, each pair once: the uids, and the links between
+/// them as positions in that list. Without links of a symbol with itself.
+pub(crate) fn numbered<'a>(
+    relationships: impl Iterator<Item = &'a Relationship>,
+) -> (Vec<&'a str>, Vec<(usize, usize)>) {
+    let joined: Vec<(&str, &str)> = relationships
+        .map(|r| (r.source_uid.as_str(), r.target_uid.as_str()))
+        .filter(|(from, to)| from != to)
+        .collect();
+    let mut uids: Vec<&str> = joined.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    uids.sort_unstable();
+    uids.dedup();
+    let position: HashMap<&str, usize> = uids.iter().zip(0..).map(|(uid, i)| (*uid, i)).collect();
+    let mut links: Vec<(usize, usize)> = joined
+        .into_iter()
+        .map(|(from, to)| (position[from], position[to]))
+        .collect();
+    links.sort_unstable();
+    links.dedup();
+    (uids, links)
+}
 
-    // Degree centrality (already used in community.rs via graphrs)
-    let degree = graphrs::algorithms::centrality::degree::degree_centrality(&graph);
+struct Graph<'a> {
+    uids: Vec<&'a str>,
+    /// For each node its neighbours, each of them once.
+    neighbours: Vec<Vec<usize>>,
+}
 
-    // Betweenness — weighted, normalized
-    let between = betweenness_centrality(&graph, true, true).unwrap_or_default();
-
-    // Closeness — weighted, Wasserman-Faust improved
-    let close = closeness_centrality(&graph, true, true).unwrap_or_default();
-
-    // Eigenvector — weighted, default convergence params
-    let eigen = eigenvector_centrality(&graph, true, None, None).unwrap_or_default();
-
-    let mut result: HashMap<String, NodeCentrality> = HashMap::new();
-
-    for (uid, &deg) in &degree {
-        result.insert(
-            uid.clone(),
-            NodeCentrality {
-                uid: uid.clone(),
-                degree: deg,
-                betweenness: between.get(uid).copied().unwrap_or(0.0),
-                closeness: close.get(uid).copied().unwrap_or(0.0),
-                eigenvector: eigen.get(uid).copied().unwrap_or(0.0),
-            },
+impl<'a> Graph<'a> {
+    fn new(relationships: impl IntoIterator<Item = &'a Relationship>) -> Self {
+        use RelationshipKind::{Calls, ContainedBy, Imports};
+        let (uids, links) = numbered(
+            relationships
+                .into_iter()
+                .filter(|r| matches!(r.kind, Calls | Imports | ContainedBy)),
         );
+        let mut neighbours = vec![Vec::new(); uids.len()];
+        for (a, b) in links {
+            neighbours[a].push(b);
+            neighbours[b].push(a);
+        }
+        for list in &mut neighbours {
+            list.sort_unstable();
+            list.dedup();
+        }
+        Self { uids, neighbours }
     }
 
-    Ok(result)
+    fn centrality(&self, max_sources: usize) -> HashMap<String, NodeCentrality> {
+        let count = self.uids.len();
+        let sources: Vec<usize> = if count <= max_sources {
+            (0..count).collect()
+        } else {
+            (0..max_sources).map(|i| i * count / max_sources).collect()
+        };
+        let paths = self.paths_from(&sources);
+        let eigenvector = self.eigenvector();
+        // Without neighbours or paths the sums are 0, whatever they are divided by.
+        let share = |part: f64, of: usize| part / of.max(1) as f64;
+        (0..count)
+            .map(|node| {
+                let is_source = sources.binary_search(&node).is_ok();
+                let other_sources = sources.len() - usize::from(is_source);
+                let reached_from = f64::from(paths.reached_from[node]);
+                let centrality = NodeCentrality {
+                    uid: self.uids[node].to_string(),
+                    degree: share(self.neighbours[node].len() as f64, count - 1),
+                    betweenness: share(
+                        share(paths.through[node], other_sources),
+                        count.saturating_sub(2),
+                    ),
+                    closeness: share(reached_from, other_sources)
+                        * share(reached_from, paths.steps[node]),
+                    eigenvector: eigenvector[node],
+                };
+                (centrality.uid.clone(), centrality)
+            })
+            .collect()
+    }
+
+    fn paths_from(&self, sources: &[usize]) -> Paths {
+        let of_tasks: Vec<Paths> = sources
+            .par_chunks(SOURCES_PER_TASK)
+            .map(|sources| {
+                let mut paths = Paths::none(self.uids.len());
+                for source in sources {
+                    self.follow_paths(*source, &mut paths);
+                }
+                paths
+            })
+            .collect();
+        of_tasks
+            .into_iter()
+            .fold(Paths::none(self.uids.len()), Paths::and)
+    }
+
+    /// Adds the shortest paths from `source` to all nodes, with the algorithm
+    /// of Brandes ("A Faster Algorithm for Betweenness Centrality", 2001).
+    fn follow_paths(&self, source: usize, sums: &mut Paths) {
+        const UNSEEN: usize = usize::MAX;
+        let mut steps = vec![UNSEEN; self.uids.len()];
+        let mut paths = vec![0.0; self.uids.len()];
+        // The nodes from near to far.
+        let mut reached = vec![source];
+        steps[source] = 0;
+        paths[source] = 1.0;
+        let mut next = 0;
+        while let Some(&node) = reached.get(next) {
+            next += 1;
+            for &neighbour in &self.neighbours[node] {
+                if steps[neighbour] == UNSEEN {
+                    steps[neighbour] = steps[node] + 1;
+                    reached.push(neighbour);
+                }
+                if steps[neighbour] == steps[node] + 1 {
+                    paths[neighbour] += paths[node];
+                }
+            }
+        }
+
+        let mut through = vec![0.0; self.uids.len()];
+        for &node in reached[1..].iter().rev() {
+            for &neighbour in &self.neighbours[node] {
+                if steps[neighbour] + 1 == steps[node] {
+                    through[neighbour] += paths[neighbour] / paths[node] * (1.0 + through[node]);
+                }
+            }
+            sums.through[node] += through[node];
+            sums.reached_from[node] += 1;
+            sums.steps[node] += steps[node];
+        }
+    }
+
+    /// Power iteration. A node keeps its own score besides those of its
+    /// neighbours, otherwise the scores of a star alternate for ever.
+    fn eigenvector(&self) -> Vec<f64> {
+        const MAX_ROUNDS: usize = 100;
+        const TOLERANCE: f64 = 1e-6;
+        let mut scores = vec![1.0; self.uids.len()];
+        for _ in 0..MAX_ROUNDS {
+            let with_neighbours = |(node, neighbours): (usize, &Vec<usize>)| {
+                scores[node] + neighbours.iter().map(|n| scores[*n]).sum::<f64>()
+            };
+            let mut next: Vec<f64> = self
+                .neighbours
+                .par_iter()
+                .enumerate()
+                .map(with_neighbours)
+                .collect();
+            let length = next.iter().map(|score| score * score).sum::<f64>().sqrt();
+            next.iter_mut().for_each(|score| *score /= length);
+            let change: f64 = next.iter().zip(&scores).map(|(a, b)| (a - b).abs()).sum();
+            scores = next;
+            if change < TOLERANCE * scores.len() as f64 {
+                break;
+            }
+        }
+        scores
+    }
+}
+
+/// For each node, sums over the shortest paths from some sources to it and
+/// through it.
+struct Paths {
+    /// Of the paths from a source to another node, the share through this one.
+    through: Vec<f64>,
+    /// How many other sources reach it.
+    reached_from: Vec<u32>,
+    /// The steps from all of these.
+    steps: Vec<usize>,
+}
+
+impl Paths {
+    fn none(nodes: usize) -> Self {
+        Self {
+            through: vec![0.0; nodes],
+            reached_from: vec![0; nodes],
+            steps: vec![0; nodes],
+        }
+    }
+
+    fn and(mut self, more: Self) -> Self {
+        for node in 0..self.through.len() {
+            self.through[node] += more.through[node];
+            self.reached_from[node] += more.reached_from[node];
+            self.steps[node] += more.steps[node];
+        }
+        self
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use myceliums_storage::Relationship;
 
-    fn make_rel(source: &str, target: &str, kind: RelationshipKind) -> Relationship {
+    fn related(source: &str, target: &str, kind: RelationshipKind) -> Relationship {
         Relationship {
-            uid: format!("{}->{}", source, target),
+            uid: format!("{source}->{target}"),
             source_uid: source.to_string(),
             target_uid: target.to_string(),
             kind,
@@ -116,121 +248,127 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_centrality_on_linear_chain() {
-        // a -> b -> c: b should have highest betweenness
-        let rels = vec![
-            make_rel("a", "b", RelationshipKind::Calls),
-            make_rel("b", "c", RelationshipKind::Calls),
-        ];
+    fn calls(pairs: &[(&str, &str)]) -> Vec<Relationship> {
+        pairs
+            .iter()
+            .map(|(source, target)| related(source, target, RelationshipKind::Calls))
+            .collect()
+    }
 
-        let centrality = compute_centrality(&rels).unwrap();
-        assert_eq!(centrality.len(), 3);
-
-        let b = &centrality["b"];
-        let a = &centrality["a"];
+    fn close(value: f64, expected: f64) {
         assert!(
-            b.betweenness >= a.betweenness,
-            "b should have higher betweenness than a"
+            (value - expected).abs() < 1e-6,
+            "{value}, expected {expected}"
         );
     }
 
     #[test]
-    fn test_centrality_on_star_graph() {
-        // hub connected to a, b, c, d — hub should dominate all metrics
-        let rels = vec![
-            make_rel("hub", "a", RelationshipKind::Calls),
-            make_rel("hub", "b", RelationshipKind::Calls),
-            make_rel("hub", "c", RelationshipKind::Calls),
-            make_rel("hub", "d", RelationshipKind::Calls),
-        ];
-
-        let centrality = compute_centrality(&rels).unwrap();
-        let hub = &centrality["hub"];
-        assert!(hub.degree > 0.0);
-        assert!(hub.closeness > 0.0);
+    fn every_path_through_a_star_passes_its_hub() {
+        let star = calls(&[("hub", "a"), ("hub", "b"), ("hub", "c"), ("d", "hub")]);
+        let centrality = compute_centrality(&star);
+        assert_eq!(centrality.len(), 5);
+        let (hub, leaf) = (&centrality["hub"], &centrality["a"]);
+        close(hub.degree, 1.0);
+        close(hub.betweenness, 1.0);
+        close(hub.closeness, 1.0);
+        close(leaf.degree, 0.25);
+        close(leaf.betweenness, 0.0);
+        // One step to the hub, two to each of the three other leaves.
+        close(leaf.closeness, 4.0 / 7.0);
+        // The hub is worth as much as all four leaves: 1/√2 and 1/√8.
+        assert!((hub.eigenvector - 0.5f64.sqrt()).abs() < 1e-4);
+        assert!((leaf.eigenvector - 0.125f64.sqrt()).abs() < 1e-4);
     }
 
     #[test]
-    fn test_empty_relationships() {
-        let centrality = compute_centrality(&[]);
-        // Should fail gracefully — empty graph has no nodes
-        assert!(centrality.is_err() || centrality.unwrap().is_empty());
+    fn a_path_is_shared_by_equal_ways() {
+        // a - b - d and a - c - d.
+        let square = calls(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]);
+        for centrality in compute_centrality(&square).values() {
+            close(centrality.betweenness, 0.5 / 3.0);
+        }
     }
 
     #[test]
-    fn test_self_loops_filtered() {
-        let rels = vec![
-            make_rel("a", "a", RelationshipKind::Calls),
-            make_rel("a", "b", RelationshipKind::Calls),
-        ];
-        let centrality = compute_centrality(&rels).unwrap();
-        assert_eq!(centrality.len(), 2);
+    fn several_relationships_count_like_one() {
+        let once = calls(&[("a", "b"), ("b", "c")]);
+        let mut often = calls(&[("a", "b"), ("b", "a"), ("a", "b"), ("b", "c"), ("c", "c")]);
+        often.push(related("c", "b", RelationshipKind::Imports));
+        let (once, often) = (compute_centrality(&once), compute_centrality(&often));
+        assert_eq!(often.len(), 3);
+        close(often["b"].betweenness, 1.0);
+        for (uid, expected) in once {
+            close(often[&uid].degree, expected.degree);
+            close(often[&uid].betweenness, expected.betweenness);
+            close(often[&uid].closeness, expected.closeness);
+            close(often[&uid].eigenvector, expected.eigenvector);
+        }
     }
 
     #[test]
-    fn test_disconnected_components() {
-        // Two isolated clusters: (a->b) and (c->d)
-        let rels = vec![
-            make_rel("a", "b", RelationshipKind::Calls),
-            make_rel("c", "d", RelationshipKind::Calls),
+    fn imports_and_files_join_symbols_too() {
+        let relationships = [
+            related("a", "b", RelationshipKind::Calls),
+            related("b", "c", RelationshipKind::Imports),
+            related("c", "file", RelationshipKind::ContainedBy),
+            related("file", "x", RelationshipKind::References),
         ];
-        let centrality = compute_centrality(&rels).unwrap();
+        let centrality = compute_centrality(&relationships);
         assert_eq!(centrality.len(), 4);
-        // All nodes should have scores
-        assert!(centrality.contains_key("a"));
-        assert!(centrality.contains_key("c"));
+        close(centrality["b"].betweenness, 2.0 / 3.0);
+        close(centrality["c"].betweenness, 2.0 / 3.0);
     }
 
     #[test]
-    fn test_mixed_relationship_types() {
-        // CALLS (weight 3.0), IMPORTS (weight 2.0), CONTAINED_BY (weight 1.0)
-        let rels = vec![
-            make_rel("a", "b", RelationshipKind::Calls),
-            make_rel("b", "c", RelationshipKind::Imports),
-            make_rel("c", "d", RelationshipKind::ContainedBy),
-        ];
-        let centrality = compute_centrality(&rels).unwrap();
+    fn separate_parts_are_less_close() {
+        let centrality = compute_centrality(&calls(&[("a", "b"), ("c", "d")]));
         assert_eq!(centrality.len(), 4);
-        // All three edge types should contribute
-        let b = &centrality["b"];
-        let c = &centrality["c"];
-        assert!(b.degree > 0.0);
-        assert!(c.degree > 0.0);
+        // It reaches one of three others, in one step.
+        close(centrality["a"].closeness, 1.0 / 3.0);
+        close(centrality["a"].betweenness, 0.0);
     }
 
     #[test]
-    fn test_single_node_graph() {
-        // Single edge creates two nodes — test the smaller side
-        let rels = vec![make_rel("a", "b", RelationshipKind::Calls)];
-        let centrality = compute_centrality(&rels).unwrap();
-        assert_eq!(centrality.len(), 2);
-        // Both nodes exist with valid scores
-        assert!(centrality["a"].degree >= 0.0);
-        assert!(centrality["b"].degree >= 0.0);
+    fn nothing_to_follow() {
+        assert!(compute_centrality(&[]).is_empty());
+        assert!(compute_centrality(&calls(&[("a", "a")])).is_empty());
     }
 
+    /// Twenty modules of a hundred functions. Each function calls the entry of
+    /// its module and a neighbour, and the entries call each other in a ring.
     #[test]
-    fn test_fully_connected_graph() {
-        // Triangle: a-b, b-c, a-c — betweenness should be similar for all
-        let rels = vec![
-            make_rel("a", "b", RelationshipKind::Calls),
-            make_rel("b", "c", RelationshipKind::Calls),
-            make_rel("a", "c", RelationshipKind::Calls),
-        ];
-        let centrality = compute_centrality(&rels).unwrap();
-        assert_eq!(centrality.len(), 3);
-        // In a fully connected triangle, betweenness should be equal
-        let a_b = centrality["a"].betweenness;
-        let b_b = centrality["b"].betweenness;
-        let c_b = centrality["c"].betweenness;
-        let max_diff = (a_b - b_b).abs().max((b_b - c_b).abs());
-        assert!(
-            max_diff < 0.1,
-            "Betweenness should be roughly equal in triangle: a={}, b={}, c={}",
-            a_b,
-            b_b,
-            c_b
-        );
+    fn a_sample_finds_the_same_bridges() {
+        let name = |module: usize, function: usize| format!("{module:02}-{function:03}");
+        let mut relationships = Vec::new();
+        for module in 0..20 {
+            let entry = name(module, 0);
+            relationships.push(related(
+                &entry,
+                &name((module + 1) % 20, 0),
+                RelationshipKind::Calls,
+            ));
+            for function in 1..100 {
+                let caller = name(module, function);
+                relationships.push(related(&caller, &entry, RelationshipKind::Calls));
+                let neighbour = name(module, function % 99 + 1);
+                relationships.push(related(&caller, &neighbour, RelationshipKind::Calls));
+            }
+        }
+        let graph = Graph::new(&relationships);
+        let (exact, sampled) = (graph.centrality(usize::MAX), graph.centrality(SOURCES));
+        assert_eq!(exact.len(), 2000);
+        for module in 0..20 {
+            let entry = name(module, 0);
+            let (exact, sampled) = (&exact[&entry], &sampled[&entry]);
+            assert!(exact.betweenness > 0.2, "{exact:?}");
+            assert!((sampled.betweenness / exact.betweenness - 1.0).abs() < 0.05);
+            assert!((sampled.closeness / exact.closeness - 1.0).abs() < 0.05);
+        }
+        let most_of_the_rest = sampled
+            .iter()
+            .filter(|(uid, _)| !uid.ends_with("-000"))
+            .map(|(_, centrality)| centrality.betweenness)
+            .fold(0.0, f64::max);
+        assert!(most_of_the_rest < 0.01, "{most_of_the_rest}");
     }
 }

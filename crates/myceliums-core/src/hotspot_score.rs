@@ -6,9 +6,17 @@
 
 use crate::centrality::compute_centrality;
 use crate::dependencies::compute_module_coupling;
-use myceliums_storage::{CodeSymbol, Relationship, SymbolMetadata};
+use crate::error::Result;
+use crate::git_read::git_read;
+use myceliums_storage::{CodeSymbol, Relationship, SymbolKind};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+/// How many commits back the churn of a file is counted. What changed long
+/// ago says little about the work to come.
+pub const CHURN_COMMITS: u32 = 2000;
 
 /// A single hotspot entry with its composite score and contributing metrics.
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +43,28 @@ pub struct HotspotItem {
     pub instability: f64,
 }
 
+/// For each file under `root`, how many of the last [`CHURN_COMMITS`] commits
+/// changed it, without merges.
+pub fn commits_per_file(root: &Path) -> Result<HashMap<String, u32>> {
+    let count = CHURN_COMMITS.to_string();
+    let log = [
+        "log",
+        "--no-merges",
+        "--max-count",
+        &count,
+        "--relative",
+        "--name-only",
+        "--format=",
+        "-z",
+    ];
+    let names = git_read(root, &log, Duration::from_secs(30))?;
+    let mut commits = HashMap::new();
+    for file in names.split('\0').filter(|file| !file.is_empty()) {
+        *commits.entry(file.to_string()).or_insert(0) += 1;
+    }
+    Ok(commits)
+}
+
 /// Compute the top-N quality hotspots by combining centrality, git churn, and instability.
 ///
 /// Score formula: `betweenness * (1.0 + commit_count / 100.0) * (0.5 + instability)`
@@ -42,20 +72,30 @@ pub struct HotspotItem {
 /// Higher scores indicate symbols that are both architecturally important
 /// (high betweenness) AND frequently changed (high commit count) in
 /// unstable modules — prime refactoring candidates.
+///
+/// Only functions, methods and classes of the product code count, and only
+/// what the product code uses: a helper that every test calls is no hotspot.
+/// `commits` is what [`commits_per_file`] found.
 pub fn compute_hotspot_scores(
     symbols: &[CodeSymbol],
     relationships: &[Relationship],
+    commits: &HashMap<String, u32>,
     top_n: usize,
 ) -> Vec<HotspotItem> {
-    if symbols.is_empty() {
-        return Vec::new();
-    }
-
     // 1. Centrality metrics
-    let centrality = compute_centrality(relationships).unwrap_or_default();
+    let tests: HashSet<&str> = symbols
+        .iter()
+        .filter(|symbol| symbol.is_test())
+        .map(|symbol| symbol.uid.as_str())
+        .collect();
+    let of_product = || {
+        let is_of_test = |r: &Relationship| tests.contains(r.source_uid.as_str());
+        relationships.iter().filter(move |r| !is_of_test(r))
+    };
+    let centrality = compute_centrality(of_product());
 
     // 2. Module instability (file-level)
-    let coupling = compute_module_coupling(symbols, relationships, false);
+    let coupling = compute_module_coupling(symbols, of_product(), false);
     let file_instability: HashMap<&str, f64> = coupling
         .iter()
         .map(|c| (c.module_path.as_str(), c.instability))
@@ -64,46 +104,35 @@ pub fn compute_hotspot_scores(
     // 3. Build scored items
     let mut items: Vec<HotspotItem> = symbols
         .iter()
-        .map(|sym| {
-            let cent = centrality.get(&sym.uid);
-            let betweenness = cent.map_or(0.0, |c| c.betweenness);
-            let degree = cent.map_or(0.0, |c| c.degree);
-
-            let commit_count = sym
-                .metadata
-                .as_ref()
-                .and_then(|m| serde_json::from_str::<SymbolMetadata>(m).ok())
-                .and_then(|m| m.git)
-                .map_or(1, |g| g.commit_count.max(1));
-
-            let instability = file_instability
-                .get(sym.file_path.as_str())
-                .copied()
-                .unwrap_or(0.5);
-
-            let score = betweenness * (1.0 + commit_count as f64 / 100.0) * (0.5 + instability);
-
-            HotspotItem {
-                uid: sym.uid.clone(),
-                name: sym.name.clone(),
-                qualified_name: sym.qualified_name.clone(),
-                kind: sym.kind.to_string(),
-                file_path: sym.file_path.clone(),
+        .filter(|symbol| {
+            use SymbolKind::{Class, Function, Method};
+            matches!(symbol.kind, Function | Method | Class) && !symbol.is_test()
+        })
+        .filter_map(|symbol| {
+            let centrality = centrality.get(&symbol.uid)?;
+            let file = symbol.file_path.as_str();
+            let commit_count = commits.get(file).copied().unwrap_or(0);
+            let instability = file_instability.get(file).copied().unwrap_or(0.5);
+            let score = centrality.betweenness
+                * (1.0 + f64::from(commit_count) / 100.0)
+                * (0.5 + instability);
+            (score > 0.0).then(|| HotspotItem {
+                uid: symbol.uid.clone(),
+                name: symbol.name.clone(),
+                qualified_name: symbol.qualified_name.clone(),
+                kind: symbol.kind.to_string(),
+                file_path: symbol.file_path.clone(),
                 score,
-                degree,
-                betweenness,
+                degree: centrality.degree,
+                betweenness: centrality.betweenness,
                 commit_count,
                 instability,
-            }
+            })
         })
         .collect();
 
     // 4. Sort descending by score, truncate
-    items.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    items.sort_by(|a, b| b.score.total_cmp(&a.score));
     items.truncate(top_n);
     items
 }
@@ -111,15 +140,15 @@ pub fn compute_hotspot_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use myceliums_storage::{Relationship, RelationshipKind, SymbolKind};
+    use myceliums_storage::{RelationshipKind, SymbolMetadata};
 
-    fn make_symbol(uid: &str, name: &str) -> CodeSymbol {
+    fn symbol(uid: &str) -> CodeSymbol {
         CodeSymbol {
             uid: uid.to_string(),
-            name: name.to_string(),
-            qualified_name: name.to_string(),
+            name: uid.to_string(),
+            qualified_name: uid.to_string(),
             kind: SymbolKind::Function,
-            file_path: "src/lib.rs".to_string(),
+            file_path: format!("src/{uid}.rs"),
             start_line: 1,
             end_line: 10,
             signature: String::new(),
@@ -129,35 +158,9 @@ mod tests {
         }
     }
 
-    fn make_symbol_with_churn(uid: &str, name: &str, commit_count: u32) -> CodeSymbol {
-        let meta = SymbolMetadata {
-            git: Some(myceliums_storage::GitMetadataEntry {
-                last_author: "dev".to_string(),
-                last_modified: "2026-01-01".to_string(),
-                commit_count,
-                age_days: 30,
-                last_commit_hash: None,
-            }),
-            ..Default::default()
-        };
-        CodeSymbol {
-            uid: uid.to_string(),
-            name: name.to_string(),
-            qualified_name: name.to_string(),
-            kind: SymbolKind::Function,
-            file_path: "src/lib.rs".to_string(),
-            start_line: 1,
-            end_line: 10,
-            signature: String::new(),
-            content: String::new(),
-            repo_id: "test".to_string(),
-            metadata: Some(serde_json::to_string(&meta).unwrap()),
-        }
-    }
-
-    fn make_call(source: &str, target: &str) -> Relationship {
+    fn call(source: &str, target: &str) -> Relationship {
         Relationship {
-            uid: format!("{}->{}", source, target),
+            uid: format!("{source}->{target}"),
             source_uid: source.to_string(),
             target_uid: target.to_string(),
             kind: RelationshipKind::Calls,
@@ -166,77 +169,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_hotspot_empty_graph() {
-        let result = compute_hotspot_scores(&[], &[], 10);
-        assert!(result.is_empty());
+    fn names(hotspots: &[HotspotItem]) -> Vec<&str> {
+        hotspots.iter().map(|h| h.name.as_str()).collect()
     }
 
     #[test]
-    fn test_hotspot_single_node() {
-        let symbols = vec![make_symbol("a", "alpha")];
-        let result = compute_hotspot_scores(&symbols, &[], 10);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].name, "alpha");
+    fn what_joins_the_others_comes_first() {
+        // The leaves come first in the index, and the hub and a leaf call each other.
+        let symbols = ["a", "b", "c", "d", "hub"].map(symbol);
+        let relationships = [
+            ("hub", "a"),
+            ("a", "hub"),
+            ("hub", "b"),
+            ("c", "hub"),
+            ("c", "d"),
+        ]
+        .map(|(source, target)| call(source, target));
+        let hotspots = compute_hotspot_scores(&symbols, &relationships, &HashMap::new(), 10);
+        assert_eq!(names(&hotspots), ["hub", "c"]);
+        assert!(hotspots[0].betweenness > hotspots[1].betweenness);
+
+        let first = compute_hotspot_scores(&symbols, &relationships, &HashMap::new(), 1);
+        assert_eq!(names(&first), ["hub"]);
     }
 
     #[test]
-    fn test_hotspot_hub_ranks_higher() {
-        // Build a star graph: hub connects to a, b, c, d
-        let symbols = vec![
-            make_symbol("hub", "hub_fn"),
-            make_symbol("a", "leaf_a"),
-            make_symbol("b", "leaf_b"),
-            make_symbol("c", "leaf_c"),
-            make_symbol("d", "leaf_d"),
-        ];
-        let rels = vec![
-            make_call("hub", "a"),
-            make_call("hub", "b"),
-            make_call("hub", "c"),
-            make_call("hub", "d"),
-            make_call("a", "hub"),
-            make_call("b", "hub"),
-        ];
-
-        let result = compute_hotspot_scores(&symbols, &rels, 5);
-        // hub should have highest betweenness and thus highest score
-        assert_eq!(result[0].name, "hub_fn");
+    fn of_two_equals_the_one_that_changes_more_comes_first() {
+        let symbols = ["start", "calm", "busy", "end"].map(symbol);
+        let relationships = [
+            ("start", "calm"),
+            ("start", "busy"),
+            ("calm", "end"),
+            ("busy", "end"),
+        ]
+        .map(|(source, target)| call(source, target));
+        let commits = HashMap::from([("src/busy.rs".to_string(), 100)]);
+        let hotspots = compute_hotspot_scores(&symbols, &relationships, &commits, 10);
+        assert_eq!(names(&hotspots), ["busy", "start", "calm", "end"]);
+        assert_eq!(hotspots[0].commit_count, 100);
+        assert!((hotspots[0].score / hotspots[2].score - 2.0).abs() < 1e-9);
     }
 
     #[test]
-    fn test_hotspot_respects_top_n() {
-        let symbols: Vec<CodeSymbol> = (0..5)
-            .map(|i| make_symbol(&format!("s{}", i), &format!("sym_{}", i)))
-            .collect();
-        let result = compute_hotspot_scores(&symbols, &[], 2);
-        assert_eq!(result.len(), 2);
+    fn neither_tests_nor_what_only_they_join() {
+        let mut symbols = ["test", "helper", "a", "b", "service", "store"].map(symbol);
+        symbols[0].metadata = serde_json::to_string(&SymbolMetadata {
+            test: true,
+            ..Default::default()
+        })
+        .ok();
+        let relationships = [
+            ("test", "helper"),
+            ("test", "a"),
+            ("helper", "b"),
+            ("a", "service"),
+            ("service", "store"),
+        ]
+        .map(|(source, target)| call(source, target));
+        let hotspots = compute_hotspot_scores(&symbols, &relationships, &HashMap::new(), 10);
+        assert_eq!(names(&hotspots), ["service"]);
     }
 
     #[test]
-    fn test_hotspot_git_churn_inflates_score() {
-        // Two identical topology nodes, one with high churn
-        let symbols = vec![
-            make_symbol_with_churn("a", "low_churn", 1),
-            make_symbol_with_churn("b", "high_churn", 100),
-        ];
-        // Both are bridges in a simple chain
-        let extra = make_symbol("c", "leaf");
-        let mut syms = symbols;
-        syms.push(extra);
-        let rels = vec![
-            make_call("a", "c"),
-            make_call("b", "c"),
-            make_call("c", "a"),
-            make_call("c", "b"),
-        ];
+    fn nothing_without_relationships() {
+        let hotspots = compute_hotspot_scores(&[symbol("a")], &[], &HashMap::new(), 10);
+        assert!(hotspots.is_empty());
+    }
 
-        let result = compute_hotspot_scores(&syms, &rels, 3);
-        // high_churn should score higher than low_churn due to commit_count multiplier
-        let high_idx = result.iter().position(|h| h.name == "high_churn");
-        let low_idx = result.iter().position(|h| h.name == "low_churn");
-        if let (Some(hi), Some(lo)) = (high_idx, low_idx) {
-            assert!(result[hi].score >= result[lo].score);
-        }
+    #[test]
+    fn commits_are_counted_for_each_file_below_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| git_read(dir.path(), args, Duration::from_secs(30)).unwrap();
+        git(&["init", "--quiet"]);
+        let commit = |files: &[&str], text: &str| {
+            for file in files {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            git(&["add", "--all"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--message",
+                text,
+            ]);
+        };
+        commit(&["app/größe.py", "app/b c.py", "README.md"], "one");
+        commit(&["app/größe.py"], "two");
+
+        let everywhere = commits_per_file(dir.path()).unwrap();
+        assert_eq!(everywhere["app/größe.py"], 2);
+        assert_eq!(everywhere["app/b c.py"], 1);
+        assert_eq!(everywhere["README.md"], 1);
+        assert_eq!(everywhere.len(), 3);
+
+        let below = commits_per_file(&dir.path().join("app")).unwrap();
+        assert_eq!(below["größe.py"], 2);
+        assert_eq!(below.len(), 2);
     }
 }

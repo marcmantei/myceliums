@@ -1,12 +1,13 @@
-use crate::error::Result;
-use anyhow::anyhow;
-use graphrs::algorithms::components::strongly_connected_components;
-use graphrs::{Edge, Graph, GraphSpecs, Node};
-use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+//! Circular dependencies: groups of symbols that all reach each other through
+//! calls and imports.
 
-/// A single circular dependency cycle found via Tarjan's SCC algorithm.
+use crate::centrality::numbered;
+use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem::replace;
+
+/// Symbols that all reach each other.
 #[derive(Debug, Clone)]
 pub struct DependencyCycle {
     /// Symbol UIDs in this cycle
@@ -17,88 +18,151 @@ pub struct DependencyCycle {
     pub size: usize,
     /// Files involved
     pub files: Vec<String>,
+    /// The names along a short way round: each symbol calls or imports the next
+    /// one, and the last one the first.
+    pub round: Vec<String>,
 }
 
-/// Detect circular dependencies using strongly connected components.
+/// Detect circular dependencies through CALLS and/or IMPORTS edges.
 ///
-/// Builds a directed graph from CALLS and/or IMPORTS edges, then runs
-/// Tarjan's SCC algorithm. Any SCC with more than one node is a cycle.
+/// The largest first. The members of each are in the order of files and lines.
 pub fn detect_cycles(
     symbols: &[CodeSymbol],
     relationships: &[Relationship],
     include_calls: bool,
     include_imports: bool,
     min_cycle_size: usize,
-) -> Result<Vec<DependencyCycle>> {
-    let edges_with_kind: Vec<&Relationship> = relationships
-        .iter()
-        .filter(|r| {
-            (include_calls && r.kind == RelationshipKind::Calls)
-                || (include_imports && r.kind == RelationshipKind::Imports)
-        })
-        .filter(|r| r.source_uid != r.target_uid)
-        .collect();
-
-    if edges_with_kind.is_empty() {
-        return Ok(vec![]);
+) -> Vec<DependencyCycle> {
+    let (uids, links) = numbered(relationships.iter().filter(|r| {
+        (include_calls && r.kind == RelationshipKind::Calls)
+            || (include_imports && r.kind == RelationshipKind::Imports)
+    }));
+    let mut successors = vec![Vec::new(); uids.len()];
+    for (from, to) in links {
+        successors[from].push(to);
     }
+    let by_uid: HashMap<&str, &CodeSymbol> = symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
+    let symbol = |node: &usize| by_uid.get(uids[*node]).copied();
+    let names = |nodes: &[usize]| -> Vec<String> {
+        nodes
+            .iter()
+            .filter_map(symbol)
+            .map(|s| s.name.clone())
+            .collect()
+    };
 
-    let mut uids: HashSet<String> = HashSet::new();
-    for rel in &edges_with_kind {
-        uids.insert(rel.source_uid.clone());
-        uids.insert(rel.target_uid.clone());
-    }
-
-    let nodes: Vec<Arc<Node<String, ()>>> = uids
-        .iter()
-        .map(|uid| Node::from_name(uid.clone()))
-        .collect();
-
-    let edges: Vec<Arc<Edge<String, ()>>> = edges_with_kind
-        .iter()
-        .map(|rel| Edge::with_weight(rel.source_uid.clone(), rel.target_uid.clone(), 1.0))
-        .collect();
-
-    let graph = Graph::<String, ()>::new_from_nodes_and_edges(nodes, edges, GraphSpecs::directed())
-        .map_err(|e| anyhow!("Failed to create graph: {:?}", e))?;
-
-    let sccs = strongly_connected_components(&graph)
-        .map_err(|e| anyhow!("SCC computation failed: {:?}", e))?;
-
-    let uid_to_symbol: HashMap<&str, &CodeSymbol> =
-        symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
-
-    let mut cycles: Vec<DependencyCycle> = sccs
+    let mut cycles: Vec<DependencyCycle> = strong_components(&successors)
         .into_iter()
-        .filter(|scc: &HashSet<String>| scc.len() >= min_cycle_size.max(2))
-        .map(|scc: HashSet<String>| {
-            let member_uids: Vec<String> = scc.into_iter().collect();
-            let member_names: Vec<String> = member_uids
+        .filter(|members| members.len() >= min_cycle_size.max(2))
+        .map(|mut members| {
+            members.sort_by_key(|node| symbol(node).map(|s| (&s.file_path, s.start_line)));
+            let mut files: Vec<String> = members
                 .iter()
-                .filter_map(|uid: &String| uid_to_symbol.get(uid.as_str()).map(|s| s.name.clone()))
+                .filter_map(symbol)
+                .map(|s| s.file_path.clone())
                 .collect();
-            let files: Vec<String> = member_uids
-                .iter()
-                .filter_map(|uid: &String| {
-                    uid_to_symbol.get(uid.as_str()).map(|s| s.file_path.clone())
-                })
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let size = member_uids.len();
+            files.dedup();
             DependencyCycle {
-                member_uids,
-                member_names,
-                size,
+                member_uids: members.iter().map(|node| uids[*node].to_string()).collect(),
+                member_names: names(&members),
+                size: members.len(),
                 files,
+                round: names(&short_round(&members, &successors)),
             }
         })
         .collect();
+    cycles.sort_by_key(|cycle| Reverse(cycle.size));
+    cycles
+}
 
-    // Sort by size descending — largest cycles first
-    cycles.sort_by_key(|c| std::cmp::Reverse(c.size));
+/// The groups of nodes that all reach each other, in linear time (Kosaraju's
+/// algorithm). A node that reaches none that reaches it is a group of its own.
+fn strong_components(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut seen = vec![false; successors.len()];
+    // A node comes after everything it reaches, unless that reaches it too.
+    let mut finished = Vec::with_capacity(successors.len());
+    for start in 0..successors.len() {
+        if replace(&mut seen[start], true) {
+            continue;
+        }
+        let mut path = vec![(start, successors[start].iter())];
+        while let Some((node, ahead)) = path.last_mut() {
+            match ahead.next() {
+                Some(&next) if !replace(&mut seen[next], true) => {
+                    path.push((next, successors[next].iter()));
+                }
+                Some(_) => {}
+                None => {
+                    finished.push(*node);
+                    path.pop();
+                }
+            }
+        }
+    }
 
-    Ok(cycles)
+    let mut predecessors = vec![Vec::new(); successors.len()];
+    for (node, ahead) in successors.iter().enumerate() {
+        for &next in ahead {
+            predecessors[next].push(node);
+        }
+    }
+    let mut grouped = vec![false; successors.len()];
+    let mut components = Vec::new();
+    for start in finished.into_iter().rev() {
+        if replace(&mut grouped[start], true) {
+            continue;
+        }
+        let mut members = vec![start];
+        let mut next = 0;
+        while let Some(&node) = members.get(next) {
+            next += 1;
+            for &before in &predecessors[node] {
+                if !replace(&mut grouped[before], true) {
+                    members.push(before);
+                }
+            }
+        }
+        components.push(members);
+    }
+    components
+}
+
+/// The nodes along a shortest way round within `members`, which all reach each
+/// other. In a large group, the shortest through one of the first hundred.
+fn short_round(members: &[usize], successors: &[Vec<usize>]) -> Vec<usize> {
+    let inside: HashSet<usize> = members.iter().copied().collect();
+    let mut shortest: Vec<usize> = Vec::new();
+    for &start in members.iter().take(100) {
+        // The node before each one on the shortest way from `start`.
+        let mut before: HashMap<usize, usize> = HashMap::new();
+        let mut ahead = VecDeque::from([start]);
+        while let Some(node) = ahead.pop_front() {
+            for &next in successors[node].iter().filter(|next| inside.contains(next)) {
+                before.entry(next).or_insert_with(|| {
+                    ahead.push_back(next);
+                    node
+                });
+            }
+            if before.contains_key(&start) {
+                break;
+            }
+        }
+        let mut round = Vec::new();
+        let mut node = before[&start];
+        while node != start {
+            round.push(node);
+            node = before[&node];
+        }
+        round.push(start);
+        round.reverse();
+        if shortest.is_empty() || round.len() < shortest.len() {
+            shortest = round;
+        }
+        if shortest.len() == 2 {
+            break;
+        }
+    }
+    shortest
 }
 
 #[cfg(test)]
@@ -147,7 +211,7 @@ mod tests {
             make_call("c", "a"),
         ];
 
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].size, 3);
     }
@@ -162,7 +226,7 @@ mod tests {
         // a -> b -> c (no cycle)
         let rels = vec![make_call("a", "b"), make_call("b", "c")];
 
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert!(cycles.is_empty());
     }
 
@@ -183,7 +247,7 @@ mod tests {
             make_call("d", "c"),
         ];
 
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert_eq!(cycles.len(), 2);
     }
 
@@ -194,17 +258,17 @@ mod tests {
         let rels = vec![make_call("a", "b"), make_call("b", "a")];
 
         // min_cycle_size = 3 should filter this out
-        let cycles = detect_cycles(&symbols, &rels, true, false, 3).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 3);
         assert!(cycles.is_empty());
 
         // min_cycle_size = 2 should include it
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert_eq!(cycles.len(), 1);
     }
 
     #[test]
     fn test_empty_graph() {
-        let cycles = detect_cycles(&[], &[], true, true, 2).unwrap();
+        let cycles = detect_cycles(&[], &[], true, true, 2);
         assert!(cycles.is_empty());
     }
 
@@ -225,7 +289,7 @@ mod tests {
         let rels = vec![make_import("a", "b"), make_import("b", "a")];
 
         // include_calls=false, include_imports=true
-        let cycles = detect_cycles(&symbols, &rels, false, true, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, false, true, 2);
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].size, 2);
     }
@@ -244,7 +308,7 @@ mod tests {
             make_call("c", "a"),
         ];
 
-        let cycles = detect_cycles(&symbols, &rels, true, true, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, true, 2);
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].size, 3);
     }
@@ -256,13 +320,50 @@ mod tests {
         let rels = vec![make_import("a", "b"), make_import("b", "a")];
 
         // include_calls=true, include_imports=false → should find no cycles
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert!(cycles.is_empty());
     }
 
+    fn on_lines_1_to_4() -> Vec<CodeSymbol> {
+        let on_line = |(uid, start_line)| CodeSymbol {
+            start_line,
+            ..make_symbol(uid, uid)
+        };
+        ["a", "b", "c", "d"]
+            .into_iter()
+            .zip(1..)
+            .map(on_line)
+            .collect()
+    }
+
+    #[test]
+    fn the_round_follows_the_calls() {
+        // In the order of the lines: a, b, c, d. They call each other otherwise.
+        let symbols = on_lines_1_to_4();
+        let rels = [("a", "c"), ("c", "b"), ("b", "d"), ("d", "a"), ("d", "c")]
+            .map(|(source, target)| make_call(source, target));
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].member_names, ["a", "b", "c", "d"]);
+        // The way through a has four steps.
+        assert_eq!(cycles[0].round, ["b", "d", "c"]);
+    }
+
+    #[test]
+    fn what_a_cycle_only_reaches_is_not_in_it() {
+        let symbols = on_lines_1_to_4();
+        let rels = [("a", "b"), ("b", "c"), ("c", "b"), ("c", "d"), ("d", "d")]
+            .map(|(source, target)| make_call(source, target));
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].member_names, ["b", "c"]);
+    }
+
+    /// Every call graph has many groups of one. The time grew with the square
+    /// of their number (#255).
     #[test]
     fn test_large_cycle() {
-        let n = 10;
+        let n = 20_000;
         let symbols: Vec<CodeSymbol> = (0..n)
             .map(|i| make_symbol(&format!("s{}", i), &format!("sym_{}", i)))
             .collect();
@@ -272,7 +373,7 @@ mod tests {
             .collect();
         rels.push(make_call(&format!("s{}", n - 1), "s0"));
 
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].size, n);
     }
@@ -310,7 +411,7 @@ mod tests {
         ];
         let rels = vec![make_call("a", "b"), make_call("b", "a")];
 
-        let cycles = detect_cycles(&symbols, &rels, true, false, 2).unwrap();
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert_eq!(cycles.len(), 1);
         // Files list should be deduplicated — only one "src/shared.rs"
         assert_eq!(

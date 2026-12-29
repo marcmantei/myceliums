@@ -859,7 +859,7 @@ pub struct DetectCyclesParams {
     pub repo_id: Option<String>,
     /// Include CALLS edges in cycle detection (default: true)
     pub include_calls: Option<bool>,
-    /// Include IMPORTS edges in cycle detection (default: true)
+    /// Include IMPORTS edges in cycle detection (default: true); the index has none yet
     pub include_imports: Option<bool>,
     /// Minimum number of symbols in a cycle to report (default: 2)
     #[schemars(range(min = 2))]

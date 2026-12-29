@@ -38,17 +38,17 @@ mod prelude {
     pub(crate) use myceliums_core::analyzer::{self, Analyzer};
     pub(crate) use myceliums_core::cache::{self, CacheDecision};
     pub(crate) use myceliums_core::{
-        attach_graph_edges, build_snapshot, compute_centrality, compute_community_metrics,
-        compute_file_dependencies, compute_god_nodes, compute_hotspot_scores,
-        compute_module_coupling, compute_ownership, compute_surprising_connections,
-        detect_contracts, detect_cycles, detect_drift, detect_impact, diff_snapshots,
-        export_mermaid, generate_architecture_diagram, hybrid_search as core_hybrid_search,
-        hybrid_search_explain as core_hybrid_search_explain, link_decision_to_symbol,
-        lint_architecture, list_snapshots, load_decisions, load_service_mappings, load_snapshot,
-        load_snapshot_by_id, parse_codeowners, rerank_results, run_git_diff, save_decision,
-        save_service_mapping, save_snapshot, AdrStatus, ArchDecisionRecord, CommunityDetector,
-        GraphService, KeywordRanking, MermaidDiagramType, Ontology, ProcessFilter, ProcessTracer,
-        RenamePlan,
+        attach_graph_edges, build_snapshot, commits_per_file, compute_centrality,
+        compute_community_metrics, compute_file_dependencies, compute_god_nodes,
+        compute_hotspot_scores, compute_module_coupling, compute_ownership,
+        compute_surprising_connections, detect_contracts, detect_cycles, detect_drift,
+        detect_impact, diff_snapshots, export_mermaid, generate_architecture_diagram,
+        hybrid_search as core_hybrid_search, hybrid_search_explain as core_hybrid_search_explain,
+        link_decision_to_symbol, lint_architecture, list_snapshots, load_decisions,
+        load_service_mappings, load_snapshot, load_snapshot_by_id, parse_codeowners,
+        rerank_results, run_git_diff, save_decision, save_service_mapping, save_snapshot,
+        AdrStatus, ArchDecisionRecord, CommunityDetector, GraphService, KeywordRanking,
+        MermaidDiagramType, Ontology, ProcessFilter, ProcessTracer, RenamePlan,
     };
     pub(crate) use myceliums_storage::{RepoIdError, RepoInfo, RepoRegistry, Store};
     pub(crate) use rmcp::handler::server::tool::ToolRouter;
