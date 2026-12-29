@@ -235,6 +235,36 @@ if __name__ == "__main__":
         );
     }
 
+    /// What stands outside every function of a test file is test code, and may
+    /// use what the file defines (#274).
+    #[tokio::test]
+    async fn test_blocks_use_the_helpers_of_their_file() {
+        let board = "function makeBoard(size: number) { return size; }\n\
+                     it(\"has fields\", () => {\n  makeBoard(3);\n});\n";
+        let cases = "import pytest\n\n\
+                     def make_cases(): return [1]\n\
+                     def make_names(): return ['a']\n\n\
+                     NAMES = make_names()\n\n\
+                     @pytest.mark.parametrize('x', make_cases())\n\
+                     def test_case(x): assert x\n";
+        let user = "def make_user(name)\n  name\nend\n\n\
+                    RSpec.describe 'User' do\n  it 'has a name' do\n    make_user('Ada')\n  end\nend\n";
+        let files = [
+            ("src/board.test.ts", board),
+            ("tests/test_cases.py", cases),
+            ("spec/user_spec.rb", user),
+        ];
+        assert_eq!(
+            leads(&files).await,
+            [
+                "spec/user_spec.rb -> spec/user_spec.rb:make_user (top-level, line 7)",
+                "src/board.test.ts -> src/board.test.ts:makeBoard (top-level, line 3)",
+                "tests/test_cases.py -> tests/test_cases.py:make_cases (top-level, line 8)",
+                "tests/test_cases.py -> tests/test_cases.py:make_names (top-level, line 6)",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn c_leads_know_file_local_functions_and_prototypes() {
         let files = [

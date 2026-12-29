@@ -45,7 +45,7 @@ pub(crate) fn resolve<'a>(
     }
     match core_nav::resolve_symbol(symbols, name) {
         Resolution::Unique(symbol) => Ok(symbol),
-        Resolution::Ambiguous(candidates) => ambiguous(name, &candidates),
+        Resolution::Ambiguous(candidates) => Err(ambiguous(name, &candidates)),
         // Core resolves code definitions only; documents, emails and other
         // indexed nodes keep resolving by name as before.
         Resolution::NotFound => crate::repo::resolve_symbol(symbols, name).map_err(|e| {
@@ -62,15 +62,11 @@ pub(crate) fn resolve<'a>(
 }
 
 /// Several definitions match, as `myc callers` reports too: list the names
-/// that tell them apart. Only candidates that not even the line tells apart
-/// are one definition.
-fn ambiguous<'a>(name: &str, candidates: &[&'a CodeSymbol]) -> Result<&'a CodeSymbol, ToolError> {
+/// that tell them apart.
+fn ambiguous(name: &str, candidates: &[&CodeSymbol]) -> ToolError {
     let mut handles = distinct_names(candidates);
     handles.sort();
     handles.dedup();
-    if handles.len() == 1 {
-        return Ok(candidates[0]);
-    }
     let more = handles.len().saturating_sub(AMBIGUOUS_SHOWN);
     let more = if more > 0 {
         format!(" (+{more} more)")
@@ -82,13 +78,13 @@ fn ambiguous<'a>(name: &str, candidates: &[&'a CodeSymbol]) -> Result<&'a CodeSy
         .take(AMBIGUOUS_SHOWN)
         .map(|h| format!("`{h}`"))
         .collect();
-    Err(ToolError::recoverable(
+    ToolError::recoverable(
         format!("Symbol `{name}` is ambiguous: {} matches.", handles.len()),
         format!(
             "pass one of these as the symbol name: {}{more}",
             shown.join(", ")
         ),
-    ))
+    )
 }
 
 /// A symbol reached by a walk.

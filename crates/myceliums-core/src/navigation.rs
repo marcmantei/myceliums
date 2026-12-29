@@ -202,15 +202,16 @@ pub fn is_located_name(definition: &impl Definition, name: &str) -> bool {
 /// them share that.
 pub fn distinct_names<T: Definition>(definitions: &[&T]) -> Vec<String> {
     let located: Vec<String> = definitions.iter().map(|d| located_name(*d)).collect();
+    let mut shared: HashMap<&str, usize> = HashMap::new();
+    for name in &located {
+        *shared.entry(name).or_default() += 1;
+    }
     definitions
         .iter()
         .zip(&located)
-        .map(|(definition, name)| {
-            if located.iter().filter(|other| *other == name).count() == 1 {
-                name.clone()
-            } else {
-                format!("{name}:{}", definition.start_line())
-            }
+        .map(|(definition, name)| match shared[name.as_str()] {
+            1 => name.clone(),
+            _ => format!("{name}:{}", definition.start_line()),
         })
         .collect()
 }
@@ -239,7 +240,8 @@ fn prefer_navigable<T: Definition>(hits: Vec<&T>) -> Vec<&T> {
 /// constants: steps 2 and 3 are first tried for navigable hits only, then
 /// for any. More than one remaining hit is
 /// [`Resolution::Ambiguous`]: show the candidates by their
-/// [`distinct_names`] rather than guess.
+/// [`distinct_names`] rather than guess. Overloads on one line, which no name
+/// tells apart, are one definition: the first of them.
 pub fn resolve_definition<'a, T: Definition>(items: &'a [T], query: &str) -> Resolution<'a, T> {
     let query = query.trim();
     if query.is_empty() {
@@ -283,16 +285,14 @@ pub fn resolve_symbol<'a>(symbols: &'a [CodeSymbol], query: &str) -> SymbolMatch
 }
 
 fn to_match<T: Definition>(mut hits: Vec<&T>) -> Resolution<'_, T> {
-    if hits.len() == 1 {
-        return Resolution::Unique(hits[0]);
+    fn place<T: Definition>(hit: &T) -> (&str, u32, &str) {
+        (hit.file_path(), hit.start_line(), hit.qualified_name())
     }
-    hits.sort_by(|a, b| {
-        (a.file_path(), a.start_line(), a.qualified_name()).cmp(&(
-            b.file_path(),
-            b.start_line(),
-            b.qualified_name(),
-        ))
-    });
+    hits.sort_by(|a, b| place(*a).cmp(&place(*b)));
+    let first = hits[0];
+    if hits.iter().all(|hit| place(*hit) == place(first)) {
+        return Resolution::Unique(first);
+    }
     Resolution::Ambiguous(hits)
 }
 
@@ -1886,6 +1886,47 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// `int area(int a) {…} int area(double a) {…}` on one line: no name tells
+    /// them apart, so none is asked for.
+    #[test]
+    fn overloads_on_one_line_are_one_definition() {
+        let method = SymbolKind::Method;
+        let s = vec![
+            sym("a", "area", "One.area", method.clone(), "src/One.java", 1),
+            sym("b", "area", "One.area", method.clone(), "src/One.java", 1),
+            sym("c", "area", "Two.area", method, "src/Two.java", 1),
+        ];
+        for name in [
+            "One.area",
+            "src/One.java:One.area",
+            "src/One.java:One.area:1",
+        ] {
+            assert!(
+                matches!(resolve_symbol(&s, name), SymbolMatch::Unique(x) if x.uid == "a"),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            resolve_symbol(&s, "area"),
+            SymbolMatch::Ambiguous(_)
+        ));
+    }
+
+    #[test]
+    fn thousands_of_namesakes_are_named_quickly() {
+        let s: Vec<CodeSymbol> = (0..20_000)
+            .map(|i| {
+                let file = format!("src/{i}.rs");
+                sym(&file, "main", "main", SymbolKind::Function, &file, 1)
+            })
+            .collect();
+        let definitions: Vec<&CodeSymbol> = s.iter().collect();
+        let started = std::time::Instant::now();
+        let names = distinct_names(&definitions);
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+        assert_eq!(names[7], "src/7.rs:main");
     }
 
     #[test]
