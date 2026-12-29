@@ -119,7 +119,7 @@ class ServingTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as state, \
                 mock.patch.multiple(serve_jobs, forget_leftovers=mock.DEFAULT, next_waiting_run=mock.DEFAULT,
-                                    take_jobs=mock.DEFAULT, log=mock.DEFAULT,
+                                    take_jobs=mock.DEFAULT, log=mock.DEFAULT, ports_in_use=set,
                                     run_job=stopped_during_a_job) as replaced:
             with self.assertRaises(SystemExit):
                 serve_jobs.serve(Path(state))
@@ -141,6 +141,26 @@ tcp4       0      0  192.168.1.2.52341      140.82.121.6.443       ESTABLISHED
         empty = subprocess.CompletedProcess("netstat", 0, stdout="", stderr="")
         with mock.patch.object(serve_jobs.subprocess, "run", return_value=empty), self.assertRaises(OSError):
             serve_jobs.ports_in_use()
+
+
+class PortWatchTest(unittest.TestCase):
+    def test_a_program_is_lasting_once_it_has_listened_for_an_hour(self):
+        def lasting_at(minute: int, in_use: set[int]) -> set[int]:
+            with mock.patch.object(serve_jobs, "ports_in_use", return_value=in_use), \
+                    mock.patch.object(serve_jobs.time, "monotonic", return_value=minute * 60):
+                ports.look()
+                return ports.lasting()
+
+        with mock.patch.object(serve_jobs, "ports_in_use", return_value={49163}):
+            ports = serve_jobs.PortWatch()
+        # The first one may have listened for days when the watch began.
+        self.assertEqual(lasting_at(0, {49163, 55446}), {49163})
+        self.assertEqual(lasting_at(30, {49163}), {49163})
+        # Another program has the port now: its hour begins here.
+        self.assertEqual(lasting_at(40, {49163, 55446}), {49163})
+        self.assertEqual(lasting_at(99, {49163, 55446}), {49163})
+        self.assertEqual(lasting_at(100, {49163, 55446}), {49163, 55446})
+        self.assertEqual(lasting_at(101, {55446}), {55446})
 
 
 @unittest.skipUnless(sys.platform == "darwin", "the sandbox is macOS's")
@@ -173,17 +193,27 @@ class SandboxTest(unittest.TestCase):
         cls.state = Path(cls.directory.name).resolve()
         for name in ("home", "tmp"):
             (cls.state / name).mkdir()
-        serve_jobs.write_sandbox_profile(cls.state / "job.sb")
-        # Started during the job: a server of its tests on any free port, and a
-        # program on a port of its own, as a browser or a database has it.
+        ports = serve_jobs.PortWatch()
+        other_test_run = serve()
+        ports.look()
+        serve_jobs.write_sandbox_profile(cls.state / "job.sb", ports.lasting())
+        # Started during the job: servers of its tests on any free port, one of
+        # them on a port that was in use when the job began, and a program on a
+        # port of its own, as a browser or a database has it.
+        cls.stop(other_test_run)
+        cls.server_on_a_given_up_port = serve([other_test_run.server_port])
         cls.jobs_server = serve()
         cls.later_program = serve(range(20000, 20100))
 
+    @staticmethod
+    def stop(service: HTTPServer) -> None:
+        service.shutdown()
+        service.server_close()
+
     @classmethod
     def tearDownClass(cls):
-        for service in (cls.running_program, cls.jobs_server, cls.later_program):
-            service.shutdown()
-            service.server_close()
+        for service in (cls.running_program, cls.server_on_a_given_up_port, cls.jobs_server, cls.later_program):
+            cls.stop(service)
         cls.directory.cleanup()
 
     def outcomes(self, commands: dict[str, str]) -> dict[str, bool]:
@@ -199,7 +229,8 @@ class SandboxTest(unittest.TestCase):
         return {what: code == "0" for what, code in zip(commands, codes)}
 
     def test_a_job_can_build(self):
-        port = self.jobs_server.server_port
+        get = {server: f"curl -sf -m 5 http://127.0.0.1:{server.server_port}/"
+               for server in (self.jobs_server, self.server_on_a_given_up_port)}
         outcomes = self.outcomes({
             "write in its directory": "touch x",
             "use temporary files": 'd=$(mktemp -d) && cp /bin/ls "$d/x" && cp "$d/x" y && rm -r "$d"',
@@ -210,7 +241,8 @@ class SandboxTest(unittest.TestCase):
             "start its tools without a search for them":
                 "for tool in cc git python3; do $tool --version 2>&1 | grep xcrun && exit 1; done; true",
             "end a process it started": "sleep 30 & kill $!",
-            "connect to a server it started": f"curl -sf -m 5 http://127.0.0.1:{port}/",
+            "connect to a server it started": get[self.jobs_server],
+            "connect to one that got the port of a program that ended": get[self.server_on_a_given_up_port],
         })
         self.assertEqual([what for what, possible in outcomes.items() if not possible], [])
 

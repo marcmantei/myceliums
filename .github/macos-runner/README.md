@@ -40,11 +40,15 @@ get GitHub's `macos-latest`. A test keeps the condition the same in all of them.
 
 A job runs under the maintainer's account, but in a [sandbox](sandbox.sb). It can
 write only to the runner's directory. It cannot read home directories, other
-volumes or the keychain, and cannot signal or inspect other processes. On the Mac
-itself it can connect only to ports that were free when it began and that the
-system gives to a program that asks for any port, as the tests' own servers do.
-`HOME` is empty for every job, so a test never sees the maintainer's own index or
-editor configuration.
+volumes or the keychain, and cannot signal or inspect other processes. `HOME` is
+empty for every job, so a test never sees the maintainer's own index or editor
+configuration.
+
+On the Mac itself it can connect only to the ports from 49152 up, which the system
+gives to a program that asks for any port, as the tests' own servers do. Of these,
+the ports that a program has listened on for an hour are closed too. A younger one
+belongs to someone's test run: it may end during the job, and then the system may
+give its port to a server of the job.
 
 This limits what a bad dependency can do in a build. It is not a virtual machine:
 code that breaks out of a macOS sandbox has the maintainer's account. That is why

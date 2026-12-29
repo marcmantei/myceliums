@@ -46,6 +46,8 @@ KEPT_LOGS = 30
 SANDBOX_PROFILE = Path(__file__).resolve().parent / "sandbox.sb"
 # A program that listens on any free port gets one of these (net.inet.ip.portrange).
 ANY_FREE_PORT = range(49152, 65536)
+# Who has listened on a port for this long is there to stay: no server of a test run.
+LASTING_SECONDS = 3600
 
 
 def log(message: str) -> None:
@@ -146,17 +148,36 @@ def ports_in_use() -> set[int]:
     return ports
 
 
-def write_sandbox_profile(path: Path) -> None:
-    """sandbox.sb, plus: on this Mac, a job can connect only to its own servers.
+class PortWatch:
+    """Since when programs have listened on the ports of this Mac."""
+
+    def __init__(self) -> None:
+        # Nobody knows how long before the watch began.
+        self.since = dict.fromkeys(ports_in_use(), float("-inf"))
+
+    def look(self) -> None:
+        now = time.monotonic()
+        self.since = {port: self.since.get(port, now) for port in ports_in_use()}
+
+    def lasting(self) -> set[int]:
+        """The ports of programs that are there to stay."""
+        now = time.monotonic()
+        return {port for port, since in self.since.items() if now - since >= LASTING_SECONDS}
+
+
+def write_sandbox_profile(path: Path, lasting: set[int]) -> None:
+    """sandbox.sb, plus: which ports of this Mac a job can connect to.
 
     A browser with an open debugging port is as good as its user's logins. The
-    tests' servers listen on any free port, so only those stay open. A rule
-    names one port or all, hence the many rules: a sandbox takes some ten
+    tests' servers listen on any free port, so only those stay open, without the
+    `lasting` ones of other programs. A port that another program gives up during
+    the job must not be closed: macOS may give it to a server of the tests. A
+    rule names one port or all, hence the many rules: a sandbox takes some ten
     seconds to start.
     """
-    free = sorted(set(ANY_FREE_PORT) - ports_in_use())
     rules = ['(deny network-outbound (remote tcp "localhost:*"))',
-             *(f'(allow network-outbound (remote tcp "localhost:{port}"))' for port in free)]
+             *(f'(allow network-outbound (remote tcp "localhost:{port}"))'
+               for port in ANY_FREE_PORT if port not in lasting)]
     path.write_text("\n".join([SANDBOX_PROFILE.read_text(), *rules, ""]))
 
 
@@ -277,7 +298,7 @@ def keep_logs(state: Path, name: str) -> None:
         shutil.rmtree(old)
 
 
-def run_job(state: Path, run: dict) -> bool:
+def run_job(state: Path, run: dict, lasting: set[int]) -> bool:
     """One runner for one job of `run`, from registration to clearing up.
 
     False if it never got the job: it did not start, the run was cancelled, or
@@ -288,7 +309,7 @@ def run_job(state: Path, run: dict) -> bool:
     hook = state / "admit-job.sh"
     profile = state / "job.sb"
     write_admission_hook(hook, run, admitted)
-    write_sandbox_profile(profile)
+    write_sandbox_profile(profile, lasting)
     name = f"{label_of(run)}-{secrets.token_hex(3)}"
     registration = github("actions/runners/generate-jitconfig", method="POST", body={
         "name": name, "runner_group_id": 1, "labels": [label_of(run)], "work_folder": "_work"})
@@ -351,18 +372,20 @@ def serve(state: Path) -> None:
         take_jobs(True)
         log(f"taking the macOS jobs of {REPOSITORY}, working in {state}")
         try:
+            ports = PortWatch()
             while True:
-                serve_next(state)
+                serve_next(state, ports)
         finally:
             take_jobs(False)
             log("no longer taking jobs; GitHub's runners do")
 
 
-def serve_next(state: Path) -> None:
+def serve_next(state: Path, ports: PortWatch) -> None:
     """Runs a waiting job, or waits for one until it is time to ask again."""
     try:
+        ports.look()
         run = next_waiting_run()
-        if run is not None and run_job(state, run):
+        if run is not None and run_job(state, run, ports.lasting()):
             return
     except (subprocess.SubprocessError, OSError) as error:
         if isinstance(error.__context__, SystemExit):
