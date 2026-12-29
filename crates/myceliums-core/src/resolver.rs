@@ -35,6 +35,7 @@
 //!
 //! Every edge records how its target was found ([`CallResolution`]).
 
+mod class_members;
 mod compiled;
 mod imports;
 mod js_project;
@@ -53,7 +54,7 @@ use uuid::Uuid;
 
 use crate::explore::declaring_line;
 use crate::leads_to::How;
-use crate::parser::classify::is_test_module;
+use crate::parser::classify::{is_test_module, is_test_path};
 use crate::parser::{
     CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo, NameUse, TypeBinding,
 };
@@ -510,6 +511,11 @@ impl Def {
     fn dir(&self) -> &str {
         parent_dir(&self.file)
     }
+
+    /// The name of the class it is a member of.
+    fn class_name(&self) -> Option<&str> {
+        self.container.as_deref()?.rsplit('.').next()
+    }
 }
 
 /// A base type as written, and where it is resolved: at the definition
@@ -567,6 +573,9 @@ pub struct CallResolver {
     /// What a compiler says the names refer to (#219).
     scip: ScipNames,
     prepared: bool,
+    classes: class_members::Classes,
+    /// Which class has which methods.
+    members: class_members::ClassMembers,
     base_memo: types::BaseMemo,
     stats: CallResolutionStats,
     /// (method, overridden method, ambiguous) triples, once computed for this
@@ -711,6 +720,7 @@ impl CallResolver {
             }
         }
         self.leave_out_signatures();
+        self.index_classes();
         for def in &mut self.defs {
             def.bases = def.own_bases.clone();
         }
@@ -745,6 +755,7 @@ impl CallResolver {
         }
         let paths = self.by_file.keys().chain(self.files.keys());
         self.index = imports::PathIndex::new(paths);
+        self.assign_members();
         self.base_memo = types::BaseMemo::default();
         self.override_pairs = None;
         self.overridden.clear();
@@ -767,26 +778,6 @@ impl CallResolver {
                 .collect();
             ids.retain(|&id| !defs[id].is_signature || !functions.contains(&place(id)));
         }
-    }
-
-    /// The type a declaration in `file` names (`impl Trait for Type`): the
-    /// class-like definition named `name` in that file, else its directory,
-    /// else the only one in its language family.
-    fn declared_type(&self, file: &str, name: &str) -> Option<DefId> {
-        let family = language_family(file)?;
-        let types: Vec<DefId> = self
-            .named(name)
-            .filter(|&id| self.defs[id].is_class_like() && self.defs[id].family == family)
-            .collect();
-        let pick = |accept: &dyn Fn(&Def) -> bool| -> Option<DefId> {
-            types.iter().copied().find(|&id| accept(&self.defs[id]))
-        };
-        pick(&|d| d.file == file)
-            .or_else(|| pick(&|d| d.dir() == parent_dir(file)))
-            .or(match types.as_slice() {
-                [only] => Some(*only),
-                _ => None,
-            })
     }
 
     /// Pass 2: resolve call references to CALLS relationships.
@@ -978,6 +969,10 @@ impl CallResolver {
     /// `filter_by` that a test has a stand-in for. A test means that too, unless
     /// the stand-in is in its own file or in a helper.
     ///
+    /// A plain function that is the only one of its name stays the target in a
+    /// language without call forms: C's `run_self_test()` is a function of the
+    /// program, also in `self_test.c`.
+    ///
     /// Left out only now, after the stand-ins have counted as candidates. A
     /// name they have is often a library's, so a method of the product that
     /// shares it is no more certain a target than before.
@@ -987,12 +982,23 @@ impl CallResolver {
         call: &CallReference,
         mut targets: Vec<(DefId, CallResolution)>,
     ) -> Targets {
-        let in_test = site.caller.is_some_and(|caller| self.defs[caller].is_test);
+        let in_test = match site.caller {
+            Some(caller) => self.defs[caller].is_test,
+            // Outside every function: `it("opens", () => { … })`.
+            None => is_test_path(site.file),
+        };
+        let is_only = call.form == CallForm::Unknown && targets.len() == 1;
         targets.retain(|&(id, how)| {
             let def = &self.defs[id];
+            // Go compiles the tests of a package together.
+            let is_shared =
+                def.file == site.file || (def.family == "go" && def.dir() == parent_dir(site.file));
             let is_of_other_tests =
-                call.form == CallForm::Member && def.file != site.file && is_test_module(&def.file);
-            how > CallResolution::NameMatch || !def.is_test || (in_test && !is_of_other_tests)
+                call.form == CallForm::Member && !is_shared && is_test_module(&def.file);
+            how > CallResolution::NameMatch
+                || !def.is_test
+                || (in_test && !is_of_other_tests)
+                || (is_only && def.kind == SymbolKind::Function)
         });
         if targets.is_empty() {
             return Err(Unlinked::Unresolved);
@@ -1155,26 +1161,6 @@ impl CallResolver {
             .collect();
         classes.sort_by_key(|&id| self.defs[id].end - self.defs[id].start);
         classes
-    }
-
-    /// Methods and nested definitions named `name` declared in `class` — not
-    /// in another class of the same name in its directory (Hono's
-    /// `hono.ts` and `hono-base.ts` both declare `class Hono`).
-    fn members_of(&self, class_id: DefId, name: &str) -> Vec<DefId> {
-        let class = &self.defs[class_id];
-        self.named(name)
-            .filter(|&id| {
-                let def = &self.defs[id];
-                def.family == class.family
-                    && def.is_callable()
-                    && def
-                        .container
-                        .as_deref()
-                        .is_some_and(|c| c.rsplit('.').next() == Some(class.name.as_str()))
-                    && (def.file == class.file || def.dir() == class.dir())
-                    && self.container_class(id).is_none_or(|c| c == class_id)
-            })
-            .collect()
     }
 
     /// Definitions named `name` in the caller's file that are visible from
@@ -2069,10 +2055,6 @@ mod tests {
     /// name in the project, which a test has as a stand-in.
     #[test]
     fn a_name_alone_does_not_link_product_code_to_a_test() {
-        let in_test = |mut symbol: CodeSymbol| {
-            symbol.metadata = Some(r#"{"test":true}"#.to_string());
-            symbol
-        };
         let mut resolver = resolver(&[
             function("src/a.py", "main", (1, 9)),
             method("src/feed.py", "Feed.fetch_page", (1, 2)),
@@ -2110,10 +2092,6 @@ mod tests {
     /// What `conftest.py` and helpers define is there for all of them.
     #[test]
     fn a_name_alone_does_not_link_a_test_to_the_stand_in_of_another() {
-        let in_test = |mut symbol: CodeSymbol| {
-            symbol.metadata = Some(r#"{"test":true}"#.to_string());
-            symbol
-        };
         let mut resolver = resolver(&[
             in_test(function("tests/test_a.py", "test_main", (1, 9))),
             in_test(method("tests/test_b.py", "FakeQuery.filter_by", (1, 2))),
@@ -2131,6 +2109,127 @@ mod tests {
                 to("tests/servers.py::MailServer.last_mail"),
             ]
         );
+    }
+
+    fn in_test(symbol: CodeSymbol) -> CodeSymbol {
+        CodeSymbol {
+            metadata: Some(r#"{"test":true}"#.to_string()),
+            ..symbol
+        }
+    }
+
+    /// `func bootAll(servers []*fakeServer)` in one `_test.go` calls the method
+    /// that another one of the package declares.
+    #[test]
+    fn the_test_files_of_a_go_package_share_their_stand_ins() {
+        let mut resolver = resolver(&[
+            in_test(function("web/app_test.go", "TestAll", (1, 9))),
+            in_test(method("web/helpers_test.go", "fakeServer.bootUp", (1, 2))),
+            in_test(function("shop/cart_test.go", "TestCart", (1, 9))),
+        ]);
+        for file in ["web/app_test.go", "shop/cart_test.go"] {
+            declare_unknown(&mut resolver, file, &["s"]);
+        }
+        let calls = [
+            ("web/app_test.go", "TestAll"),
+            ("shop/cart_test.go", "TestCart"),
+        ]
+        .map(|(file, caller)| member(file, 2, caller, vec![ident("s")], "bootUp"));
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [edge(
+                "web/app_test.go::TestAll",
+                "web/helpers_test.go::fakeServer.bootUp",
+                "name-match"
+            )]
+        );
+    }
+
+    /// C has no call forms: the only function of a name is what a call of it
+    /// means, whatever its file is called. A method may be a stand-in.
+    #[test]
+    fn the_only_function_of_a_name_is_called_from_a_file_named_like_a_test() {
+        let mut resolver = resolver(&[
+            function("src/main.c", "main", (1, 9)),
+            in_test(function("src/self_test.c", "run_self_test", (1, 5))),
+            function("App/Program.cs", "Run", (1, 9)),
+            in_test(method("App/ClockTest.cs", "ClockTest.Advance", (1, 5))),
+        ]);
+        let calls = [
+            call("src/main.c", 2, "main", "run_self_test", CallForm::Unknown),
+            call("App/Program.cs", 2, "Run", "Advance", CallForm::Unknown),
+        ];
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [edge(
+                "src/main.c::main",
+                "src/self_test.c::run_self_test",
+                "name-match"
+            )]
+        );
+    }
+
+    /// `@overload` signatures come before the method they describe: a call
+    /// means the method alone.
+    #[test]
+    fn a_method_is_called_and_not_its_signatures() {
+        let signature = |lines: (u32, u32)| CodeSymbol {
+            uid: format!("signature in line {}", lines.0),
+            metadata: Some(r#"{"decorators":["overload"]}"#.to_string()),
+            ..method("src/reader.py", "Reader.read", lines)
+        };
+        let mut resolver = resolver(&[
+            class("src/reader.py", "Reader", (1, 9)),
+            signature((2, 3)),
+            signature((4, 5)),
+            method("src/reader.py", "Reader.read", (6, 9)),
+            function("src/reader.py", "load", (11, 12)),
+        ]);
+        let made = vec![ident("Reader"), ExpressionStep::Call];
+        let calls = [member("src/reader.py", 12, "load", made, "read")];
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [edge(
+                "src/reader.py::load",
+                "src/reader.py::Reader.read",
+                "exact"
+            )]
+        );
+    }
+
+    /// `class Solution` in every file of a collection: each call means the
+    /// class of its own file, and the time grows with the number of files.
+    #[test]
+    fn thousands_of_classes_of_one_name_are_told_apart() {
+        const FILES: usize = 3000;
+        let files: Vec<String> = (0..FILES).map(|i| format!("exercises/{i:04}.py")).collect();
+        let symbols: Vec<CodeSymbol> = files
+            .iter()
+            .flat_map(|file| {
+                [
+                    class(file, "Solution", (1, 4)),
+                    method(file, "Solution.__init__", (2, 2)),
+                    method(file, "Solution.solve", (3, 4)),
+                    function(file, "check", (5, 6)),
+                ]
+            })
+            .collect();
+        let mut resolver = resolver(&symbols);
+        let calls: Vec<CallReference> = files
+            .iter()
+            .map(|file| {
+                let made = vec![ident("Solution"), ExpressionStep::Call];
+                member(file, 6, "check", made, "solve")
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let found = edges(&mut resolver, &calls);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        assert_eq!(found.len(), FILES);
+        for (file, found) in files.iter().zip(&found) {
+            let solve = format!("{file}::Solution.solve");
+            assert_eq!(*found, edge(&format!("{file}::check"), &solve, "exact"));
+        }
     }
 
     /// `handler = authenticate; handler()` resolves to `authenticate`.

@@ -458,43 +458,6 @@ impl CallResolver {
         self.enclosing_classes(site).first().copied()
     }
 
-    /// The class a method belongs to: the class-like definition named like
-    /// its container, in its file, its directory, or (Rust `impl` blocks)
-    /// anywhere in its language family when only one has that name.
-    pub(super) fn container_class(&self, member: DefId) -> Option<DefId> {
-        let def = &self.defs[member];
-        let container = def.container.as_deref()?;
-        let name = container.rsplit('.').next()?;
-        let classes: Vec<DefId> = self
-            .named(name)
-            .filter(|&id| self.defs[id].is_class_like() && self.defs[id].family == def.family)
-            .collect();
-        let in_file: Vec<DefId> = classes
-            .iter()
-            .copied()
-            .filter(|&id| self.defs[id].file == def.file)
-            .collect();
-        // Several classes of that name in the file (nested): the innermost
-        // one around the member.
-        if let Some(&class) = in_file
-            .iter()
-            .filter(|&&id| self.defs[id].start <= def.start && def.end <= self.defs[id].end)
-            .min_by_key(|&&id| self.defs[id].end - self.defs[id].start)
-            .or(in_file.first())
-        {
-            return Some(class);
-        }
-        let in_dir: Vec<DefId> = classes
-            .iter()
-            .copied()
-            .filter(|&id| self.defs[id].dir() == def.dir())
-            .collect();
-        match (in_dir.as_slice(), classes.as_slice()) {
-            ([class], _) | ([], [class]) => Some(*class),
-            _ => None,
-        }
-    }
-
     /// The base classes of `class` that are project classes (Go: embedded
     /// structs; Java: also implemented interfaces; Rust: implemented traits),
     /// each resolved where it is declared.
@@ -612,21 +575,6 @@ impl CallResolver {
             .borrow_mut()
             .insert((class, depth), open);
         open
-    }
-
-    /// Methods named `name` that a trait (or interface) of `family`
-    /// declares.
-    pub(super) fn trait_methods(&self, family: &str, name: &str) -> Vec<DefId> {
-        self.named(name)
-            .filter(|&id| {
-                let def = &self.defs[id];
-                def.family == family
-                    && def.is_function_like()
-                    && self
-                        .container_class(id)
-                        .is_some_and(|c| self.defs[c].kind == SymbolKind::Interface)
-            })
-            .collect()
     }
 
     /// Methods (and nested classes) named `name` of `class`, else of its
