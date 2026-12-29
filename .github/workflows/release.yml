@@ -182,8 +182,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
     runs-on: >-
-      ${{ matrix.os == 'macos-latest'
-      && vars.MACOS_RUNNER
+      ${{ matrix.os == 'macos-latest' && vars.MACOS_RUNNER
       && github.actor == github.repository_owner
       && github.triggering_actor == github.repository_owner
       && (github.event.pull_request.head.repo.full_name || github.repository) == github.repository
