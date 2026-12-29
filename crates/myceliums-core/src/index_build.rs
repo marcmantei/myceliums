@@ -148,9 +148,7 @@ impl BuiltIndex {
         let started = Instant::now();
         let live = RepoRegistry::repo_db_path(data_dir, &self.info.id);
         let store = Store::open_existing(&live, &self.info.id).await?;
-        let report = |current: usize, total: usize| {
-            progress.report(AnalysisPhase::GeneratingEmbeddings { current, total })
-        };
+        let report = |embedded| progress.report(AnalysisPhase::GeneratingEmbeddings(embedded));
         let outcome = crate::embed_pending(&store, options, Some(&report), &|| false).await;
 
         let analysis = &mut self.analysis;

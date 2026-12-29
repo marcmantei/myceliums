@@ -857,8 +857,14 @@ impl Analyzer {
     #[allow(clippy::type_complexity)]
     fn embedding_progress(&self) -> Option<Box<dyn Fn(usize, usize) + Send + Sync>> {
         let reporter = self.progress.clone()?;
-        Some(Box::new(move |current, total| {
-            reporter.report(AnalysisPhase::GeneratingEmbeddings { current, total })
+        Some(Box::new(move |done, total| {
+            reporter.report(AnalysisPhase::GeneratingEmbeddings(
+                crate::progress::EmbeddingProgress {
+                    done,
+                    total,
+                    time_left: None,
+                },
+            ))
         }))
     }
 

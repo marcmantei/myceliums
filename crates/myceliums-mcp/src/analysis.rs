@@ -26,8 +26,8 @@ use crate::errors::ToolError;
 use crate::output::AnalyzeOutput;
 use myceliums_core::config::ProjectConfig;
 use myceliums_core::{
-    AnalysisLock, AnalysisPhase, BuildOptions, EmbedOptions, GraphService, IndexBuild, LockOutcome,
-    ProgressReporter,
+    AnalysisLock, AnalysisPhase, BuildOptions, EmbedOptions, EmbeddingProgress, GraphService,
+    IndexBuild, LockOutcome, ProgressReporter,
 };
 use myceliums_storage::RepoRegistry;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
@@ -207,13 +207,14 @@ impl SinkInner {
                 format!("parsing files: {current}/{total}"),
             ),
             AnalysisPhase::BuildingRelationships => self.send(62, "resolving calls and imports"),
-            AnalysisPhase::GeneratingEmbeddings { current, total } => self.send(
-                62 + share(*current, *total, 16),
-                format!(
-                    "embedding: {current}/{total} texts (a first index embeds every symbol and \
+            AnalysisPhase::GeneratingEmbeddings(EmbeddingProgress { done, total, .. }) => self
+                .send(
+                    62 + share(*done, *total, 16),
+                    format!(
+                        "embedding: {done}/{total} texts (a first index embeds every symbol and \
                      takes the longest; re-indexing reuses unchanged vectors)"
+                    ),
                 ),
-            ),
             AnalysisPhase::Complete { symbols, files } => self.send(
                 80,
                 format!("graph written: {symbols} symbols in {files} files"),

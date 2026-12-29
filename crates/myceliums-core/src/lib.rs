@@ -272,7 +272,7 @@ pub use pending_embeddings::{
     embed_pending, pending_symbols, PendingOutcome, PendingProgress, PENDING_SLICE_SYMBOLS,
 };
 pub use process::{ProcessFilter, ProcessTracer};
-pub use progress::{AnalysisPhase, ProgressReporter, SilentReporter};
+pub use progress::{AnalysisPhase, EmbeddingProgress, ProgressReporter, SilentReporter};
 #[cfg(feature = "embeddings")]
 pub use refresh::{is_index_of_project, keeps_vectors, RefreshNeed, LONGEST_WAIT};
 pub use rename::RenamePlan;

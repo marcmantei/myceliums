@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Describes the current phase of analysis.
 #[derive(Debug, Clone)]
@@ -28,13 +29,7 @@ pub enum AnalysisPhase {
     /// The new index is complete and takes the place of the previous one.
     ReplacingIndex,
     /// Generating vector embeddings for semantic search.
-    GeneratingEmbeddings {
-        /// Texts embedded so far: symbols, plus the body chunks of long
-        /// symbols in a chunked index (#157).
-        current: usize,
-        /// Texts to embed.
-        total: usize,
-    },
+    GeneratingEmbeddings(EmbeddingProgress),
     /// Analysis finished successfully.
     Complete {
         /// Symbols indexed.
@@ -42,6 +37,18 @@ pub enum AnalysisPhase {
         /// Files indexed.
         files: usize,
     },
+}
+
+/// How far the embedding is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingProgress {
+    /// Symbols embedded so far. An analysis that embeds before it ends counts
+    /// texts: symbols, plus the body chunks of long ones (#157).
+    pub done: usize,
+    /// Symbols, or texts, to embed.
+    pub total: usize,
+    /// How long the rest takes at the pace so far, once there is one.
+    pub time_left: Option<Duration>,
 }
 
 /// Trait for reporting analysis progress. Implementors must be thread-safe
