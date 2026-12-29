@@ -122,7 +122,7 @@ An analysis of /path/to/shop would index 1204 files:
   markdown            13      13       -         -          -            -
   all               1204     561     207        96         28          312
 
-Not indexed: 4 minified/bundled, 1 oversized file.
+Not indexed: 4 minified/bundled (web/d3.min.js, web/jquery.min.js, web/three.min.js, 1 more), 1 oversized file (web/three.js).
 
 Better left out (408 files, 34 %):
 

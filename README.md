@@ -739,7 +739,7 @@ name = "my-app"
 [analysis]
 include = ["src/**"]
 exclude = ["node_modules/**", "vendor/**"]
-max_file_size_kb = 512
+max_file_size_kb = 1024
 
 [process]
 entry_points = ["main", "handleRequest"]

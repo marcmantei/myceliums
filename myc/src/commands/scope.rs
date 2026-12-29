@@ -2,6 +2,7 @@
 
 use anyhow::{ensure, Context, Result};
 use myceliums_core::config::{add_excludes, CONFIG_FILENAME};
+use myceliums_core::file_guard::describe_left_out;
 use myceliums_core::scope_preview::{Exclusion, ExclusionReason, FileRole, ScopePreview};
 use std::path::Path;
 
@@ -47,10 +48,10 @@ pub(crate) fn cmd_scope(path: &Path, write: bool, json: bool) -> Result<()> {
 }
 
 fn as_json(root: &Path, preview: &ScopePreview, written: &[String]) -> serde_json::Value {
-    let left_out: std::collections::BTreeMap<String, usize> = preview
+    let left_out: std::collections::BTreeMap<String, &Vec<String>> = preview
         .left_out
         .iter()
-        .map(|(reason, files)| (reason.to_string(), *files))
+        .map(|(reason, files)| (reason.to_string(), files))
         .collect();
     serde_json::json!({
         "path": root.display().to_string(),
@@ -121,14 +122,8 @@ fn print_files(root: &Path, preview: &ScopePreview) {
         );
     }
     if !preview.left_out.is_empty() {
-        let mut left_out: Vec<_> = preview.left_out.iter().collect();
-        left_out.sort_by_key(|(reason, files)| (std::cmp::Reverse(**files), reason.to_string()));
-        let left_out: Vec<String> = left_out
-            .into_iter()
-            .map(|(reason, files)| format!("{files} {reason}"))
-            .collect();
         println!();
-        println!("Not indexed: {}.", left_out.join(", "));
+        println!("Not indexed: {}.", describe_left_out(&preview.left_out));
     }
 }
 

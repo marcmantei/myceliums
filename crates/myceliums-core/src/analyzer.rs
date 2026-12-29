@@ -15,7 +15,7 @@ use crate::progress::{AnalysisPhase, AtomicProgress, ProgressReporter};
 use crate::config::ProjectConfig;
 use crate::content::parse_content;
 use crate::email::{self, ParsedEmail};
-use crate::file_guard::{read_text, FileSkipReason, FileText};
+use crate::file_guard::{describe_left_out, read_text, FileSkipReason, FileText, LeftOut};
 use crate::git_metadata::GitMetadataExtractor;
 use crate::index_scope::{self, IndexScope};
 use crate::mbox;
@@ -878,14 +878,21 @@ impl Analyzer {
         let mut all_rationales: Vec<(String, Vec<ParsedRationale>)> = Vec::new();
         let mut resolver = CallResolver::new();
         let mut skipped_count: usize = 0;
-        let mut skip_reasons: HashMap<FileSkipReason, usize> = HashMap::new();
+        let mut skip_reasons: LeftOut = HashMap::new();
 
         // Report: discovering files
         if let Some(ref p) = self.progress {
             p.report(AnalysisPhase::Discovering);
         }
 
-        let source_files = self.discover_files()?;
+        let Discovered {
+            files: source_files,
+            too_large,
+        } = self.discover_files()?;
+        if !too_large.is_empty() {
+            skipped_count += too_large.len();
+            skip_reasons.insert(FileSkipReason::OversizedFile, too_large);
+        }
         self.check_cancelled()?;
         let resolution_configs = self.register_js_project(&mut resolver, &source_files);
         self.record_resolution_configs(&resolution_configs).await;
@@ -957,7 +964,10 @@ impl Analyzer {
                 Ok(FileText::LeftOut(skip_reason)) => {
                     warn!("Skipping {} — {}", rel_path_display, skip_reason);
                     skipped_count += 1;
-                    *skip_reasons.entry(skip_reason).or_insert(0) += 1;
+                    skip_reasons
+                        .entry(skip_reason)
+                        .or_default()
+                        .push(rel_path_display);
                     continue;
                 }
                 Err(e) => {
@@ -1024,7 +1034,7 @@ impl Analyzer {
         // Each file either parses or is skipped, with a reason when the
         // skip was a budget (time, nesting depth) rather than an error.
         let cancel = self.cancel.clone();
-        let parse_outcomes: Vec<Result<FileParseResult, Option<FileSkipReason>>> =
+        let parse_outcomes: Vec<Result<FileParseResult, Option<(FileSkipReason, String)>>> =
             tokio::task::spawn_blocking(move || {
                 use rayon::prelude::*;
                 code_files
@@ -1072,7 +1082,8 @@ impl Analyzer {
                                 }),
                                 Err(e) => {
                                     warn!("Skipping {} — parse error: {}", rel_path, e);
-                                    Err(budget_skip_reason(&e))
+                                    Err(budget_skip_reason(&e)
+                                        .map(|reason| (reason, rel_path.clone())))
                                 }
                             }
                         };
@@ -1086,7 +1097,7 @@ impl Analyzer {
         for outcome in parse_outcomes {
             match outcome {
                 Ok(result) => parse_results.push(result),
-                Err(Some(reason)) => *skip_reasons.entry(reason).or_insert(0) += 1,
+                Err(Some((reason, path))) => skip_reasons.entry(reason).or_default().push(path),
                 Err(None) => {}
             }
         }
@@ -1193,7 +1204,10 @@ impl Analyzer {
                     skipped_count += 1;
                     // Notebooks skip `should_skip_file`; count the reason
                     // here so `skip_summary` names it (#118).
-                    *skip_reasons.entry(FileSkipReason::BinaryFile).or_insert(0) += 1;
+                    skip_reasons
+                        .entry(FileSkipReason::BinaryFile)
+                        .or_default()
+                        .push(rel_path_display);
                     continue;
                 }
             };
@@ -1393,8 +1407,8 @@ impl Analyzer {
 
         // Log skip reason summary
         if !skip_reasons.is_empty() {
-            for (reason, count) in &skip_reasons {
-                info!("  Skipped {} {}", count, reason);
+            for (reason, files) in &skip_reasons {
+                info!("  Skipped {} {}", files.len(), reason);
             }
         }
 
@@ -1791,7 +1805,7 @@ impl Analyzer {
         let mut email_rels: Vec<Relationship> = Vec::new();
         let mut resolver = CallResolver::new();
         let mut skipped_count: usize = 0;
-        let mut skip_reasons: HashMap<FileSkipReason, usize> = HashMap::new();
+        let mut skip_reasons: LeftOut = HashMap::new();
         let default_config = crate::config::AnalysisSection::default();
         let config = self
             .config
@@ -1957,7 +1971,10 @@ impl Analyzer {
                     Err(_) => {
                         warn!("Skipping {} — not valid UTF-8", rel_path_display);
                         skipped_count += 1;
-                        *skip_reasons.entry(FileSkipReason::BinaryFile).or_insert(0) += 1;
+                        skip_reasons
+                            .entry(FileSkipReason::BinaryFile)
+                            .or_default()
+                            .push(rel_path_display);
                         continue;
                     }
                 };
@@ -2107,7 +2124,10 @@ impl Analyzer {
                 Ok(FileText::LeftOut(skip_reason)) => {
                     warn!("Skipping {} — {}", rel_path_display, skip_reason);
                     skipped_count += 1;
-                    *skip_reasons.entry(skip_reason).or_insert(0) += 1;
+                    skip_reasons
+                        .entry(skip_reason)
+                        .or_default()
+                        .push(rel_path_display);
                     continue;
                 }
                 Err(e) => {
@@ -2150,7 +2170,10 @@ impl Analyzer {
                         warn!("Skipping {} — parse error: {}", rel_path_display, e);
                         skipped_count += 1;
                         if let Some(reason) = budget_skip_reason(&e) {
-                            *skip_reasons.entry(reason).or_insert(0) += 1;
+                            skip_reasons
+                                .entry(reason)
+                                .or_default()
+                                .push(rel_path_display);
                         }
                         continue;
                     }
@@ -2209,8 +2232,8 @@ impl Analyzer {
                 skipped_count
             );
         }
-        for (reason, count) in &skip_reasons {
-            info!("  Skipped {} {}", count, reason);
+        for (reason, files) in &skip_reasons {
+            info!("  Skipped {} {}", files.len(), reason);
         }
 
         // Build rationale symbols and RATIONALE_FOR relationships
@@ -2703,9 +2726,9 @@ impl Analyzer {
         edges
     }
 
-    fn discover_files(&self) -> Result<Vec<(PathBuf, SourceLanguage)>> {
+    fn discover_files(&self) -> Result<Discovered> {
         let scope = IndexScope::new(self.config.as_ref())?;
-        Ok(discover_files(&self.repo_path, &scope).files)
+        Ok(discover_files(&self.repo_path, &scope))
     }
 
     /// Enrich symbols with git metadata (author, modification date, commit count, age).
@@ -2896,9 +2919,9 @@ pub struct AnalysisResult {
     /// Timing information for each phase of the analysis.
     pub timing: Option<crate::timing::TimingReport>,
     /// Files left out of the index for a known reason (size, line length,
-    /// parse time budget, nesting depth, ...), counted per reason. Files that
-    /// failed for other reasons (unreadable, parser errors) are not included.
-    pub skip_reasons: HashMap<FileSkipReason, usize>,
+    /// parse time budget, nesting depth, ...). Files that failed for other
+    /// reasons (unreadable, parser errors) are not included.
+    pub skip_reasons: LeftOut,
     /// How many call sites got a CALLS edge, and why the others did not.
     /// For an incremental run, only the changed files' calls.
     pub call_resolution: crate::resolver::CallResolutionStats,
@@ -2918,26 +2941,18 @@ impl AnalysisResult {
         }
     }
 
-    /// `"3 files: 2 oversized file, 1 parse timeout"` — the files left out
-    /// for a known reason, most frequent reason first; `None` when there are
-    /// none.
+    /// `"3 files: 2 oversized file (a.py, b.py), 1 parse timeout (c.m)"` — the
+    /// files left out for a known reason; `None` when there are none.
     pub fn skip_summary(&self) -> Option<String> {
-        let total: usize = self.skip_reasons.values().sum();
+        let total: usize = self.skip_reasons.values().map(Vec::len).sum();
         if total == 0 {
             return None;
         }
-        let mut reasons: Vec<(FileSkipReason, usize)> =
-            self.skip_reasons.iter().map(|(r, n)| (*r, *n)).collect();
-        reasons.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
-        });
-        let parts: Vec<String> = reasons
-            .iter()
-            .map(|(reason, count)| format!("{count} {reason}"))
-            .collect();
         let files = if total == 1 { "file" } else { "files" };
-        Some(format!("{total} {files}: {}", parts.join(", ")))
+        Some(format!(
+            "{total} {files}: {}",
+            describe_left_out(&self.skip_reasons)
+        ))
     }
 
     /// True when embedding generation failed for at least one symbol. CI can
@@ -2988,8 +3003,8 @@ pub fn repo_name_from_path(path: &Path) -> String {
 #[derive(Debug, Default)]
 pub(crate) struct Discovered {
     pub(crate) files: Vec<(PathBuf, SourceLanguage)>,
-    /// How many files in a known language are above `max_file_size_kb`.
-    pub(crate) too_large: usize,
+    /// The files in a known language above `max_file_size_kb`, relative to it.
+    pub(crate) too_large: Vec<String>,
 }
 
 /// The files under `root` an analysis indexes, with their languages, in a
@@ -3032,7 +3047,7 @@ pub(crate) fn discover_files(root: &Path, scope: &IndexScope) -> Discovered {
                     rel_path.display(),
                     meta.len(),
                 );
-                found.too_large += 1;
+                found.too_large.push(rel_path.display().to_string());
                 continue;
             }
             Ok(_) => {}
@@ -3430,8 +3445,11 @@ mod tests {
         assert_eq!(
             result.skip_reasons,
             HashMap::from([
-                (FileSkipReason::TooDeeplyNested, 1),
-                (FileSkipReason::ParseTimeout, 2),
+                (FileSkipReason::TooDeeplyNested, vec!["deep.py".to_string()]),
+                (
+                    FileSkipReason::ParseTimeout,
+                    vec!["slow.scala".to_string(), "stall.m".to_string()]
+                ),
             ])
         );
         assert!(
@@ -3735,7 +3753,7 @@ public class Uses {
         assert_eq!(result.file_count, 1, "only good.py is indexed");
         assert_eq!(
             result.skip_reasons,
-            HashMap::from([(FileSkipReason::ParseTimeout, 1)])
+            HashMap::from([(FileSkipReason::ParseTimeout, vec!["stall.m".to_string()])])
         );
         // The 12-byte file gets ~0.5 s, not the 30 s cap.
         assert!(
@@ -3745,39 +3763,25 @@ public class Uses {
         );
     }
 
-    #[test]
-    fn skip_summary_lists_the_most_frequent_reason_first() {
-        let mut result = AnalysisResult {
-            symbol_count: 0,
-            file_count: 0,
-            relationship_count: 0,
-            embedding_count: 0,
-            symbols_total: 0,
-            symbols_embedded: 0,
-            embedding_failures: 0,
-            embedding_error: None,
-            embeddings_reused: 0,
-            embeddings_shared: 0,
-            embeddings_pending: 0,
-            mentions_count: 0,
-            timing: None,
-            skip_reasons: HashMap::new(),
-            call_resolution: Default::default(),
-            scip: Default::default(),
-        };
-        assert_eq!(result.skip_summary(), None);
-        result.skip_reasons = HashMap::from([
-            (FileSkipReason::ParseTimeout, 1),
-            (FileSkipReason::OversizedFile, 2),
-        ]);
+    /// #252: a file above the size limit was dropped before anything counted
+    /// it, so a run did not say that it is missing.
+    #[tokio::test]
+    async fn an_analysis_names_the_files_that_are_too_large() {
+        let dir = TempDir::new().unwrap();
+        let root = make_test_root(&dir);
+        fs::write(root.join("good.py"), "def ok():\n    return 1\n").unwrap();
+        fs::write(root.join("big.py"), "x = 1\n".repeat(400)).unwrap();
+        let mut config = ProjectConfig::default();
+        config.analysis.max_file_size_kb = 1;
+        let store = myceliums_storage::Store::open(&dir.path().join("db"), "test-repo")
+            .await
+            .unwrap();
+        let analyzer = Analyzer::with_config(store, root, config).set_skip_embeddings(true);
+        let result = analyzer.analyze().await.unwrap();
+        assert_eq!(result.file_count, 1);
         assert_eq!(
             result.skip_summary().as_deref(),
-            Some("3 files: 2 oversized file, 1 parse timeout")
-        );
-        result.skip_reasons = HashMap::from([(FileSkipReason::LineTooLong, 1)]);
-        assert_eq!(
-            result.skip_summary().as_deref(),
-            Some("1 file: 1 line too long")
+            Some("1 file: 1 oversized file (big.py)")
         );
     }
 
@@ -3799,17 +3803,17 @@ public class Uses {
         let result = analyzer.analyze().await.unwrap();
         assert_eq!(
             result.skip_reasons,
-            HashMap::from([(FileSkipReason::BinaryFile, 1)])
+            HashMap::from([(FileSkipReason::BinaryFile, vec!["latin1.ipynb".to_string()])])
         );
         assert_eq!(
             result.skip_summary().as_deref(),
-            Some("1 file: 1 binary file (not UTF-8)")
+            Some("1 file: 1 binary file (not UTF-8) (latin1.ipynb)")
         );
 
         let result = analyzer.analyze_files(&[notebook]).await.unwrap();
         assert_eq!(
             result.skip_reasons,
-            HashMap::from([(FileSkipReason::BinaryFile, 1)])
+            HashMap::from([(FileSkipReason::BinaryFile, vec!["latin1.ipynb".to_string()])])
         );
     }
 
@@ -3845,9 +3849,12 @@ public class Uses {
         assert_eq!(
             result.skip_reasons,
             HashMap::from([
-                (FileSkipReason::OversizedFile, 1),
-                (FileSkipReason::LineTooLong, 1),
-                (FileSkipReason::MinifiedOrBundled, 1),
+                (FileSkipReason::OversizedFile, vec!["big.py".to_string()]),
+                (FileSkipReason::LineTooLong, vec!["long.py".to_string()]),
+                (
+                    FileSkipReason::MinifiedOrBundled,
+                    vec!["app.min.js".to_string()]
+                ),
             ])
         );
     }
@@ -4056,8 +4063,8 @@ public class Uses {
         // Create a small file (should be included)
         fs::write(root.join("small.ts"), "const x = 1;").unwrap();
 
-        // Create a file larger than 512KB (should be excluded)
-        let large_content = "a".repeat(600 * 1024);
+        // Create a file above the limit (should be excluded)
+        let large_content = "a".repeat(1025 * 1024);
         fs::write(root.join("large.ts"), &large_content).unwrap();
 
         let files = discover_files_standalone(&root, None).unwrap();

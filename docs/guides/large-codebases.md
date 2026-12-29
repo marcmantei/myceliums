@@ -78,7 +78,7 @@ exclude = [
 max_file_size_kb = 256
 ```
 
-The `max_file_size_kb` setting skips files larger than the specified size. This is useful for avoiding auto-generated files, bundled assets, or large data files that would bloat the graph without adding useful structure.
+The `max_file_size_kb` setting leaves out files larger than the specified size (default: 1024 KB). This is useful for avoiding auto-generated files, bundled assets, or large data files that would bloat the graph without adding useful structure. `myc analyze` and `myc scope` name the files that are left out, so that a large file somebody wrote by hand is not missed: raise the limit for it.
 
 ## Typical Resource Usage
 

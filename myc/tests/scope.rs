@@ -83,7 +83,7 @@ fn project() -> tempfile::TempDir {
     write("src/empty.ts", b"");
     write("src/jquery.min.js", b"a();\n");
     write("src/binary.ts", &[0xff, 0xfe, 0x00]);
-    write("src/large.ts", "a();\n".repeat(150_000).as_bytes());
+    write("src/large.ts", "a();\n".repeat(250_000).as_bytes());
     write(
         "src/long.ts",
         format!("a('{}');\n", "x".repeat(200_000)).as_bytes(),
@@ -115,10 +115,10 @@ fn it_counts_what_an_analysis_indexes_and_proposes_what_to_leave_out() {
     assert_eq!(
         before["left_out"],
         serde_json::json!({
-            "binary file (not UTF-8)": 1,
-            "line too long": 1,
-            "minified/bundled": 1,
-            "oversized file": 1,
+            "binary file (not UTF-8)": ["src/binary.ts"],
+            "line too long": ["src/long.ts"],
+            "minified/bundled": ["src/jquery.min.js"],
+            "oversized file": ["src/large.ts"],
         })
     );
     let proposed: Vec<(&str, &str, u64)> = before["exclusions"]

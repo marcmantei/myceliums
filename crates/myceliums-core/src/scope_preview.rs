@@ -14,14 +14,14 @@
 use crate::analyzer::discover_files;
 use crate::config::ProjectConfig;
 use crate::error::Result;
-use crate::file_guard::{read_text, FileSkipReason, FileText};
+use crate::file_guard::{read_text, FileSkipReason, FileText, LeftOut};
 use crate::git_read::git_read;
 use crate::index_scope::{reads_as_text, IndexScope};
 use crate::parser::classify::is_test_path;
 use crate::parser::SourceLanguage;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,8 +31,8 @@ use std::time::Duration;
 pub struct ScopePreview {
     /// The files an analysis would index, in the order it reads them.
     pub files: Vec<PreviewedFile>,
-    /// Files in a known language that it would leave out, counted per reason.
-    pub left_out: HashMap<FileSkipReason, usize>,
+    /// Files in a known language that it would leave out.
+    pub left_out: LeftOut,
     /// Directories worth excluding, the one with the most files first.
     pub exclusions: Vec<Exclusion>,
 }
@@ -115,13 +115,13 @@ impl ScopePreview {
             .collect();
         let vendored = vendored_directories(root, paths.iter().map(|(path, _, _)| path.as_str()));
 
-        let read: Vec<Option<std::result::Result<PreviewedFile, FileSkipReason>>> = paths
+        let read: Vec<Option<std::result::Result<PreviewedFile, (FileSkipReason, String)>>> = paths
             .par_iter()
             .map(|(path, on_disk, language)| {
                 let text = if reads_as_text(*language) {
                     match read_text(on_disk, &analysis) {
                         Ok(FileText::Text(text)) => text,
-                        Ok(FileText::LeftOut(reason)) => return Some(Err(reason)),
+                        Ok(FileText::LeftOut(reason)) => return Some(Err((reason, path.clone()))),
                         Ok(FileText::Empty) | Err(_) => return None,
                     }
                 } else {
@@ -136,7 +136,7 @@ impl ScopePreview {
             .collect();
 
         let mut preview = Self::default();
-        if discovered.too_large > 0 {
+        if !discovered.too_large.is_empty() {
             preview
                 .left_out
                 .insert(FileSkipReason::OversizedFile, discovered.too_large);
@@ -144,7 +144,7 @@ impl ScopePreview {
         for file in read.into_iter().flatten() {
             match file {
                 Ok(file) => preview.files.push(file),
-                Err(reason) => *preview.left_out.entry(reason).or_insert(0) += 1,
+                Err((reason, path)) => preview.left_out.entry(reason).or_default().push(path),
             }
         }
         preview.exclusions = exclusions(&preview.files, &ignored_directories(root), &vendored);
