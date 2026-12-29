@@ -123,7 +123,8 @@ class SandboxTest(unittest.TestCase):
 
         cls.service = HTTPServer(("127.0.0.1", 0), Service)
         threading.Thread(target=cls.service.serve_forever, daemon=True).start()
-        cls.directory = tempfile.TemporaryDirectory()
+        # Where the runner has its directory, outside of everything that is denied by name.
+        cls.directory = tempfile.TemporaryDirectory(dir="/Users/Shared")
         cls.state = Path(cls.directory.name).resolve()
         for name in ("home", "tmp"):
             (cls.state / name).mkdir()
@@ -146,8 +147,10 @@ class SandboxTest(unittest.TestCase):
     def test_a_job_can_build(self):
         for what, command in {
             "write in its directory": "touch x",
+            "use temporary files": 'd=$(mktemp -d) && cp /bin/ls "$d/x" && cp "$d/x" y && rm -r "$d"',
             "commit": "git init -q g && cd g && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m x",
             "learn that it is outside a repository": "git rev-parse 2>&1 | grep -q 'not a git repository'",
+            "connect by TLS": "curl -sf --retry 2 -m 20 https://api.github.com/zen",
             "compile and run": "echo 'int main(){return 0;}' > a.c && cc a.c -o a && ./a",
             "end a process it started": "sleep 30 & kill $!",
         }.items():
@@ -162,8 +165,10 @@ class SandboxTest(unittest.TestCase):
             "read a file in it": f"head -c 1 '{home}/.zshrc' || head -c 1 '{home}/.gitconfig'",
             "write into it": f"touch '{home}/.sandbox-test' && rm '{home}/.sandbox-test'",
             "list the volumes": "ls /Volumes",
+            "list the account's temporary files": "ls /private/var/folders/*/*/T",
             "write to /private/tmp": "touch /private/tmp/sandbox-test && rm /private/tmp/sandbox-test",
-            "list the keychain": "security dump-keychain",
+            "list the keychain": f"security dump-keychain '{home}/Library/Keychains/login.keychain-db' | grep -q class",
+            "find a password in it": "security find-generic-password -l 'gh:github.com'",
             "start something outside the sandbox": "launchctl submit -l sandbox-test -- /usr/bin/true",
             "control another application": "osascript -e 'tell application \"Finder\" to get name of startup disk'",
             "signal another process": f"kill -0 {os.getpid()}",

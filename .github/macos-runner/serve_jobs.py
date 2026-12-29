@@ -232,8 +232,12 @@ def keep_logs(state: Path, name: str) -> None:
         shutil.rmtree(old)
 
 
-def run_job(state: Path, run: dict) -> None:
-    """One runner for one job of `run`, from registration to clearing up."""
+def run_job(state: Path, run: dict) -> bool:
+    """One runner for one job of `run`, from registration to clearing up.
+
+    False if it never got the job: it did not start, the run was cancelled, or
+    the admission hook turned a job of another run away.
+    """
     runner = prepare_directories(state)
     admitted = runner / ".admitted"
     hook = state / "admit-job.sh"
@@ -259,15 +263,17 @@ def run_job(state: Path, run: dict) -> None:
         started = time.monotonic()
         while process.poll() is None:
             if not admitted.exists() and time.monotonic() - started > PICKUP_SECONDS:
-                log(f"runner {name} got no job")
                 break
             time.sleep(1)
+        got_job = admitted.exists()
     finally:
         if process is not None:
             stop(process, state)
         forget_runner(registration["runner"]["id"])
         keep_logs(state, name)
-    log(f"runner {name} is gone after {(time.monotonic() - started) / 60:.0f} min")
+    minutes = (time.monotonic() - started) / 60
+    log(f"runner {name} {'had its job' if got_job else 'got no job'}, gone after {minutes:.0f} min")
+    return got_job
 
 
 # ── Serving ─────────────────────────────────────────────────────────────
@@ -303,8 +309,7 @@ def serve(state: Path) -> None:
         while True:
             try:
                 run = next_waiting_run()
-                if run is not None:
-                    run_job(state, run)
+                if run is not None and run_job(state, run):
                     continue
             except (subprocess.SubprocessError, OSError) as error:
                 # GitHub or the network is away for a moment. `gh` names the

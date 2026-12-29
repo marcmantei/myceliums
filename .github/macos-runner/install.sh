@@ -5,8 +5,9 @@
 # until someone runs this again.
 set -euo pipefail
 
-# Not on an external disk: macOS keeps programs of launchd away from those.
-state=${1:-$HOME/.local/state/myceliums-macos-runner}
+# Not on an external disk: macOS keeps programs of launchd away from those. Not in
+# a home directory: jobs can see the names in every directory above this one.
+state=/Users/Shared/myceliums-macos-runner
 source=$(cd "$(dirname "$0")" && pwd)
 program=$HOME/.local/lib/myceliums-macos-runner
 name=com.marcmantei.myceliums-macos-runner

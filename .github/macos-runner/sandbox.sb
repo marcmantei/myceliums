@@ -24,9 +24,18 @@
     (subpath "/private/tmp")
     (subpath "/private/var/folders"))
 (allow file-read-data file-read-xattr (subpath (param "STATE")))
+;; The runner starts only if it can list every directory above its own.
+(allow file-read-data (path-ancestors (param "STATE")))
+
+;; mktemp ignores TMPDIR and insists on the account's temporary directory. A job
+;; may use such files there, but not list the directory: it cannot find others'.
+(allow file-read-data file-read-xattr file-write*
+    (regex #"^/private/var/folders/[^/]+/[^/]+/T/tmp\.[A-Za-z0-9]+(/|$)"))
 
 ;; Leave other programs alone: no signals to them, no look at their arguments
-;; and environment, no remote control, nothing started outside the sandbox.
+;; and environment, no remote control, nothing started outside the sandbox. The
+;; keychain is out of reach by its file; com.apple.SecurityServer stays allowed,
+;; because TLS does not work without it.
 (deny signal)
 (allow signal (target same-sandbox))
 (deny process-info*)
@@ -34,7 +43,6 @@
 (deny appleevent-send)
 (deny job-creation)
 (deny mach-lookup
-    (global-name "com.apple.SecurityServer")
     (global-name "com.apple.securityd.xpc")
     (global-name "com.apple.pasteboard.1")
     (global-name "com.apple.coreservices.launchservicesd")
