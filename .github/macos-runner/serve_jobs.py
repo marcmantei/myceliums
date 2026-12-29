@@ -232,11 +232,16 @@ def stop(process: subprocess.Popen, state: Path) -> None:
 
 
 def forget_runner(runner_id: int) -> None:
-    """Removes a registration. GitHub does that itself once the runner had its job."""
+    """Removes a registration, unless GitHub does.
+
+    GitHub removes a runner that had its job itself. Either it already has
+    (404), or it still waits for a job whose runner is gone (422) and does it
+    when that one is cancelled or given up.
+    """
     try:
         github(f"actions/runners/{runner_id}", method="DELETE")
     except subprocess.CalledProcessError as error:
-        if "HTTP 404" not in error.stderr:
+        if "HTTP 404" not in error.stderr and "HTTP 422" not in error.stderr:
             raise
 
 

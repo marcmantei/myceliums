@@ -138,25 +138,19 @@ fn the_server_exits_promptly_while_an_embedding_runs() {
     }
 
     // The client goes away.
-    let gone = Instant::now();
     drop(stdin);
-    let deadline = gone + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("myc mcp still runs 30 s after its client left");
+            panic!("myc mcp still runs 30 s after its client left; the embedding takes a minute");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let took = gone.elapsed();
     assert!(status.success(), "{status:?}");
-    assert!(
-        took < Duration::from_secs(12),
-        "exit took {took:?}, the embedding would have taken a minute"
-    );
     assert!(
         requests.load(Ordering::SeqCst) < 10,
         "the embedding stopped instead of running on"

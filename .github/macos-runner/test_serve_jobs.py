@@ -95,6 +95,19 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(self.admit("stranger/myceliums", "123"), (-9, False))
 
 
+class RegistrationTest(unittest.TestCase):
+    def forget(self, status: int) -> None:
+        refusal = subprocess.CalledProcessError(1, "gh", stderr=f"gh: no (HTTP {status})")
+        with mock.patch.object(serve_jobs, "github", side_effect=refusal):
+            serve_jobs.forget_runner(1)
+
+    def test_a_registration_that_github_removes_itself_is_no_error(self):
+        self.forget(404)
+        self.forget(422)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.forget(403)
+
+
 class ListeningPortsTest(unittest.TestCase):
     def test_reads_ports_of_both_address_families(self):
         output = """Active Internet connections (including servers)
