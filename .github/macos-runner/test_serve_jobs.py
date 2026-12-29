@@ -1,4 +1,4 @@
-"""What may run on the Mac, and what a job can do there.
+"""What may run on the Mac, what a job can do there and what it leaves behind.
 
     /usr/bin/python3 -m unittest discover -s .github/macos-runner
 """
@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -96,6 +97,122 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(self.admit("stranger/myceliums", "123"), (-9, False))
 
 
+class CleanupTest(unittest.TestCase):
+    def clean_up(self, workspace: str, cargo: str) -> tuple[int, list[str]]:
+        """Exit code of the hook after a job, and how it called the job's cargo."""
+        with tempfile.TemporaryDirectory() as directory:
+            hook, calls = Path(directory, "hook.sh"), Path(directory, "calls")
+            calls.touch()
+            program = Path(directory, "cargo")
+            program.write_text(cargo.format(calls=calls))
+            program.chmod(0o700)
+            serve_jobs.write_cleanup_hook(hook)
+            # The runner starts it as `bash -e <file>`, and a failing hook fails the job.
+            job = subprocess.run(["bash", "-e", hook], capture_output=True, cwd=directory,
+                                 env={"GITHUB_WORKSPACE": workspace, "PATH": f"{directory}:{os.environ['PATH']}"})
+            return job.returncode, calls.read_text().splitlines()
+
+    def test_what_a_job_built_from_this_repository_goes(self):
+        with tempfile.TemporaryDirectory() as checkout:
+            code, calls = self.clean_up(checkout, '#!/bin/bash\necho "$(pwd -P) $*" >> "{calls}"\n')
+            where = Path(checkout).resolve()
+        self.assertEqual(calls, [f"{where} clean --workspace --profile dev",
+                                 f"{where} clean --workspace --profile release"])
+        self.assertEqual(code, 0)
+
+    def test_a_job_with_nothing_to_clean_does_not_fail(self):
+        self.assertEqual(self.clean_up("/no/checkout", '#!/bin/bash\necho "$*" >> "{calls}"\n'), (0, []))
+        self.assertEqual(self.clean_up("/", "#!/bin/bash\nexit 101\n"), (0, []))
+
+
+class RoomTest(unittest.TestCase):
+    """The disk has 30 GB free with a build cache of 5 GB, or as many as a test says."""
+
+    def has_room(self, free: int, cache: int) -> tuple[bool, bool]:
+        """Whether a job may come, and whether the build cache is still there."""
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "target" / "debug").mkdir(parents=True)
+
+            def free_gb(_: Path) -> int:
+                return free if (state / "target").exists() else free + cache
+
+            with mock.patch.multiple(serve_jobs, free_gb=free_gb, log=mock.DEFAULT):
+                return serve_jobs.has_room(state), (state / "target").exists()
+
+    def test_a_job_must_leave_the_disk_its_free_space(self):
+        needed = serve_jobs.KEPT_FREE_GB + serve_jobs.JOB_GB
+        self.assertEqual(self.has_room(free=needed, cache=5), (True, True))
+        # The service gives up its own files before it turns jobs away.
+        self.assertEqual(self.has_room(free=needed - 5, cache=5), (True, False))
+        self.assertEqual(self.has_room(free=needed - 6, cache=5), (False, False))
+
+    def test_without_room_the_jobs_go_to_github(self):
+        with mock.patch.multiple(serve_jobs, github=mock.DEFAULT, log=mock.DEFAULT, next_waiting_run=mock.DEFAULT,
+                                 has_room=mock.DEFAULT, ports_in_use=set, ASK_SECONDS=0) as replaced:
+            switch, ports = serve_jobs.Switch(), serve_jobs.PortWatch()
+            replaced["next_waiting_run"].return_value = None
+            for room in (True, True, False, False, True):
+                replaced["has_room"].return_value = room
+                serve_jobs.serve_next(Path("/"), ports, switch)
+            self.assertEqual([call.kwargs["method"] for call in replaced["github"].call_args_list],
+                             ["POST", "DELETE", "POST"])
+            self.assertEqual(replaced["next_waiting_run"].call_count, 3)
+
+    def test_a_switch_that_is_already_in_place_is_no_error(self):
+        def turn(on: bool, status: int) -> None:
+            refusal = subprocess.CalledProcessError(1, "gh", stderr=f"gh: no (HTTP {status})")
+            with mock.patch.multiple(serve_jobs, github=mock.Mock(side_effect=refusal), log=mock.DEFAULT):
+                serve_jobs.Switch().turn(on, "a test")
+
+        turn(True, 409)
+        turn(False, 404)
+        for on, status in ((True, 403), (False, 409)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                turn(on, status)
+
+
+class EndOfJobTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name).resolve()
+
+    def runner(self, script: str) -> subprocess.Popen:
+        """A program in place of GitHub's runner. It is up when this returns."""
+        process = subprocess.Popen(["bash", "-c", f"{script}\ntouch up; while :; do sleep 0.1; done"],
+                                   cwd=self.state, start_new_session=True)
+        self.addCleanup(serve_jobs.stop, process, self.state)
+        while not (self.state / "up").exists():
+            time.sleep(0.01)
+        return process
+
+    def wait(self, process: subprocess.Popen, **settings) -> None:
+        with mock.patch.multiple(serve_jobs, log=mock.DEFAULT, **settings):
+            serve_jobs.wait_for_end(process, self.state, self.state / "admitted")
+
+    def test_a_job_that_fills_the_disk_is_given_up(self):
+        (self.state / "admitted").touch()
+        process = self.runner("")
+        self.wait(process, free_gb=mock.Mock(side_effect=[serve_jobs.KEPT_FREE_GB, serve_jobs.KEPT_FREE_GB - 1]))
+        self.assertIsNone(process.poll())  # stop() ends it
+
+    def test_a_runner_without_a_job_is_given_up(self):
+        self.wait(self.runner(""), PICKUP_SECONDS=0, free_gb=lambda _: 100)
+
+    def test_a_runner_can_tell_github_before_it_ends(self):
+        process = self.runner("trap 'touch told; exit 0' INT")
+        serve_jobs.stop(process, self.state)
+        self.assertTrue((self.state / "told").exists())
+        self.assertEqual(process.returncode, 0)
+
+    def test_a_runner_that_does_not_end_is_killed(self):
+        process = self.runner("trap '' INT")
+        with mock.patch.object(serve_jobs, "SIGN_OFF_SECONDS", 0.2):
+            serve_jobs.stop(process, self.state)
+        self.assertEqual(process.returncode, -9)
+
+
 class RegistrationTest(unittest.TestCase):
     def forget(self, status: int) -> None:
         refusal = subprocess.CalledProcessError(1, "gh", stderr=f"gh: no (HTTP {status})")
@@ -119,11 +236,12 @@ class ServingTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as state, \
                 mock.patch.multiple(serve_jobs, forget_leftovers=mock.DEFAULT, next_waiting_run=mock.DEFAULT,
-                                    take_jobs=mock.DEFAULT, log=mock.DEFAULT, ports_in_use=set,
-                                    run_job=stopped_during_a_job) as replaced:
+                                    github=mock.DEFAULT, log=mock.DEFAULT, ports_in_use=set,
+                                    has_room=lambda _: True, run_job=stopped_during_a_job) as replaced:
             with self.assertRaises(SystemExit):
                 serve_jobs.serve(Path(state))
-            self.assertEqual(replaced["take_jobs"].call_args_list, [mock.call(True), mock.call(False)])
+            self.assertEqual([call.kwargs["method"] for call in replaced["github"].call_args_list],
+                             ["POST", "DELETE"])
 
 
 class ListeningPortsTest(unittest.TestCase):
