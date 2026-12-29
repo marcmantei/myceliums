@@ -619,6 +619,7 @@ Analyze a codebase and build its knowledge graph. Parses source files in 20+ lan
 | `force` | bool | no | `false` | Analyze even if the index is current |
 | `max_age_minutes` | integer | no | `60` | Analyze an index older than this again even if no file changed |
 | `skip_embeddings` | bool | no | `false` | Embed nothing, for faster analysis. Symbols the previous index, or that of another checkout, already embedded keep their vectors; new and changed ones have none |
+| `skip_communities` | bool | no | `false` | Leave out the communities; only the community tools need them |
 
 The response includes embedding accounting — `symbols_embedded` of `symbols_total`
 symbols, plus an explicit failure line when any symbol could not be embedded. A

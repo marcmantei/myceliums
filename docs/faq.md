@@ -32,13 +32,13 @@ The index follows your edits as in a git project: the file system says which fil
 
 ### 3. How do I set up myceliums for CI/CD?
 
-Use `--skip-embeddings` for speed and `--timeout` to prevent runaway jobs:
+Use `--skip-embeddings` for speed:
 
 ```bash
-myc analyze ./repo --skip-embeddings --timeout 300
+myc analyze ./repo --skip-embeddings
 ```
 
-This gives you the full knowledge graph (symbols, dependencies, communities) without the overhead of generating vector embeddings.
+This gives you the full knowledge graph (symbols, dependencies, communities) without the overhead of generating vector embeddings. No single file can hold the job up: [`parse_timeout_secs`](reference/config.md) limits how long one is parsed.
 
 ---
 
