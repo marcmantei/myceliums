@@ -3,6 +3,7 @@
 use crate::refresh::refreshed_or_warned;
 use crate::repo::{graph_service, resolve_repo_or_latest};
 use anyhow::Result;
+use myceliums_core::navigation::{distinct_names, resolve_symbol, SymbolMatch};
 
 pub(crate) async fn cmd_path(
     from: &str,
@@ -19,7 +20,6 @@ pub(crate) async fn cmd_path(
     let symbols = graph.symbols().await?;
     let relationships = graph.relationships().await?;
 
-    // Resolve symbols using same pattern as MCP tool
     let from_symbol = resolve_symbol_cli(&symbols, from)?;
     let to_symbol = resolve_symbol_cli(&symbols, to)?;
 
@@ -118,10 +118,33 @@ pub(crate) async fn cmd_path(
     Ok(())
 }
 
+/// How many candidates an "ambiguous symbol" error lists.
+const AMBIGUOUS_SHOWN: usize = 8;
+
+/// The code definition `name` means, as in `myc callers`; else the document
+/// or other indexed node of that name.
 fn resolve_symbol_cli<'a>(
     symbols: &'a [myceliums_storage::CodeSymbol],
     name: &str,
 ) -> Result<&'a myceliums_storage::CodeSymbol> {
+    match resolve_symbol(symbols, name) {
+        SymbolMatch::Unique(symbol) => return Ok(symbol),
+        SymbolMatch::Ambiguous(candidates) => {
+            let mut names = distinct_names(&candidates);
+            let more = names.len().saturating_sub(AMBIGUOUS_SHOWN);
+            names.truncate(AMBIGUOUS_SHOWN);
+            let more = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            anyhow::bail!(
+                "Ambiguous symbol '{name}'. Pass one of: {}{more}",
+                names.join(", ")
+            );
+        }
+        SymbolMatch::NotFound => {}
+    }
     let matches: Vec<_> = symbols
         .iter()
         .filter(|s| s.qualified_name == name)

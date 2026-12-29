@@ -5,20 +5,20 @@
 //!
 //! This module adds only what the MCP contract needs on top:
 //!
-//! * [`resolve`] accepts `file_path:qualified_name` handles (and
-//!   `file_path:qualified_name:line` for overloads in one file), turns
-//!   core's ambiguous candidates into a recoverable error that lists those
-//!   handles,
-//!   suggests similar names when nothing matches, and falls back to symbols
-//!   that are not code definitions (documents, emails) which core does not
-//!   resolve;
+//! * [`resolve`] turns core's ambiguous candidates into a recoverable error
+//!   that lists the names which tell them apart, suggests similar names when
+//!   nothing matches, and falls back to symbols that are not code definitions
+//!   (documents, emails) which core does not resolve;
 //! * every hit carries how its CALLS edge was resolved (#96), or how a
 //!   LEADS_TO edge uses its target (#220), from the edge core reports with it.
 
 use crate::errors::ToolError;
-use crate::repo::{located_name, CallLabels};
+use crate::repo::CallLabels;
 use myceliums_core::dispatch::{Dispatch, DispatchCut};
-use myceliums_core::navigation::{self as core_nav, lead_of, FileUse, Reached, Resolution};
+use myceliums_core::navigation::{
+    self as core_nav, distinct_names, is_located_name, lead_of, located_name, FileUse, Reached,
+    Resolution,
+};
 pub(crate) use myceliums_core::navigation::{ChainStep, DepthCut, NoChain};
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
 
@@ -40,7 +40,7 @@ pub(crate) fn resolve<'a>(
     name: &str,
 ) -> Result<&'a CodeSymbol, ToolError> {
     let name = name.trim();
-    if let Some(symbol) = symbols.iter().find(|s| is_located_name(s, name)) {
+    if let Some(symbol) = symbols.iter().find(|s| is_located_name(*s, name)) {
         return Ok(symbol);
     }
     match core_nav::resolve_symbol(symbols, name) {
@@ -61,36 +61,15 @@ pub(crate) fn resolve<'a>(
     }
 }
 
-/// Whether `name` is `symbol`'s [`located_name`], or that followed by
-/// `:<start line>`.
-fn is_located_name(symbol: &CodeSymbol, name: &str) -> bool {
-    name.strip_prefix(symbol.file_path.as_str())
-        .and_then(|rest| rest.strip_prefix(':'))
-        .is_some_and(|rest| {
-            rest == symbol.qualified_name
-                || rest == format!("{}:{}", symbol.qualified_name, symbol.start_line)
-        })
-}
-
-/// Several definitions match, as `myc callers` reports too: list handles that
-/// tell them apart — `file_path:qualified_name`, or with `:line` when
-/// several share one (overloads in one file). Only candidates that not even
-/// the line tells apart are one definition.
+/// Several definitions match, as `myc callers` reports too: list the names
+/// that tell them apart. Only candidates that not even the line tells apart
+/// are one definition.
 fn ambiguous<'a>(name: &str, candidates: &[&'a CodeSymbol]) -> Result<&'a CodeSymbol, ToolError> {
-    let distinct = |handles: &mut Vec<String>| {
-        handles.sort();
-        handles.dedup();
-        handles.len()
-    };
-    let mut handles: Vec<String> = candidates.iter().map(|s| located_name(s)).collect();
-    if distinct(&mut handles) < candidates.len() {
-        handles = candidates
-            .iter()
-            .map(|s| format!("{}:{}", located_name(s), s.start_line))
-            .collect();
-        if distinct(&mut handles) == 1 {
-            return Ok(candidates[0]);
-        }
+    let mut handles = distinct_names(candidates);
+    handles.sort();
+    handles.dedup();
+    if handles.len() == 1 {
+        return Ok(candidates[0]);
     }
     let more = handles.len().saturating_sub(AMBIGUOUS_SHOWN);
     let more = if more > 0 {

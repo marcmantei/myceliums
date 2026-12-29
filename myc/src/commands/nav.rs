@@ -17,9 +17,9 @@ use anyhow::{Context as _, Result};
 use myceliums_core::explore::{ExploreOptions, Explorer, WorkingTree};
 use myceliums_core::gaps::Gaps;
 use myceliums_core::navigation::{
-    blast_radius, build_context_pack, build_context_pack_ranked, dependents_bounded, fit_to_budget,
-    resolve_symbol, similar_names, symbols_in_file, walk_calls_bounded, CallDirection,
-    ContextOptions, GraphHit, SymbolMatch, SymbolRef,
+    blast_radius, build_context_pack, build_context_pack_ranked, dependents_bounded,
+    distinct_names, fit_to_budget, resolve_symbol, similar_names, symbols_in_file,
+    walk_calls_bounded, CallDirection, ContextOptions, GraphHit, SymbolMatch, SymbolRef,
 };
 use myceliums_core::{Freshness, GraphTable};
 use myceliums_storage::{CodeSymbol, Relationship, RepoInfo, RepoRegistry, Store};
@@ -127,8 +127,7 @@ fn require_symbol<'a>(graph: &'a Graph, name: &str, opts: OutputOptions) -> &'a 
     match resolve_symbol(&graph.symbols, name) {
         SymbolMatch::Unique(sym) => sym,
         SymbolMatch::Ambiguous(candidates) => {
-            let refs: Vec<SymbolRef> = candidates.iter().map(|s| SymbolRef::of(s)).collect();
-            finish(&render_ambiguous(&graph.info, name, &refs, opts), 2)
+            finish(&render_ambiguous(&graph.info, name, &candidates, opts), 2)
         }
         SymbolMatch::NotFound => {
             let suggestions = similar_names(&graph.symbols, name, 5);
@@ -137,29 +136,55 @@ fn require_symbol<'a>(graph: &'a Graph, name: &str, opts: OutputOptions) -> &'a 
     }
 }
 
+/// One definition an ambiguous name may mean.
+#[derive(serde::Serialize)]
+struct Candidate {
+    /// The name that means it alone, for the next call.
+    symbol: String,
+    #[serde(flatten)]
+    definition: SymbolRef,
+}
+
+impl Candidate {
+    fn line(&self) -> String {
+        format!(
+            "{}  ({}, line {})",
+            self.symbol, self.definition.kind, self.definition.line
+        )
+    }
+}
+
 fn render_ambiguous(
     info: &RepoInfo,
     name: &str,
-    refs: &[SymbolRef],
+    definitions: &[&CodeSymbol],
     opts: OutputOptions,
 ) -> String {
+    let candidates: Vec<Candidate> = distinct_names(definitions)
+        .into_iter()
+        .zip(definitions)
+        .map(|(symbol, definition)| Candidate {
+            symbol,
+            definition: SymbolRef::of(definition),
+        })
+        .collect();
     if opts.json {
         return json!({
             "repo": info.name,
             "error": "ambiguous",
             "query": name,
-            "candidates": refs,
+            "candidates": candidates,
         })
         .to_string()
             + "\n";
     }
-    let (shown, omitted) = fit_to_budget(refs.to_vec(), opts.budget, ref_line);
+    let (shown, omitted) = fit_to_budget(candidates, opts.budget, Candidate::line);
     let mut out = format!(
-        "'{name}' is ambiguous: {} definitions. Re-run with a qualified name:\n",
-        refs.len()
+        "'{name}' is ambiguous: {} definitions. Re-run with one of these names:\n",
+        definitions.len()
     );
-    for r in &shown {
-        out.push_str(&format!("  {}\n", ref_line(r)));
+    for candidate in &shown {
+        out.push_str(&format!("  {}\n", candidate.line()));
     }
     if omitted > 0 {
         out.push_str(&format!("  +{omitted} more\n"));
@@ -825,21 +850,24 @@ mod tests {
 
     #[test]
     fn ambiguous_and_not_found_answers_name_candidates() {
-        let refs = vec![
-            SymbolRef::of(&sym("1", "parse", "src/a.rs", 5)),
-            SymbolRef::of(&sym("2", "parse", "src/b.rs", 7)),
-        ];
+        let (a, b) = (
+            sym("1", "parse", "src/a.rs", 5),
+            sym("2", "parse", "src/b.rs", 7),
+        );
+        let refs = [&a, &b];
         let text = render_ambiguous(&info(), "parse", &refs, opts(false, 2000));
-        assert!(text.contains("2 definitions"), "{text}");
-        assert!(
-            text.contains("  m::parse (Function) src/a.rs:5\n"),
-            "{text}"
+        assert_eq!(
+            text,
+            "'parse' is ambiguous: 2 definitions. Re-run with one of these names:\n  \
+             src/a.rs:m::parse  (Function, line 5)\n  \
+             src/b.rs:m::parse  (Function, line 7)\n"
         );
         let v: serde_json::Value =
             serde_json::from_str(&render_ambiguous(&info(), "parse", &refs, opts(true, 2000)))
                 .unwrap();
         assert_eq!(v["error"], "ambiguous");
         assert_eq!(v["candidates"][1]["file"], "src/b.rs");
+        assert_eq!(v["candidates"][1]["symbol"], "src/b.rs:m::parse");
 
         let nf = render_not_found(&info(), "pars", &["parse".into()], opts(false, 2000));
         assert_eq!(

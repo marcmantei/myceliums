@@ -128,6 +128,7 @@ pull requests.
 - The model cache defaults to `models/` in the data directory (`~/.myceliums/models`) instead of `.fastembed_cache/` in the working directory, so every `myc` invocation shares one copy (#157); `FASTEMBED_CACHE_DIR` and `HF_HOME` still override it. Old `.fastembed_cache/` directories can be deleted.
 
 ### Fixed
+- **`myc callers`, `callees`, `impact` and `path` can name one of several definitions (#247).** Two files that each define a top-level `parse` share its qualified name, so "re-run with a qualified name" led nowhere. The commands now take `src/csv.ts:parse`, as the MCP tools do, and for an ambiguous name they list such names (with `:line` for overloads in one file; `symbol` in `--json`). Library: `myceliums_core::navigation` gains `located_name`, `is_located_name` and `distinct_names`.
 - **Analyses that end at the same time no longer lose each other's entry in `repos.json` (#184).** Each wrote back the whole list it had read at its start. Now it is updated under a lock, and replaced in one step.
 - **Calls into TypeScript and JavaScript files with a dot in the name have edges (#234).** `import { find } from "./user.service"` was looked up as `./user`, so projects that name files by their role, as NestJS and Angular do, had almost no calls between files of plain functions.
 - **`myc analyze --watch` sees changes made while its first analysis runs (#198)**, as well as new directories, `.myceliums.toml` and configured SCIP indexes. A question notices files in a new directory that git does not track yet.
