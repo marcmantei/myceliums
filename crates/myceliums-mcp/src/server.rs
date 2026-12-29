@@ -16,7 +16,7 @@ use tracing::info;
 /// Sent once per session as the server instructions. Every line costs
 /// tokens in every session, so it states only what changes agent behaviour.
 /// It names core tools only: they are exposed in every toolset selection.
-pub(crate) const INSTRUCTIONS: &str = "Myceliums is a code knowledge graph of the current codebase: symbols, calls, imports, with exact file:line locations. One call answers what takes many grep/read rounds.\n\n\
+pub(crate) const INSTRUCTIONS: &str = "Myceliums is a code knowledge graph of the current codebase: symbols and what uses them, with exact file:line locations. One call answers what takes many grep/read rounds.\n\n\
 USE IT FIRST FOR:\n\
 - How does X work? → explore_code: the source of all functions involved, in one answer\n\
 - Where is X implemented / which function does Y? → search_code\n\

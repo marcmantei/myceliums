@@ -283,7 +283,7 @@ myc processes my-project --entry handleRequest --min-steps 3
 
 ### `myc impact`
 
-Without a target: detect the impact of current changes via git diff, tracing changed symbols through the call graph to find indirectly affected code. With a target (symbol or file): list every symbol that calls or imports it, transitively up to `--depth`, and the files they are in.
+Without a target: detect the impact of current changes via git diff, tracing changed symbols through the call graph to find indirectly affected code. With a target (symbol or file): list every symbol that calls or uses it, transitively up to `--depth`, and the files they are in. Imports, and code that only names a type or reads a constant, have no edges yet: the answer says where users may be missing and what to search for.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|

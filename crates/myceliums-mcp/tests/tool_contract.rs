@@ -486,8 +486,79 @@ diff --git a/src/services/user.ts b/src/services/user.ts
         any_table_rows,
     )
     .await;
-    // `get_dependencies` sorts its hash-set lists the same way, but the
-    // fixture has no file-level IMPORTS edges to page through.
+    let modules = |text: &str| {
+        let rows = any_table_rows(text).into_iter();
+        rows.map_while(|row| row.split_whitespace().next().map(str::to_string))
+            .collect()
+    };
+    let args = json!({"repo_id": harness::REPO_ID});
+    assert_pages_partition_by(&client, "get_module_coupling", args, modules, 1).await;
+}
+
+/// #255: no file had dependencies. Only imports counted, and the graph has no
+/// edges for them.
+#[tokio::test]
+async fn files_depend_on_the_files_whose_code_they_call() {
+    let client = connect().await;
+    let args = json!({
+        "repo_id": harness::REPO_ID,
+        "file_path": harness::fixture::USER_SERVICE_FILE
+    });
+    let text = ok_text(&client, "get_dependencies", args).await;
+    let direct = "\nDirect dependencies (1):\n  src/db.ts\n";
+    let users = "\nReverse dependents (1):\n  src/index.ts\n";
+    assert!(text.contains(direct) && text.contains(users), "{text}");
+}
+
+/// #255: "Nothing in the index imports it" was the answer for types and
+/// constants that half the project imports.
+#[tokio::test]
+async fn impact_names_the_uses_that_get_no_edge() {
+    let client = connect().await;
+    let impact = |key: &'static str, value: &'static str| {
+        let args = json!({"repo_id": harness::REPO_ID, key: value});
+        ok_text(&client, "impact_of_change", args)
+    };
+    let interface = impact("symbol_name", harness::fixture::USER).await;
+    assert!(
+        interface.contains("users may be missing: `User`"),
+        "{interface}"
+    );
+    let next = "Next: search the source for `User` (grep)";
+    assert!(interface.contains(next), "{interface}");
+
+    let file = impact("file_path", harness::fixture::USER_SERVICE_FILE).await;
+    let missing = "importers of src/services/user.ts may be missing";
+    assert!(file.contains(missing), "{file}");
+    assert!(
+        file.contains("search the source for imports of `user` (grep)"),
+        "{file}"
+    );
+
+    let method = impact("symbol_name", harness::fixture::FIND_BY_ID).await;
+    assert!(!method.contains("gets no edge"), "{method}");
+}
+
+/// #255: with two relationships between two symbols, every score was 0, and
+/// every file had one commit.
+#[tokio::test]
+async fn hotspots_have_a_score_and_the_commits_of_their_file() {
+    let client = connect().await;
+    let args = json!({"repo_id": harness::REPO_ID, "top_n": 3});
+    let hotspots = ok_text(&client, "quality_hotspots", args.clone()).await;
+    let first = hotspots.lines().find(|line| line.starts_with("    1  "));
+    let columns: Vec<&str> = first.expect(&hotspots).split_whitespace().collect();
+    let [_, _, score, betweenness, churn, _, file] = columns[..] else {
+        panic!("{hotspots}");
+    };
+    assert!(score.parse::<f64>().unwrap() > 0.0, "{hotspots}");
+    assert!(betweenness.parse::<f64>().unwrap() > 0.0, "{hotspots}");
+    // The fixture is part of this repository.
+    assert!(churn.parse::<u32>().unwrap() > 0, "{hotspots}");
+    assert!(file.starts_with("src/"), "{hotspots}");
+
+    let report = ok_text(&client, "get_centrality_report", args).await;
+    assert!(report.contains("betweenness"), "{report}");
 }
 
 // ── Freshness, confidence, untrusted content ─────────────────────────────

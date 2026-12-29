@@ -27,9 +27,9 @@ ignore = [
     # --- Vulnerabilities, not reachable from myceliums ---------------------
     # quick-xml < 0.41 (via graphrs 0.11): quadratic attribute check and
     # unbounded NsReader namespace allocation. graphrs only uses quick-xml for
-    # its GraphML reader/writer; myceliums calls only centrality, community and
-    # component algorithms and never parses XML through graphrs. Fix: graphrs
-    # 0.12 (semver-major, needs a code change in myceliums-core).
+    # its GraphML reader/writer; myceliums uses graphrs only in the example
+    # community_bench, to compare its Leiden with ours. Fix: graphrs 0.12
+    # (semver-major).
     { id = "RUSTSEC-2026-0194", reason = "quick-xml via graphrs GraphML I/O, which myceliums never calls" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml via graphrs GraphML I/O, which myceliums never calls" },
     # rmcp < 3.9: unbounded response buffering in the Streamable HTTP *client*.

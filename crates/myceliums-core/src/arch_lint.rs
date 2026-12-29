@@ -5,10 +5,11 @@
 //! unstable dependencies, and high fan-out.
 
 use crate::cycles::detect_cycles;
-use crate::dependencies::compute_module_coupling;
+use crate::dependencies::{compute_module_coupling, file_uses};
 use crate::god_nodes::compute_god_nodes;
 use myceliums_storage::{CodeSymbol, Relationship};
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// Severity level for lint findings.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -132,18 +133,15 @@ fn check_circular_dependencies(
     relationships: &[Relationship],
     findings: &mut Vec<LintFinding>,
 ) {
-    let cycles = match detect_cycles(symbols, relationships, true, true, 2) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    for cycle in cycles {
+    for cycle in detect_cycles(symbols, relationships, true, true, 2) {
         findings.push(LintFinding {
             rule_id: "circular_dependency".to_string(),
             severity: LintSeverity::Error,
             message: format!(
-                "Circular dependency of {} symbols: {}",
+                "Circular dependency of {} symbols, such as {} → {}",
                 cycle.size,
-                cycle.member_names.join(" → ")
+                cycle.round.join(" → "),
+                cycle.round.first().map_or("", String::as_str),
             ),
             affected_entities: cycle.member_names,
         });
@@ -200,43 +198,22 @@ fn check_unstable_dependencies(
     findings: &mut Vec<LintFinding>,
 ) {
     let coupling = compute_module_coupling(symbols, relationships, false);
-
-    let stable_modules: Vec<&str> = coupling
+    let instability: HashMap<&str, f64> = coupling
         .iter()
-        .filter(|c| c.instability < 0.3 && c.afferent > 0)
-        .map(|c| c.module_path.as_str())
+        .map(|c| (c.module_path.as_str(), c.instability))
         .collect();
-
-    let unstable_modules: Vec<&str> = coupling
-        .iter()
-        .filter(|c| c.instability > 0.7)
-        .map(|c| c.module_path.as_str())
+    let mut uses: Vec<_> = file_uses(symbols, relationships)
+        .into_iter()
+        .filter(|(user, used)| instability[user.as_ref()] < 0.3 && instability[used] > 0.7)
         .collect();
-
-    // Check if any stable module imports from an unstable module
-    for rel in relationships {
-        if rel.kind != myceliums_storage::RelationshipKind::Imports {
-            continue;
-        }
-        let src_file = symbols
-            .iter()
-            .find(|s| s.uid == rel.source_uid)
-            .map(|s| s.file_path.as_str());
-        let tgt_file = symbols
-            .iter()
-            .find(|s| s.uid == rel.target_uid)
-            .map(|s| s.file_path.as_str());
-
-        if let (Some(src), Some(tgt)) = (src_file, tgt_file) {
-            if stable_modules.contains(&src) && unstable_modules.contains(&tgt) {
-                findings.push(LintFinding {
-                    rule_id: "unstable_dependency".to_string(),
-                    severity: LintSeverity::Info,
-                    message: format!("Stable module {} depends on unstable module {}", src, tgt),
-                    affected_entities: vec![src.to_string(), tgt.to_string()],
-                });
-            }
-        }
+    uses.sort_unstable();
+    for (user, used) in uses {
+        findings.push(LintFinding {
+            rule_id: "unstable_dependency".to_string(),
+            severity: LintSeverity::Info,
+            message: format!("Stable module {user} depends on unstable module {used}"),
+            affected_entities: vec![user.to_string(), used.to_string()],
+        });
     }
 }
 

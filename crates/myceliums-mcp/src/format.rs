@@ -10,6 +10,7 @@ use crate::{
 use myceliums_core::explore::Exploration;
 use myceliums_core::{
     ArchDecisionRecord, ArchDiagram, ContractsReport, HotspotItem, LintReport, OwnershipReport,
+    CHURN_COMMITS,
 };
 
 pub fn format_analyze(o: &AnalyzeOutput) -> String {
@@ -364,7 +365,7 @@ pub fn format_processes(processes: &[ProcessItem]) -> String {
 pub fn format_impact_report(report: &myceliums_core::ImpactReport, page: Page) -> String {
     const CHANGED: &str = "Changed:";
     const AFFECTED: &str =
-        "Affected via CALLS (name-resolved: verify common names), LEADS_TO and IMPORTS edges:";
+        "Affected via CALLS (name-resolved: verify common names) and LEADS_TO edges:";
     const FILES: &str = "Files:";
 
     let mut changed: Vec<_> = report.directly_changed.iter().collect();
@@ -818,7 +819,7 @@ pub fn format_dependents(
     page: Page,
 ) -> String {
     const DIRECT: &str =
-        "Direct dependents (call, use or import it; update them if its signature changes):";
+        "Direct dependents (call or use it; update them if its signature changes):";
     const INDIRECT: &str = "Indirect dependents (depth 2+):";
 
     let line =
@@ -852,13 +853,13 @@ pub fn format_dependents(
         .count();
     let mut out = format!(
         "Impact of changing {subject}: {} dependents ({direct} direct) in {} files, \
-         following incoming CALLS, LEADS_TO and IMPORTS edges up to depth {depth}.\n",
+         following incoming CALLS and LEADS_TO edges up to depth {depth}.\n",
         lines.len(),
         files.len(),
     );
     if lines.is_empty() {
         out.push_str(
-            "\nNothing in the index calls, uses or imports it. Calls the resolver cannot see \
+            "\nNothing in the index calls or uses it. Calls the resolver cannot see \
              (of a parameter or variable, reflection) are not counted.\n",
         );
         return out;
@@ -1889,7 +1890,7 @@ pub fn format_community_metrics(output: &CommunityMetricsOutput) -> String {
 
 pub fn format_cycles(output: &CyclesOutput) -> String {
     if output.cycles.is_empty() {
-        return "No circular dependencies detected. The codebase has a clean dependency structure."
+        return "No circular dependencies detected among the calls (imports have no edges yet)."
             .to_string();
     }
 
@@ -1905,7 +1906,10 @@ pub fn format_cycles(output: &CyclesOutput) -> String {
             cycle.size,
             cycle.files.len(),
         ));
-        out.push_str(&format!("  Symbols: {}\n", cycle.members.join(" -> ")));
+        let round = cycle.round.iter().chain(cycle.round.first());
+        let round: Vec<&str> = round.map(String::as_str).collect();
+        out.push_str(&format!("  Round:   {}\n", round.join(" -> ")));
+        out.push_str(&format!("  Symbols: {}\n", cycle.members.join(", ")));
         out.push_str(&format!("  Files:   {}\n\n", cycle.files.join(", ")));
     }
 
@@ -1944,11 +1948,11 @@ pub fn format_dependencies(output: &DependenciesOutput) -> String {
 
 pub fn format_module_coupling(output: &ModuleCouplingOutput) -> String {
     if output.modules.is_empty() {
-        return "No module coupling data. The graph may lack IMPORTS relationships.".to_string();
+        return "No file calls or uses the code of another: there is no coupling.".to_string();
     }
 
     let mut out = format!(
-        "Module coupling ({} of {} modules, sorted by instability):\n\n",
+        "Module coupling ({} of {} modules, the most unstable that others depend on first):\n\n",
         output.modules.len(),
         output.total_count,
     );
@@ -1978,13 +1982,14 @@ pub fn format_module_coupling(output: &ModuleCouplingOutput) -> String {
         ));
     }
 
-    out.push_str("\nCa = afferent (incoming deps), Ce = efferent (outgoing deps)\n");
+    out.push_str("\nCa = how many other modules use it, Ce = how many it uses\n");
     out.push_str("Instability = Ce/(Ca+Ce): 0 = stable, 1 = unstable\n");
 
     out
 }
 
-pub fn format_hotspots(hotspots: &[HotspotItem]) -> String {
+/// `no_history` says why git gave no commits to count.
+pub fn format_hotspots(hotspots: &[HotspotItem], no_history: Option<&str>) -> String {
     if hotspots.is_empty() {
         return "No hotspots found.".to_string();
     }
@@ -2023,7 +2028,7 @@ pub fn format_hotspots(hotspots: &[HotspotItem]) -> String {
 
     for (i, h) in hotspots.iter().enumerate() {
         out.push_str(&format!(
-            "  {:>3}  {:<name_w$}  {:>8.2}  {:>12.4}  {:>8}  {:>11.3}  {}\n",
+            "  {:>3}  {:<name_w$}  {:>8.4}  {:>12.4}  {:>8}  {:>11.3}  {}\n",
             i + 1,
             h.name,
             h.score,
@@ -2035,11 +2040,23 @@ pub fn format_hotspots(hotspots: &[HotspotItem]) -> String {
         ));
     }
 
+    out.push_str("\nScore = betweenness × (1 + churn / 100) × (0.5 + instability)\n");
+    out.push_str("Betweenness = share of the shortest paths in the code that run through it\n");
+    match no_history {
+        None => out.push_str(&format!(
+            "Churn = how many of the last {CHURN_COMMITS} commits changed the file\n"
+        )),
+        Some(reason) => out.push_str(&format!("Churn is not known: {reason}\n")),
+    }
+    out.push_str("Instability = share of the file's links with other files that lead out of it\n");
+
     out
 }
 
 pub fn format_lint_results(report: &LintReport) -> String {
-    if report.findings.is_empty() {
+    // `findings` holds one page, the counts are those of the whole repository.
+    let total = report.error_count + report.warning_count + report.info_count;
+    if total == 0 {
         return format!(
             "No issues found. Checked {} rules.",
             report.rules_checked.len()
@@ -2048,7 +2065,7 @@ pub fn format_lint_results(report: &LintReport) -> String {
 
     let mut out = format!(
         "Architecture lint: {} findings ({} errors, {} warnings, {} info)\n\nRules checked: {}\n\n",
-        report.findings.len(),
+        total,
         report.error_count,
         report.warning_count,
         report.info_count,
@@ -2206,6 +2223,28 @@ pub fn format_contracts(report: &ContractsReport) -> String {
 mod tests {
     use super::*;
     use crate::{CentralityNodeOutput, CohesionEntry, CycleItemOutput, ModuleCouplingEntry};
+
+    /// #255: a page of 20 said "20 findings (12 errors, 801 warnings, 4 info)",
+    /// and a page after the last one "No issues found".
+    #[test]
+    fn a_page_of_lint_findings_names_the_total() {
+        let mut report = LintReport {
+            findings: vec![myceliums_core::LintFinding {
+                rule_id: "god_node".into(),
+                severity: myceliums_core::LintSeverity::Warning,
+                message: "`run` has 30 connections".into(),
+                affected_entities: vec![],
+            }],
+            rules_checked: vec!["god_node".into()],
+            error_count: 2,
+            warning_count: 40,
+            info_count: 1,
+        };
+        let total = "43 findings (2 errors, 40 warnings, 1 info)";
+        assert!(format_lint_results(&report).contains(total));
+        report.findings.clear();
+        assert!(format_lint_results(&report).contains(total));
+    }
 
     /// #172: partial or skipped communities and the phase timings are in
     /// the analyze summary.
@@ -2475,14 +2514,14 @@ mod tests {
                 members: vec!["foo".to_string(), "bar".to_string(), "baz".to_string()],
                 size: 3,
                 files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                round: vec!["baz".to_string(), "foo".to_string()],
             }],
             total_count: 1,
         };
         let text = format_cycles(&output);
         assert!(text.contains("1 circular dependency"));
-        assert!(text.contains("foo"));
-        assert!(text.contains("bar"));
-        assert!(text.contains("baz"));
+        assert!(text.contains("  Round:   baz -> foo -> baz\n"));
+        assert!(text.contains("  Symbols: foo, bar, baz\n"));
         assert!(text.contains("src/a.rs"));
     }
 

@@ -1,23 +1,31 @@
+//! Which files use which others, and how tightly the parts of a project hang
+//! together.
+//!
+//! A file uses another when its code, inside its definitions or outside them,
+//! calls, uses or imports something that the other defines.
+
+use crate::navigation::lead_of;
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// File-level dependency entry.
+/// File-level dependency entry; every list is in the order of the paths.
 #[derive(Debug, Clone)]
 pub struct FileDependency {
     /// Repository-relative file path.
     pub file_path: String,
-    /// Files this file imports directly.
+    /// Files this file uses directly.
     pub direct_deps: Vec<String>,
-    /// Files this file depends on through other files.
+    /// Files this file uses directly or through other files.
     pub transitive_deps: Vec<String>,
-    /// Files that import this file.
+    /// Files that use this file directly.
     pub dependents: Vec<String>,
 }
 
 /// Module-level coupling metrics (Robert Martin's Ca/Ce/I).
 #[derive(Debug, Clone)]
 pub struct ModuleCoupling {
-    /// The module (directory) the metrics are for.
+    /// The module (file or directory) the metrics are for.
     pub module_path: String,
     /// Afferent coupling: number of other modules that depend on this one
     pub afferent: u32,
@@ -27,178 +35,118 @@ pub struct ModuleCoupling {
     pub instability: f64,
 }
 
-/// Compute file-level dependencies from IMPORTS relationships.
-///
-/// For a given file, returns direct imports, transitive closure, and reverse dependents.
+/// Which files use which others: every `(user, used)` once.
+pub(crate) fn file_uses<'a>(
+    symbols: &'a [CodeSymbol],
+    relationships: impl IntoIterator<Item = &'a Relationship>,
+) -> HashSet<(Cow<'a, str>, &'a str)> {
+    use RelationshipKind::{Calls, Imports, LeadsTo};
+    let file_of: HashMap<&str, &str> = symbols
+        .iter()
+        .map(|symbol| (symbol.uid.as_str(), symbol.file_path.as_str()))
+        .collect();
+    relationships
+        .into_iter()
+        .filter(|edge| matches!(edge.kind, Calls | LeadsTo | Imports))
+        .filter_map(|edge| {
+            let used = *file_of.get(edge.target_uid.as_str())?;
+            let user = match file_of.get(edge.source_uid.as_str()) {
+                Some(file) => Cow::Borrowed(*file),
+                // Code outside every definition: the edge names its file.
+                None => Cow::Owned(lead_of(edge)?.file?),
+            };
+            (user != used).then_some((user, used))
+        })
+        .collect()
+}
+
+/// The files that `file_path` uses, directly and through others up to
+/// `max_depth` steps away, and the files that use it.
 pub fn compute_file_dependencies(
     symbols: &[CodeSymbol],
     relationships: &[Relationship],
     file_path: &str,
     max_depth: Option<u32>,
 ) -> FileDependency {
-    // Build file-level import graph: file_a -> file_b if any symbol in file_a imports from file_b
-    let uid_to_file: HashMap<&str, &str> = symbols
-        .iter()
-        .map(|s| (s.uid.as_str(), s.file_path.as_str()))
-        .collect();
+    let uses = file_uses(symbols, relationships);
+    let mut used_by: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (user, used) in &uses {
+        used_by.entry(user).or_default().push(used);
+    }
 
-    let mut file_deps: HashMap<&str, HashSet<&str>> = HashMap::new(); // file -> files it imports
-    let mut file_dependents: HashMap<&str, HashSet<&str>> = HashMap::new(); // file -> files that import it
-
-    for rel in relationships {
-        if rel.kind == RelationshipKind::Imports {
-            let src_file = uid_to_file.get(rel.source_uid.as_str());
-            let tgt_file = uid_to_file.get(rel.target_uid.as_str());
-            if let (Some(&src), Some(&tgt)) = (src_file, tgt_file) {
-                if src != tgt {
-                    file_deps.entry(src).or_default().insert(tgt);
-                    file_dependents.entry(tgt).or_default().insert(src);
-                }
+    let mut transitive: HashSet<&str> = HashSet::new();
+    let mut queue = VecDeque::from([(file_path, 0)]);
+    while let Some((file, steps)) = queue.pop_front() {
+        if max_depth.is_some_and(|most| steps >= most) {
+            break;
+        }
+        for &used in used_by.get(file).into_iter().flatten() {
+            if used != file_path && transitive.insert(used) {
+                queue.push_back((used, steps + 1));
             }
         }
     }
 
-    // Direct deps
-    let direct_deps: Vec<String> = file_deps
-        .get(file_path)
-        .map(|s| s.iter().map(|p| p.to_string()).collect())
-        .unwrap_or_default();
-
-    // Transitive deps via BFS
-    let depth_limit = max_depth.unwrap_or(u32::MAX);
-    let mut transitive: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(&str, u32)> = VecDeque::new();
-    let mut visited: HashSet<&str> = HashSet::new();
-    visited.insert(file_path);
-
-    if let Some(deps) = file_deps.get(file_path) {
-        for dep in deps {
-            queue.push_back((dep, 1));
-        }
-    }
-
-    while let Some((path, dist)) = queue.pop_front() {
-        if visited.contains(path) || dist > depth_limit {
-            continue;
-        }
-        visited.insert(path);
-        transitive.insert(path.to_string());
-
-        if dist < depth_limit {
-            if let Some(deps) = file_deps.get(path) {
-                for dep in deps {
-                    if !visited.contains(dep) {
-                        queue.push_back((dep, dist + 1));
-                    }
-                }
-            }
-        }
-    }
-
-    // Dependents (reverse)
-    let dependents: Vec<String> = file_dependents
-        .get(file_path)
-        .map(|s| s.iter().map(|p| p.to_string()).collect())
-        .unwrap_or_default();
-
+    let users = uses.iter().filter(|(_, used)| *used == file_path);
+    let direct = used_by.get(file_path).into_iter().flatten();
     FileDependency {
         file_path: file_path.to_string(),
-        direct_deps,
-        transitive_deps: transitive.into_iter().collect(),
-        dependents,
+        direct_deps: in_order(direct.copied()),
+        transitive_deps: in_order(transitive),
+        dependents: in_order(users.map(|(user, _)| user.as_ref())),
     }
 }
 
-/// Compute module-level coupling metrics for all files.
-pub fn compute_module_coupling(
-    symbols: &[CodeSymbol],
-    relationships: &[Relationship],
+fn in_order<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut files: Vec<String> = files.into_iter().map(str::to_string).collect();
+    files.sort_unstable();
+    files
+}
+
+/// Coupling metrics of every file, or of every directory, that uses another
+/// or is used by one. The most unstable that others depend on come first; what
+/// nothing depends on breaks nothing, however unstable, and comes last.
+pub fn compute_module_coupling<'a>(
+    symbols: &'a [CodeSymbol],
+    relationships: impl IntoIterator<Item = &'a Relationship>,
     group_by_directory: bool,
 ) -> Vec<ModuleCoupling> {
-    let uid_to_file: HashMap<&str, &str> = symbols
-        .iter()
-        .map(|s| (s.uid.as_str(), s.file_path.as_str()))
-        .collect();
+    let uses = file_uses(symbols, relationships);
+    let files = uses.iter().map(|(user, used)| (user.as_ref(), *used));
+    let links: HashSet<(&str, &str)> = if group_by_directory {
+        files
+            .map(|(user, used)| (directory_of(user), directory_of(used)))
+            .filter(|(user, used)| user != used)
+            .collect()
+    } else {
+        files.collect()
+    };
 
-    // Build file-level import graph
-    let mut outgoing: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut incoming: HashMap<String, HashSet<String>> = HashMap::new();
-
-    for rel in relationships {
-        if rel.kind == RelationshipKind::Imports {
-            let src_file = uid_to_file.get(rel.source_uid.as_str());
-            let tgt_file = uid_to_file.get(rel.target_uid.as_str());
-            if let (Some(&src), Some(&tgt)) = (src_file, tgt_file) {
-                let src_mod = if group_by_directory {
-                    directory_of(src)
-                } else {
-                    src.to_string()
-                };
-                let tgt_mod = if group_by_directory {
-                    directory_of(tgt)
-                } else {
-                    tgt.to_string()
-                };
-                if src_mod != tgt_mod {
-                    outgoing
-                        .entry(src_mod.clone())
-                        .or_default()
-                        .insert(tgt_mod.clone());
-                    incoming.entry(tgt_mod).or_default().insert(src_mod);
-                }
-            }
-        }
+    let mut coupling: HashMap<&str, (u32, u32)> = HashMap::new();
+    for (user, used) in links {
+        coupling.entry(used).or_default().0 += 1;
+        coupling.entry(user).or_default().1 += 1;
     }
-
-    // Collect all module paths
-    let mut all_modules: HashSet<String> = HashSet::new();
-    for key in outgoing.keys() {
-        all_modules.insert(key.clone());
-    }
-    for key in incoming.keys() {
-        all_modules.insert(key.clone());
-    }
-
-    let mut result: Vec<ModuleCoupling> = all_modules
+    let mut modules: Vec<ModuleCoupling> = coupling
         .into_iter()
-        .map(|module_path| {
-            let afferent = incoming
-                .get(&module_path)
-                .map(|s| s.len() as u32)
-                .unwrap_or(0);
-            let efferent = outgoing
-                .get(&module_path)
-                .map(|s| s.len() as u32)
-                .unwrap_or(0);
-            let total = afferent + efferent;
-            let instability = if total > 0 {
-                efferent as f64 / total as f64
-            } else {
-                0.0
-            };
-            ModuleCoupling {
-                module_path,
-                afferent,
-                efferent,
-                instability,
-            }
+        .map(|(module, (afferent, efferent))| ModuleCoupling {
+            module_path: module.to_string(),
+            afferent,
+            efferent,
+            instability: f64::from(efferent) / f64::from(afferent + efferent),
         })
         .collect();
-
-    result.sort_by(|a, b| {
-        b.instability
-            .partial_cmp(&a.instability)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    modules.sort_unstable_by(|a, b| {
+        let used_first = (a.afferent == 0).cmp(&(b.afferent == 0));
+        used_first
+            .then_with(|| b.instability.total_cmp(&a.instability))
+            .then_with(|| a.module_path.cmp(&b.module_path))
     });
-    result
+    modules
 }
 
-fn directory_of(path: &str) -> String {
-    if let Some(pos) = path.rfind('/') {
-        path[..pos].to_string()
-    } else {
-        ".".to_string()
-    }
+fn directory_of(path: &str) -> &str {
+    path.rfind('/').map_or(".", |end| &path[..end])
 }
 
 #[cfg(test)]
@@ -231,6 +179,64 @@ mod tests {
             repo_id: "test".to_string(),
             metadata: String::new(),
         }
+    }
+
+    #[test]
+    fn calls_uses_and_imports_make_a_file_use_another() {
+        use RelationshipKind::{Calls, ContainedBy, Imports, LeadsTo, Mentions};
+        let symbols = [
+            make_symbol("a", "a", "src/a.rs"),
+            make_symbol("b", "b", "src/b.rs"),
+        ];
+        let used_by_a = |kind: RelationshipKind| {
+            let edge = Relationship {
+                kind,
+                ..make_import("a", "b")
+            };
+            compute_file_dependencies(&symbols, &[edge], "src/a.rs", None).direct_deps
+        };
+        for kind in [Calls, LeadsTo, Imports] {
+            assert_eq!(used_by_a(kind.clone()), ["src/b.rs"], "{kind}");
+        }
+        for kind in [ContainedBy, Mentions] {
+            assert!(used_by_a(kind.clone()).is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn code_outside_every_definition_uses_files_too() {
+        let symbols = [make_symbol("b", "b", "src/b.py")];
+        let edges = [Relationship {
+            kind: RelationshipKind::LeadsTo,
+            metadata: r#"{"how":"top-level","line":3,"file":"run.py"}"#.to_string(),
+            ..make_import("the uid of run.py", "b")
+        }];
+        let of = |file| compute_file_dependencies(&symbols, &edges, file, None);
+        assert_eq!(of("run.py").direct_deps, ["src/b.py"]);
+        assert_eq!(of("src/b.py").dependents, ["run.py"]);
+
+        let modules = compute_module_coupling(&symbols, &edges, false);
+        let links: Vec<(&str, u32, u32)> = modules
+            .iter()
+            .map(|m| (m.module_path.as_str(), m.afferent, m.efferent))
+            .collect();
+        assert_eq!(links, [("src/b.py", 1, 0), ("run.py", 0, 1)]);
+    }
+
+    #[test]
+    fn the_most_unstable_that_others_depend_on_come_first() {
+        let symbols = ["main", "a", "b", "base"].map(|name| make_symbol(name, name, name));
+        let edges = [
+            ("main", "a"),
+            ("main", "b"),
+            ("a", "b"),
+            ("a", "base"),
+            ("b", "base"),
+        ]
+        .map(|(user, used)| make_import(user, used));
+        let modules = compute_module_coupling(&symbols, &edges, false);
+        let names: Vec<&str> = modules.iter().map(|m| m.module_path.as_str()).collect();
+        assert_eq!(names, ["a", "b", "base", "main"]);
     }
 
     #[test]

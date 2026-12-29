@@ -259,7 +259,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Detect circular dependencies in the codebase using Tarjan's strongly connected components algorithm. Returns groups of symbols that form dependency cycles. Use to find architectural issues like mutual imports or call cycles.",
+    "description": "Detect circular dependencies: groups of symbols that all reach each other through calls, each with a short way round. Files that only import each other are not found: imports have no edges yet.",
     "inputSchema": {
       "properties": {
         "include_calls": {
@@ -267,7 +267,7 @@
           "type": "boolean"
         },
         "include_imports": {
-          "description": "Include IMPORTS edges in cycle detection (default: true)",
+          "description": "Include IMPORTS edges in cycle detection (default: true); the index has none yet",
           "type": "boolean"
         },
         "limit": {
@@ -1582,7 +1582,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Compute file-level dependencies: direct imports, transitive closure (all files reachable via import chains), and reverse dependents (files that import this file). Use before refactoring to understand the full impact of moving or deleting a file.",
+    "description": "Which files does this file use, and which use it? Lists the files whose functions and classes its code calls or uses, all files it reaches through them, and the files that use this one. Files that share only a type, a constant or a variable are not listed. Use before moving or deleting a file.",
     "inputSchema": {
       "properties": {
         "file_path": {
@@ -1880,7 +1880,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules.",
+    "description": "Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories, from the calls and uses between them. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules: the most unstable that others depend on come first.",
     "inputSchema": {
       "properties": {
         "group_by_directory": {
@@ -2455,7 +2455,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "What breaks if I change this? For a symbol or a file: everything that calls or imports it, direct and transitive, grouped by file, then the docs naming it. With neither: the uncommitted diff (git diff HEAD) or the diff you pass.",
+    "description": "What breaks if I change this? For a symbol or a file: everything that calls or uses it, direct and transitive, grouped by file, then the docs naming it. With neither: the uncommitted diff (git diff HEAD) or the diff you pass.",
     "inputSchema": {
       "properties": {
         "depth": {
@@ -2754,7 +2754,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring symbols are architecturally critical AND frequently changed — prime candidates for refactoring.",
+    "description": "Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring functions, methods and classes of the product code are architecturally critical AND in files that change often — prime candidates for refactoring.",
     "inputSchema": {
       "properties": {
         "offset": {

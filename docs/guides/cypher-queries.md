@@ -54,7 +54,7 @@ The kind of symbol is the `kind` property, filtered with `WHERE`:
 |-------------|---------|
 | `CALLS` | Function/method calls another |
 | `LEADS_TO` | A definition uses another without calling it: hands it over as a value, renders it as a component, is decorated with it, or calls it outside every function; a route leads to its handler, code that sends an event to the listeners ([#220](call-resolution-limitations.md#uses-without-a-call-220)). Metadata is JSON: `how` (`value`, `component`, `decorator`, `top-level`, `route`, `event`) and `line`. When the use is outside every definition, the source is the file (named in `file`); relationship patterns connect symbols only, so those edges match nothing in Cypher |
-| `IMPORTS` | A symbol imports another |
+| `IMPORTS` | Reserved: `myc analyze` creates no such edges yet |
 | `CONTAINED_BY` | A symbol is defined in a file (symbol → `File`). Relationship patterns connect symbols only, so this edge matches nothing in Cypher; filter on `s.file_path` instead |
 | `MEMBER_OF` | A method or field belongs to its class, struct or other container (member → container) |
 | `STEP_IN_PROCESS` | Symbol is a step of a traced process |
