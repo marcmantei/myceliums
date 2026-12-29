@@ -40,9 +40,11 @@ get GitHub's `macos-latest`. A test keeps the condition the same in all of them.
 
 A job runs under the maintainer's account, but in a [sandbox](sandbox.sb). It can
 write only to the runner's directory. It cannot read home directories, other
-volumes or the keychain, cannot signal or inspect other processes, and cannot
-connect to programs that listen on the Mac. `HOME` is empty for every job, so a
-test never sees the maintainer's own index or editor configuration.
+volumes or the keychain, and cannot signal or inspect other processes. On the Mac
+itself it can connect only to ports that were free when it began and that the
+system gives to a program that asks for any port, as the tests' own servers do.
+`HOME` is empty for every job, so a test never sees the maintainer's own index or
+editor configuration.
 
 This limits what a bad dependency can do in a build. It is not a virtual machine:
 code that breaks out of a macOS sandbox has the maintainer's account. That is why
@@ -62,8 +64,8 @@ stopped, it deletes the variable and new runs go to GitHub's runners again. If t
 Mac loses power or network, jobs wait until it is back, at most 24 hours. To send
 them to GitHub instead: `gh variable delete MACOS_RUNNER`, then restart the run.
 
-It needs up to 40 GB on the internal disk, Xcode's command line tools, `gh` (logged in as a repository admin) and
-Homebrew's `protobuf`. Rust comes from the workflow.
+It needs up to 40 GB on the internal disk, Xcode's command line tools, `gh` (logged
+in as a repository admin) and Homebrew's `protobuf`. Rust comes from the workflow.
 
-Tests: `python3 -m unittest discover -s .github/macos-runner`. On a Mac they also
-try out what the sandbox denies.
+Tests: `/usr/bin/python3 -m unittest discover -s .github/macos-runner`. On a Mac
+they also try out what the sandbox denies.

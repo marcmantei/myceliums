@@ -1,6 +1,6 @@
 """What may run on the Mac, and what a job can do there.
 
-    python3 -m unittest discover -s .github/macos-runner
+    /usr/bin/python3 -m unittest discover -s .github/macos-runner
 """
 import os
 import re
@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -108,6 +109,23 @@ class RegistrationTest(unittest.TestCase):
             self.forget(403)
 
 
+class ServingTest(unittest.TestCase):
+    def test_a_stop_is_one_even_if_clearing_up_fails(self):
+        def stopped_during_a_job(*_):
+            try:
+                sys.exit(0)
+            finally:
+                raise OSError("GitHub is away")
+
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.multiple(serve_jobs, forget_leftovers=mock.DEFAULT, next_waiting_run=mock.DEFAULT,
+                                    take_jobs=mock.DEFAULT, log=mock.DEFAULT,
+                                    run_job=stopped_during_a_job) as replaced:
+            with self.assertRaises(SystemExit):
+                serve_jobs.serve(Path(state))
+            self.assertEqual(replaced["take_jobs"].call_args_list, [mock.call(True), mock.call(False)])
+
+
 class ListeningPortsTest(unittest.TestCase):
     def test_reads_ports_of_both_address_families(self):
         output = """Active Internet connections (including servers)
@@ -117,7 +135,12 @@ tcp46      0      0  *.8080                 *.*                    LISTEN
 tcp6       0      0  ::1.9333               *.*                    LISTEN     
 tcp4       0      0  192.168.1.2.52341      140.82.121.6.443       ESTABLISHED
 """
-        self.assertEqual(serve_jobs.listening_ports(output), [8080, 9333])
+        self.assertEqual(serve_jobs.listening_ports(output), {8080, 9333})
+
+    def test_a_list_without_our_own_port_does_not_count(self):
+        empty = subprocess.CompletedProcess("netstat", 0, stdout="", stderr="")
+        with mock.patch.object(serve_jobs.subprocess, "run", return_value=empty), self.assertRaises(OSError):
+            serve_jobs.ports_in_use()
 
 
 @unittest.skipUnless(sys.platform == "darwin", "the sandbox is macOS's")
@@ -134,31 +157,50 @@ class SandboxTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        cls.service = HTTPServer(("127.0.0.1", 0), Service)
-        threading.Thread(target=cls.service.serve_forever, daemon=True).start()
+        def serve(ports: Iterable[int] = (0,)) -> HTTPServer:
+            for port in ports:
+                try:
+                    service = HTTPServer(("127.0.0.1", port), Service)
+                except OSError:  # in use
+                    continue
+                threading.Thread(target=service.serve_forever, daemon=True).start()
+                return service
+            raise OSError("no port is free")
+
+        cls.running_program = serve()
         # Where the runner has its directory, outside of everything that is denied by name.
         cls.directory = tempfile.TemporaryDirectory(dir="/Users/Shared")
         cls.state = Path(cls.directory.name).resolve()
         for name in ("home", "tmp"):
             (cls.state / name).mkdir()
         serve_jobs.write_sandbox_profile(cls.state / "job.sb")
+        # Started during the job: a server of its tests on any free port, and a
+        # program on a port of its own, as a browser or a database has it.
+        cls.jobs_server = serve()
+        cls.later_program = serve(range(20000, 20100))
 
     @classmethod
     def tearDownClass(cls):
-        cls.service.shutdown()
-        cls.service.server_close()
+        for service in (cls.running_program, cls.jobs_server, cls.later_program):
+            service.shutdown()
+            service.server_close()
         cls.directory.cleanup()
 
-    def can(self, command: str) -> bool:
+    def outcomes(self, commands: dict[str, str]) -> dict[str, bool]:
+        """Which of the commands succeed in a job. One job tries all of them."""
         job = subprocess.run(
             ["/usr/bin/sandbox-exec", "-f", self.state / "job.sb", "-D", f"STATE={self.state}",
-             "/bin/bash", "-c", command],
-            cwd=self.state / "tmp", env=serve_jobs.job_environment(self.state), capture_output=True, timeout=60,
-            start_new_session=True)
-        return job.returncode == 0
+             "/bin/bash", "-c", 'for command; do /bin/bash -c "$command" > /dev/null 2>&1; echo $?; done', "job",
+             *commands.values()],
+            cwd=self.state / "tmp", env=serve_jobs.job_environment(self.state), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=300, start_new_session=True)
+        codes = job.stdout.split()
+        self.assertEqual(len(codes), len(commands), job.stderr)
+        return {what: code == "0" for what, code in zip(commands, codes)}
 
     def test_a_job_can_build(self):
-        for what, command in {
+        port = self.jobs_server.server_port
+        outcomes = self.outcomes({
             "write in its directory": "touch x",
             "use temporary files": 'd=$(mktemp -d) && cp /bin/ls "$d/x" && cp "$d/x" y && rm -r "$d"',
             "commit": "git init -q g && cd g && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m x",
@@ -168,14 +210,17 @@ class SandboxTest(unittest.TestCase):
             "start its tools without a search for them":
                 "for tool in cc git python3; do $tool --version 2>&1 | grep xcrun && exit 1; done; true",
             "end a process it started": "sleep 30 & kill $!",
-        }.items():
-            self.assertTrue(self.can(command), what)
+            "connect to a server it started": f"curl -sf -m 5 http://127.0.0.1:{port}/",
+        })
+        self.assertEqual([what for what, possible in outcomes.items() if not possible], [])
 
     def test_a_job_cannot_reach_the_person_who_owns_the_mac(self):
         home = Path.home()
-        port = self.service.server_address[1]
-        self.assertEqual(subprocess.run(["curl", "-sf", f"http://127.0.0.1:{port}/"]).returncode, 0)
-        for what, command in {
+        get = {program: f"curl -sf -m 5 http://127.0.0.1:{program.server_port}/"
+               for program in (self.running_program, self.later_program)}
+        for command in get.values():
+            self.assertEqual(subprocess.run(command.split()).returncode, 0)
+        outcomes = self.outcomes({
             "list the home directory": f"ls '{home}'",
             "read a file in it": f"head -c 1 '{home}/.zshrc' || head -c 1 '{home}/.gitconfig'",
             "write into it": f"touch '{home}/.sandbox-test' && rm '{home}/.sandbox-test'",
@@ -188,9 +233,10 @@ class SandboxTest(unittest.TestCase):
             "control another application": "osascript -e 'tell application \"Finder\" to get name of startup disk'",
             "signal another process": f"kill -0 {os.getpid()}",
             "read the environment of another process": f"sysctl -n kern.procargs2.{os.getpid()}",
-            "connect to a program that is listening": f"curl -sf -m 5 http://127.0.0.1:{port}/",
-        }.items():
-            self.assertFalse(self.can(command), what)
+            "connect to a program that listens": get[self.running_program],
+            "connect to a program that starts during the job": get[self.later_program],
+        })
+        self.assertEqual([what for what, possible in outcomes.items() if possible], [])
 
 
 if __name__ == "__main__":

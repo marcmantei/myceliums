@@ -20,6 +20,7 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -41,6 +42,8 @@ CACHE_LIMIT_GB = 30
 KEPT_LOGS = 30
 
 SANDBOX_PROFILE = Path(__file__).resolve().parent / "sandbox.sb"
+# A program that listens on any free port gets one of these (net.inet.ip.portrange).
+ANY_FREE_PORT = range(49152, 65536)
 
 
 def log(message: str) -> None:
@@ -120,21 +123,38 @@ kill -KILL 0
     path.chmod(0o700)
 
 
-def listening_ports(netstat_output: str) -> list[int]:
+def listening_ports(netstat_output: str) -> set[int]:
     """The ports in the output of `netstat -an -p tcp` that programs listen on."""
     sockets = (line.split() for line in netstat_output.splitlines())
-    return sorted({int(fields[3].rsplit(".", 1)[1]) for fields in sockets if fields[-1:] == ["LISTEN"]})
+    return {int(fields[3].rsplit(".", 1)[1]) for fields in sockets if fields[-1:] == ["LISTEN"]}
+
+
+def ports_in_use() -> set[int]:
+    """The ports that programs on this Mac listen on now.
+
+    macOS shows some programs no connections, Homebrew's Python for one: netstat
+    then lists none and reports no error. So its answer counts only if a port of
+    our own is in it.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as own:
+        netstat = subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True, check=True)
+        ports = listening_ports(netstat.stdout)
+        if own.getsockname()[1] not in ports:
+            raise OSError(f"macOS does not show {sys.executable} which ports are in use; /usr/bin/python3 sees them")
+    return ports
 
 
 def write_sandbox_profile(path: Path) -> None:
-    """sandbox.sb, plus: no connection to the programs that listen on this Mac now.
+    """sandbox.sb, plus: on this Mac, a job can connect only to its own servers.
 
     A browser with an open debugging port is as good as its user's logins. The
-    tests' own servers are not affected; they start on ports that are free.
+    tests' servers listen on any free port, so only those stay open. A rule
+    names one port or all, hence the many rules: a sandbox takes some ten
+    seconds to start.
     """
-    netstat = subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True, check=True)
-    rules = [f'(deny network-outbound (remote tcp "localhost:{port}"))'
-             for port in listening_ports(netstat.stdout)]
+    free = sorted(set(ANY_FREE_PORT) - ports_in_use())
+    rules = ['(deny network-outbound (remote tcp "localhost:*"))',
+             *(f'(allow network-outbound (remote tcp "localhost:{port}"))' for port in free)]
     path.write_text("\n".join([SANDBOX_PROFILE.read_text(), *rules, ""]))
 
 
@@ -322,25 +342,32 @@ def take_jobs(switch_on: bool) -> None:
 
 
 def serve(state: Path) -> None:
-    lock = (state / "serving.lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    forget_leftovers()
-    take_jobs(True)
-    log(f"taking the macOS jobs of {REPOSITORY}, working in {state}")
+    with (state / "serving.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        forget_leftovers()
+        take_jobs(True)
+        log(f"taking the macOS jobs of {REPOSITORY}, working in {state}")
+        try:
+            while True:
+                serve_next(state)
+        finally:
+            take_jobs(False)
+            log("no longer taking jobs; GitHub's runners do")
+
+
+def serve_next(state: Path) -> None:
+    """Runs a waiting job, or waits for one until it is time to ask again."""
     try:
-        while True:
-            try:
-                run = next_waiting_run()
-                if run is not None and run_job(state, run):
-                    continue
-            except (subprocess.SubprocessError, OSError) as error:
-                # GitHub or the network is away for a moment. `gh` names the
-                # reason on stderr; its stdout may hold a registration.
-                log(f"trying again: {getattr(error, 'stderr', None) or type(error).__name__}")
-            time.sleep(ASK_SECONDS)
-    finally:
-        take_jobs(False)
-        log("no longer taking jobs; GitHub's runners do")
+        run = next_waiting_run()
+        if run is not None and run_job(state, run):
+            return
+    except (subprocess.SubprocessError, OSError) as error:
+        if isinstance(error.__context__, SystemExit):
+            raise error.__context__  # told to stop, and only the clearing up failed
+        # GitHub or the network is away for a moment. `gh` names the reason on
+        # stderr; its stdout may hold a registration.
+        log(f"trying again: {getattr(error, 'stderr', None) or error}")
+    time.sleep(ASK_SECONDS)
 
 
 def main() -> None:
