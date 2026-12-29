@@ -51,6 +51,12 @@ jobs:
           # Only main saves: PR caches are unusable elsewhere and crowd the 10 GB repo limit.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --workspace --locked
+      # What a release has to pass: a change that breaks it shows here, not
+      # when the tag is pushed.
+      - name: Check the program as a release does
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          python3 .github/release/check_package.py target/debug/myc "$version"
 
   test:
     name: Test
@@ -143,6 +149,13 @@ jobs:
           # Only main saves: PR caches are unusable elsewhere and crowd the 10 GB repo limit.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  release-rules:
+    name: Release rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 -m unittest discover -s .github/release
 
   format:
     name: Rustfmt

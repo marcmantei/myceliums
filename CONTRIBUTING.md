@@ -107,6 +107,10 @@ We deliberately keep this list small. If your model is served remotely, you don'
 - Follow existing patterns and conventions in the codebase.
 - Avoid adding unnecessary dependencies.
 
+## Releasing
+
+Maintainers: [docs/releasing.md](docs/releasing.md).
+
 ## Reporting bugs
 
 Please use [GitHub Issues](https://github.com/marcmantei/myceliums/issues) and include:
