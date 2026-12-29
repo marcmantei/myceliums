@@ -20,6 +20,9 @@ plist=$HOME/Library/LaunchAgents/$name.plist
 mkdir -p "$state" "$program"
 chmod 700 "$state"
 cp "$source/serve_jobs.py" "$source/sandbox.sb" "$program/"
+# ProcessType: without one, launchd's programs get what the others leave, on a
+# busy Mac a tenth of what the same work gets from a shell. "Interactive" gives
+# them the share of an app, and serve_jobs.py limits what a job does at once.
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -38,6 +41,7 @@ cat > "$plist" <<PLIST
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>60</integer>
   <key>ExitTimeOut</key><integer>60</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>$HOME/Library/Logs/myceliums-macos-runner.log</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/myceliums-macos-runner.log</string>
@@ -47,5 +51,7 @@ PLIST
 plutil -lint "$plist" >/dev/null
 
 launchctl bootout "gui/$UID/$name" 2>/dev/null || true
+# Until it has ended its job and cleared up, no new one can start.
+while launchctl print "gui/$UID/$name" >/dev/null 2>&1; do sleep 1; done
 launchctl bootstrap "gui/$UID" "$plist"
 echo "Installed. What it does: tail -f ~/Library/Logs/myceliums-macos-runner.log"

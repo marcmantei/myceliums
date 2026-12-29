@@ -66,6 +66,11 @@ them to GitHub instead: `gh variable delete MACOS_RUNNER`, then restart the run.
 
 It needs up to 40 GB on the internal disk, Xcode's command line tools, `gh` (logged
 in as a repository admin) and Homebrew's `protobuf`. Rust comes from the workflow.
+A job compiles six crates or runs six tests at once, so the Mac stays usable.
+
+Run `install.sh` itself, not `bash install.sh`: macOS shows the programs that
+Homebrew's bash starts no connections, and the sandbox needs to know which ports
+are in use.
 
 Tests: `/usr/bin/python3 -m unittest discover -s .github/macos-runner`. On a Mac
 they also try out what the sandbox denies.
