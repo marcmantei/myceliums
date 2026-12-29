@@ -50,12 +50,11 @@ entry together with `--toolsets all`: that loads all 63 tools up front.
 The core tools resolve names and walk the graph through
 `myceliums_core::navigation`, like `myc callers`, `myc callees` and
 `myc impact`, so the CLI and the MCP tools give the same answer for the same
-name. Beyond core's resolution (qualified name, short name, qualified suffix
-such as `Item.AsString`; functions and types before same-named variables),
-the MCP tools accept `file_path:qualified_name` handles, list those handles
-for an ambiguous name, and suggest similar names for an unknown one. Several
-definitions with the same handle (overloads in one file) are ambiguous too,
-as in the CLI; they are told apart as `file_path:qualified_name:line`.
+name: `file_path:qualified_name`, a qualified name, a short name or a qualified
+suffix such as `Item.AsString`, functions and types before same-named
+variables. For an ambiguous name both list the `file_path:qualified_name` of
+each definition, with `:line` for overloads in one file; for an unknown one
+they suggest similar names.
 
 ## Tool contract
 

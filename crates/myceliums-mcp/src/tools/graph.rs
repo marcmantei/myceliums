@@ -6,7 +6,7 @@
 
 use super::prelude::*;
 use crate::incomplete::Gaps;
-use myceliums_core::navigation::FileUse;
+use myceliums_core::navigation::{located_name, FileUse};
 
 /// Callers/callees listed inline by `explain_symbol` before pointing at
 /// `find_callers` / `find_callees` for the rest.
@@ -1148,7 +1148,7 @@ impl MyceliumsMcp {
         if let Some(c) = walked.dispatch_cut.first() {
             next.push(format!(
                 "explain_symbol(repo_id={repo_id:?}, symbol_name={:?}) lists its implementations",
-                crate::repo::located_name(c.base)
+                located_name(c.base)
             ));
         }
         // Symbols whose own edges the list shows: the start and every hit

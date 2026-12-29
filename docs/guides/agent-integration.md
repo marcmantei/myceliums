@@ -153,9 +153,9 @@ estimated tokens (default 2000, `myc explore` 3000; one token is estimated as fo
 names), and end
 with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files
 that changed since the last analysis, committed or not, are read before the
-answer ([An Index that Follows the Code](current-index.md)). An ambiguous name lists its candidate definitions
-with file:line and exits with code 2; an unknown name suggests similar ones
-and exits with code 1. They read the index that covers the working directory
+answer ([An Index that Follows the Code](current-index.md)). An ambiguous name lists its definitions, each by a
+name to run the command with again (`src/auth.py:login`), and exits with code
+2; an unknown name suggests similar ones and exits with code 1. They read the index that covers the working directory
 and never fall back to another repository.
 
 ## Agents in git worktrees

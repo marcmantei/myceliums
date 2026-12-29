@@ -9,6 +9,7 @@
 //! stays the walk's continuation.
 
 use myceliums_core::doc_mentions::{self, DocHit, DocMentionStats};
+use myceliums_core::navigation::located_name;
 use myceliums_storage::{CodeSymbol, Relationship, Store, SymbolKind};
 
 /// Docs listed before the call that lists them all.
@@ -81,7 +82,7 @@ pub(crate) fn render(
             let next = match subject {
                 Subject::Symbol(s) => format!(
                     "query_knowledge(repo_id={repo_id:?}, query={:?}) lists every mention",
-                    crate::repo::located_name(s),
+                    located_name(s),
                 ),
                 Subject::Several(_) => format!(
                     "query_knowledge(repo_id={repo_id:?}, query=\"<file>:<symbol>\") lists one symbol's"

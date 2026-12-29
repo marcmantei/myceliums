@@ -182,6 +182,39 @@ pub fn short_name(query: &str) -> String {
     wanted.rsplit('.').next().unwrap_or(&wanted).to_string()
 }
 
+/// The name of a definition that says which one is meant when others share
+/// its qualified name: `file_path:qualified_name` (`src/auth.py:User.login`).
+pub fn located_name(definition: &impl Definition) -> String {
+    format!("{}:{}", definition.file_path(), definition.qualified_name())
+}
+
+/// Whether `name` is the [`located_name`] of `definition`, alone or followed
+/// by `:<start line>`, which tells overloads in one file apart.
+pub fn is_located_name(definition: &impl Definition, name: &str) -> bool {
+    name.strip_prefix(definition.file_path())
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|rest| rest.strip_prefix(definition.qualified_name()))
+        .is_some_and(|rest| rest.is_empty() || rest == format!(":{}", definition.start_line()))
+}
+
+/// A name for each of `definitions` that [`resolve_definition`] takes for it
+/// alone: its [`located_name`], followed by the start line where several of
+/// them share that.
+pub fn distinct_names<T: Definition>(definitions: &[&T]) -> Vec<String> {
+    let located: Vec<String> = definitions.iter().map(|d| located_name(*d)).collect();
+    definitions
+        .iter()
+        .zip(&located)
+        .map(|(definition, name)| {
+            if located.iter().filter(|other| *other == name).count() == 1 {
+                name.clone()
+            } else {
+                format!("{name}:{}", definition.start_line())
+            }
+        })
+        .collect()
+}
+
 /// Navigable hits when there are any, otherwise all hits.
 fn prefer_navigable<T: Definition>(hits: Vec<&T>) -> Vec<&T> {
     if hits.iter().any(|h| is_navigable(h.kind())) {
@@ -196,16 +229,17 @@ fn prefer_navigable<T: Definition>(hits: Vec<&T>) -> Vec<&T> {
 /// Resolves a user- or agent-supplied name to code definitions.
 ///
 /// Tried in order, the first non-empty step wins:
-/// 1. exact qualified name (`auth::login`);
-/// 2. exact short name (`login`);
-/// 3. qualified suffix (`Item.AsString` matches `fzf.Item.AsString`, and
+/// 1. file and qualified name ([`is_located_name`]);
+/// 2. exact qualified name (`auth::login`);
+/// 3. exact short name (`login`);
+/// 4. qualified suffix (`Item.AsString` matches `fzf.Item.AsString`, and
 ///    `Item::as_string` matches `src/item.rs::Item::as_string`).
 ///
 /// Navigable definitions ([`is_navigable`]) win over variables and
-/// constants: steps 1 and 2 are first tried for navigable hits only, then
+/// constants: steps 2 and 3 are first tried for navigable hits only, then
 /// for any. More than one remaining hit is
-/// [`Resolution::Ambiguous`]: show the candidates with file:line rather than
-/// guess.
+/// [`Resolution::Ambiguous`]: show the candidates by their
+/// [`distinct_names`] rather than guess.
 pub fn resolve_definition<'a, T: Definition>(items: &'a [T], query: &str) -> Resolution<'a, T> {
     let query = query.trim();
     if query.is_empty() {
@@ -213,6 +247,10 @@ pub fn resolve_definition<'a, T: Definition>(items: &'a [T], query: &str) -> Res
     }
     let defs = || items.iter().filter(|s| is_code_definition(s.kind()));
 
+    let located: Vec<&T> = defs().filter(|s| is_located_name(*s, query)).collect();
+    if !located.is_empty() {
+        return to_match(prefer_navigable(located));
+    }
     let by_qualified: Vec<&T> = defs().filter(|s| s.qualified_name() == query).collect();
     let by_name: Vec<&T> = defs().filter(|s| s.name() == query).collect();
     // A navigable exact match wins over a variable whose qualified name
@@ -1800,6 +1838,54 @@ mod tests {
             .map(|x| format!("{}:{}", x.file_path, x.start_line))
             .collect();
         assert_eq!(locs, ["src/a.rs:5", "src/b.rs:7"]);
+    }
+
+    #[test]
+    fn a_name_with_its_file_means_one_of_several_namesakes() {
+        let method = SymbolKind::Method;
+        let s = vec![
+            sym("a", "parse", "parse", SymbolKind::Function, "src/a.ts", 5),
+            sym("b", "parse", "parse", SymbolKind::Function, "src/b.ts", 7),
+            sym("c1", "f", "C.f", method.clone(), "src/c.ts", 3),
+            sym("c2", "f", "C.f", method.clone(), "src/c.ts", 9),
+            sym("d", "f", "C.f", method, "src/d.ts", 2),
+        ];
+        let names = |query: &str| match resolve_symbol(&s, query) {
+            SymbolMatch::Ambiguous(candidates) => distinct_names(&candidates),
+            _ => panic!("{query} must be ambiguous"),
+        };
+        // Both qualified names are `parse`: only the file tells them apart.
+        assert_eq!(names("parse"), ["src/a.ts:parse", "src/b.ts:parse"]);
+        // Overloads in one file need the line as well.
+        assert_eq!(
+            names("C.f"),
+            ["src/c.ts:C.f:3", "src/c.ts:C.f:9", "src/d.ts:C.f"]
+        );
+        assert_eq!(names("src/c.ts:C.f"), ["src/c.ts:C.f:3", "src/c.ts:C.f:9"]);
+        // Every name of the lists means its definition alone.
+        for (name, uid) in [
+            ("src/a.ts:parse", "a"),
+            ("src/b.ts:parse", "b"),
+            ("src/c.ts:C.f:3", "c1"),
+            ("src/c.ts:C.f:9", "c2"),
+            ("src/d.ts:C.f", "d"),
+        ] {
+            assert!(
+                matches!(resolve_symbol(&s, name), SymbolMatch::Unique(x) if x.uid == uid),
+                "{name}"
+            );
+        }
+        for name in [
+            "src/a.ts:pars",
+            "src/a.ts:parse:6",
+            "a.ts:parse",
+            "src/a.ts:",
+        ] {
+            assert!(
+                matches!(resolve_symbol(&s, name), SymbolMatch::NotFound),
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -300,11 +300,11 @@ myc impact src/query.rs --json
 
 ### `myc callers` / `myc callees`
 
-Compact, one-shot answers for agents and hooks: the callers (or callees) of a symbol with file:line, ending with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files that changed since the analysis are [read first](../guides/current-index.md). What runs the symbol without calling it is listed too, with how and where (`(value, line 8)`, `(component, line 12)`); code outside every function, like a test block, is listed as its file ([uses without a call](../guides/call-resolution-limitations.md#uses-without-a-call-220)). An ambiguous name lists its candidate definitions with file:line (exit code 2); an unknown name suggests similar ones (exit code 1). Without `--repo`, the index covering the working directory is used, never another repository.
+Compact, one-shot answers for agents and hooks: the callers (or callees) of a symbol with file:line, ending with the state of the index (`index: commit abc1234 = HEAD, up to date`). Files that changed since the analysis are [read first](../guides/current-index.md). What runs the symbol without calling it is listed too, with how and where (`(value, line 8)`, `(component, line 12)`); code outside every function, like a test block, is listed as its file ([uses without a call](../guides/call-resolution-limitations.md#uses-without-a-call-220)). An ambiguous name lists its definitions, each by a name that means it alone (exit code 2); an unknown name suggests similar ones (exit code 1). Without `--repo`, the index covering the working directory is used, never another repository.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `<symbol>` | positional, required | | Name, qualified name or qualified suffix (`Item.AsString`, `auth::login`), or a route (`"GET /users/:id"`) |
+| `<symbol>` | positional, required | | Name, qualified name or qualified suffix (`Item.AsString`, `auth::login`), a definition in one file (`src/auth.py:login`, with `:line` for one of several overloads), or a route (`"GET /users/:id"`) |
 | `-d, --depth` | integer | `1` | Follow calls transitively up to this many hops; each line then shows its depth and the symbol it was reached through |
 | `-r, --repo` | string, optional | index covering the cwd | Repository ID or path |
 | `--json` | bool | `false` | Output as JSON (`symbol`, `total`, `omitted`, `results`, `freshness`) |
@@ -313,6 +313,7 @@ Compact, one-shot answers for agents and hooks: the callers (or callees) of a sy
 ```bash
 myc callers parse_query
 myc callers Item.AsString --depth 3
+myc callers src/auth.py:User.login
 myc callees handle_request --json
 ```
 
@@ -364,8 +365,8 @@ Find the shortest path between two symbols in the knowledge graph using BFS acro
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `<from>` | positional, required | | Start symbol name or qualified name |
-| `<to>` | positional, required | | End symbol name or qualified name |
+| `<from>` | positional, required | | Start symbol, named as for [`myc callers`](#myc-callers--myc-callees) |
+| `<to>` | positional, required | | End symbol, named the same way |
 | `-r, --repo` | string, optional | most recent | Repository ID or path |
 | `-m, --max-depth` | integer | `10` | Maximum BFS depth |
 

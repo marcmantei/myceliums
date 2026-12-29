@@ -3,6 +3,7 @@
 use crate::errors::{repo_id_error, service_error, ToolError};
 use crate::refresh::{refresh, state_of, Refreshed, Target, LONGEST_REFRESH};
 use crate::MyceliumsMcp;
+use myceliums_core::navigation::{is_located_name, located_name};
 use myceliums_core::{
     Freshness, GlobalConfig, GraphCacheLimits, GraphService, GraphTable, NewWorktree, RefreshNeed,
     RepoGraph,
@@ -75,20 +76,6 @@ pub(crate) fn registered_db_path(repo_id: &str) -> Result<PathBuf, ToolError> {
 /// How many candidates an "ambiguous symbol" error lists.
 const AMBIGUOUS_SHOWN: usize = 8;
 
-/// `file_path:qualified_name`: the handle that tells same-named symbols apart
-/// (top-level definitions have `qualified_name == name`, so two files that
-/// each define `parse` share both).
-pub(crate) fn located_name(symbol: &CodeSymbol) -> String {
-    format!("{}:{}", symbol.file_path, symbol.qualified_name)
-}
-
-/// Whether `name` is `symbol`'s [`located_name`].
-fn is_located_name(symbol: &CodeSymbol, name: &str) -> bool {
-    name.strip_prefix(symbol.file_path.as_str())
-        .and_then(|rest| rest.strip_prefix(':'))
-        .is_some_and(|rest| rest == symbol.qualified_name)
-}
-
 /// Finds exactly one symbol by `file_path:qualified_name`, qualified name,
 /// or short name, in that order.
 ///
@@ -99,7 +86,7 @@ pub(crate) fn resolve_symbol<'a>(
     symbols: &'a [CodeSymbol],
     name: &str,
 ) -> Result<&'a CodeSymbol, ToolError> {
-    if let Some(symbol) = symbols.iter().find(|s| is_located_name(s, name)) {
+    if let Some(symbol) = symbols.iter().find(|s| is_located_name(*s, name)) {
         return Ok(symbol);
     }
     let by_qualified: Vec<&CodeSymbol> = symbols
@@ -114,7 +101,7 @@ pub(crate) fn resolve_symbol<'a>(
     let Some(first) = matches.first() else {
         return Err(ToolError::symbol_not_found(name));
     };
-    let mut handles: Vec<String> = matches.iter().map(|s| located_name(s)).collect();
+    let mut handles: Vec<String> = matches.iter().map(|s| located_name(*s)).collect();
     handles.sort();
     handles.dedup();
     // Several symbols with one handle (e.g. overloads in one file) cannot be
