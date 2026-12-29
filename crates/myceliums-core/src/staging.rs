@@ -295,19 +295,21 @@ impl StagedIndex {
             chrono::Utc::now().timestamp_millis(),
             NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
         );
-        let staging = root.join(format!("{BUILD_PREFIX}{suffix}"));
-        std::fs::create_dir(&staging)
-            .with_context(|| format!("cannot create {}", staging.display()))?;
+        // Active before its directory exists: another rebuild of this process
+        // that begins now would take the directory for a leftover.
         ACTIVE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(suffix.clone());
-        Ok(Self {
-            staging,
+        let staged = Self {
+            staging: root.join(format!("{BUILD_PREFIX}{suffix}")),
             live: live.to_path_buf(),
             suffix,
             committed: false,
-        })
+        };
+        std::fs::create_dir(&staged.staging)
+            .with_context(|| format!("cannot create {}", staged.staging.display()))?;
+        Ok(staged)
     }
 
     /// Where to build the new index.
@@ -813,6 +815,26 @@ mod tests {
 
         assert_eq!(read(&live.join("symbols.lance")), "old");
         assert!(entries(&root.join(STAGING_DIR)).is_empty());
+    }
+
+    /// Every rebuild first sweeps the leftovers of others: one that has just
+    /// begun is none.
+    #[test]
+    fn rebuilds_that_begin_together_leave_each_other_alone() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("data");
+        std::thread::scope(|scope| {
+            for repo in 0..8 {
+                let live = root.join(format!("repo-{repo}"));
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        let staged = StagedIndex::create(&live).unwrap();
+                        std::thread::yield_now();
+                        assert!(present(staged.path()), "its directory was deleted");
+                    }
+                });
+            }
+        });
     }
 
     #[test]
