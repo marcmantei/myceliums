@@ -313,6 +313,7 @@ impl<'a> DslEngine<'a> {
                             local_name: local,
                             source_module: name,
                             original_name: None,
+                            ..Default::default()
                         });
                     } else if child.kind() == "aliased_import" {
                         let name_node = child.child_by_field_name("name");
@@ -332,6 +333,7 @@ impl<'a> DslEngine<'a> {
                                 local_name: local,
                                 source_module: original,
                                 original_name: None,
+                                ..Default::default()
                             });
                         }
                     }
@@ -352,6 +354,7 @@ impl<'a> DslEngine<'a> {
                                 local_name: name.clone(),
                                 source_module: module.clone(),
                                 original_name: Some(name),
+                                ..Default::default()
                             });
                         }
                         "aliased_import" => {
@@ -366,6 +369,7 @@ impl<'a> DslEngine<'a> {
                                     local_name: local,
                                     source_module: module.clone(),
                                     original_name: Some(original),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -408,6 +412,7 @@ impl<'a> DslEngine<'a> {
                                 .unwrap_or("")
                                 .to_string()
                         }),
+                        ..Default::default()
                     });
                 }
             }

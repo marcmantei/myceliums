@@ -189,7 +189,7 @@ pub(crate) mod leiden;
 pub(crate) mod resolver;
 pub(crate) mod search_threads;
 pub use resolver::{
-    is_ambiguous_call, language_family, CallResolution, CallResolutionStats, JsProject,
+    is_ambiguous_call, language_family, CallResolution, CallResolutionStats, JsProject, RustCrates,
     UnlinkedCall, UnlinkedReason, MAX_AMBIGUOUS_TARGETS,
 };
 #[allow(dead_code)]

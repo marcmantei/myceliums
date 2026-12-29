@@ -1116,6 +1116,9 @@ mod tests {
                         ExpressionStep::Ident(s) | ExpressionStep::Field(s) => {
                             path.push(s.as_str())
                         }
+                        ExpressionStep::Path(names) => {
+                            path.extend(names.iter().map(String::as_str))
+                        }
                         ExpressionStep::This => path.push("this"),
                         ExpressionStep::Call => {}
                         other => panic!("{other:?}"),

@@ -80,9 +80,15 @@ impl CallResolver {
     pub(super) fn assign_members(&mut self) {
         let mut members = ClassMembers::default();
         for (id, def) in self.defs.iter().enumerate() {
-            let class = def
-                .class_name()
-                .and_then(|name| self.find_class_of(def, name));
+            let class = match def.family.as_str() {
+                "rs" => {
+                    let container = def.container.as_deref();
+                    container.and_then(|name| self.rust_class_at(&def.file, def.start, name))
+                }
+                _ => def
+                    .class_name()
+                    .and_then(|name| self.find_class_of(def, name)),
+            };
             members.class_of.extend(class.map(|class| (id, class)));
         }
         // By their names, which the `@overload` signatures do not have.
@@ -98,15 +104,18 @@ impl CallResolver {
                 if !def.is_callable() {
                     continue;
                 }
+                let is_rust = def.family == "rs";
                 let of_class = match (class, def.class_name()) {
                     (Some(class), _) => {
                         let class_def = &self.defs[class];
-                        if class_def.file != def.file && class_def.dir() != def.dir() {
+                        let is_near = class_def.file == def.file || class_def.dir() == def.dir();
+                        // Any module can have an `impl` block of a Rust type.
+                        if !is_near && !is_rust {
                             continue;
                         }
                         members.of_class.entry(class).or_default()
                     }
-                    (None, Some(class)) => {
+                    (None, Some(class)) if !is_rust => {
                         let class = ClassName {
                             family: def.family.clone(),
                             name: class.to_string(),
@@ -117,7 +126,7 @@ impl CallResolver {
                         }
                         members.of_several.entry(class).or_default()
                     }
-                    (None, None) => continue,
+                    (None, _) => continue,
                 };
                 of_class.entry(name.clone()).or_default().push(id);
             }
@@ -126,8 +135,8 @@ impl CallResolver {
     }
 
     /// The class `def` belongs to: the class-like definition named like its
-    /// container, in its file, its directory, or (Rust `impl` blocks) anywhere
-    /// in its language family when only one has that name.
+    /// container, in its file, its directory, or anywhere in its language
+    /// family when only one has that name.
     fn find_class_of(&self, def: &Def, name: &str) -> Option<DefId> {
         // Several classes of that name in the file (nested): the innermost
         // one around the member.

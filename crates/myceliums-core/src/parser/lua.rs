@@ -244,6 +244,7 @@ impl SourceParser {
                                 local_name,
                                 source_module: module,
                                 original_name: Some("require".to_string()),
+                                ..Default::default()
                             });
                         }
                     } else {
@@ -262,6 +263,7 @@ impl SourceParser {
                                         local_name,
                                         source_module: module,
                                         original_name: Some("require".to_string()),
+                                        ..Default::default()
                                     });
                                 }
                                 break;

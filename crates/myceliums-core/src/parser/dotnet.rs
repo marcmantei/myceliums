@@ -303,6 +303,7 @@ impl SourceParser {
                     local_name,
                     source_module: module,
                     original_name: alias,
+                    ..Default::default()
                 });
             }
         }
@@ -516,6 +517,7 @@ impl SourceParser {
                             local_name: module.clone(),
                             source_module: module,
                             original_name: None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -534,6 +536,7 @@ impl SourceParser {
                             local_name,
                             source_module: module,
                             original_name: Some(parts[1].to_string()),
+                            ..Default::default()
                         });
                     }
                 }
@@ -553,6 +556,7 @@ impl SourceParser {
                                     local_name: module.clone(),
                                     source_module: module,
                                     original_name: None,
+                                    ..Default::default()
                                 });
                             }
                         }

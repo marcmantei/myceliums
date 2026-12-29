@@ -393,6 +393,10 @@ pub enum ExpressionStep {
     Ident(String),
     /// Member/field access (e.g. `.bar`).
     Field(String),
+    /// What stands before the last `::` of a Rust path, by its segments:
+    /// `[crate, store]` in `crate::store::open`. It names a module, a crate or
+    /// a type, never a variable.
+    Path(Vec<String>),
     /// Function call `()`.
     Call,
     /// Array index `[]`.
@@ -426,6 +430,8 @@ pub enum CallForm {
     New,
     /// `super(...)`: the base class's constructor.
     SuperConstructor,
+    /// `f!(...)`: a Rust macro, which has a namespace of its own.
+    Macro,
 }
 
 /// A full expression chain with source location.
@@ -506,6 +512,9 @@ pub enum BindingValue {
     /// module the alias binds nothing, so it does not shadow an import or
     /// declaration of the same name there (#118).
     Export(String),
+    /// Rust: not a variable but a type parameter, with its traits as written
+    /// (`Store + Send` for `S: Store + Send`); empty without any.
+    TypeParameter(String),
 }
 
 /// What the call resolver needs to know about a definition beyond its
@@ -536,7 +545,7 @@ const OUTSIDE: Option<&str> = Some("");
 pub const FILE_SCOPE: (u32, u32) = (0, u32::MAX);
 
 /// An import statement linking a local name to a source module.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImportInfo {
     /// Local name used in the importing file.
     pub local_name: String,
@@ -544,6 +553,23 @@ pub struct ImportInfo {
     pub source_module: String,
     /// Original exported name if the import is aliased.
     pub original_name: Option<String>,
+    /// Lines the name is visible in: for a Rust `use`, the inline module or
+    /// the function it is in; else [`FILE_SCOPE`].
+    pub scope: (u32, u32),
+    /// Rust: other modules can import the name from here (`pub use`).
+    pub is_public: bool,
+}
+
+impl Default for ImportInfo {
+    fn default() -> Self {
+        Self {
+            local_name: String::new(),
+            source_module: String::new(),
+            original_name: None,
+            scope: FILE_SCOPE,
+            is_public: false,
+        }
+    }
 }
 
 /// The prefix tag on a rationale comment (e.g. NOTE, HACK, TODO).
@@ -850,8 +876,9 @@ impl SourceParser {
             SourceLanguage::Rust => {
                 self.extract_rust_symbols(root, source_bytes, &mut symbols, None);
                 self.extract_rust_calls(root, source_bytes, &mut calls, OUTSIDE);
-                self.extract_rust_imports(root, source_bytes, &mut imports);
-                self.extract_rust_bindings(root, source_bytes, &mut bindings, None);
+                let file = rust::RustScope::Module(FILE_SCOPE);
+                self.extract_rust_imports(root, source_bytes, &mut imports, file);
+                self.extract_rust_bindings(root, source_bytes, &mut bindings, file);
                 self.extract_rust_trait_impls(root, source_bytes, &mut declared);
             }
             SourceLanguage::Java => {

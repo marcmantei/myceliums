@@ -458,6 +458,7 @@ impl SourceParser {
                             local_name: local,
                             source_module: name,
                             original_name: None,
+                            ..Default::default()
                         });
                     } else if child.kind() == "aliased_import" {
                         let name_node = child.child_by_field_name("name");
@@ -477,6 +478,7 @@ impl SourceParser {
                                 local_name: local,
                                 source_module: original,
                                 original_name: None,
+                                ..Default::default()
                             });
                         }
                     }
@@ -498,6 +500,7 @@ impl SourceParser {
                                 local_name: name.clone(),
                                 source_module: module.clone(),
                                 original_name: Some(name),
+                                ..Default::default()
                             });
                         }
                         "aliased_import" => {
@@ -512,6 +515,7 @@ impl SourceParser {
                                     local_name: local,
                                     source_module: module.clone(),
                                     original_name: Some(original),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -520,6 +524,7 @@ impl SourceParser {
                             local_name: "*".to_string(),
                             source_module: module.clone(),
                             original_name: None,
+                            ..Default::default()
                         }),
                         _ => {}
                     }

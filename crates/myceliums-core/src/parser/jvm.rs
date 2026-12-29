@@ -695,6 +695,7 @@ impl SourceParser {
                                 local_name: "*".to_string(),
                                 source_module: format!("{}.*", module_path),
                                 original_name: None,
+                                ..Default::default()
                             });
                         } else {
                             // Regular import: `import com.example.MyClass;`
@@ -711,6 +712,7 @@ impl SourceParser {
                                 } else {
                                     None
                                 },
+                                ..Default::default()
                             });
                         }
                         break;
@@ -728,6 +730,7 @@ impl SourceParser {
                             local_name: package_name.clone(),
                             source_module: package_name,
                             original_name: Some("package".to_string()),
+                            ..Default::default()
                         });
                         break;
                     }
@@ -1040,6 +1043,7 @@ impl SourceParser {
                             local_name: "*".to_string(),
                             source_module: import_path,
                             original_name: None,
+                            ..Default::default()
                         });
                     } else {
                         let local_name = if let Some(ref a) = alias {
@@ -1055,6 +1059,7 @@ impl SourceParser {
                             local_name,
                             source_module: import_path,
                             original_name: alias,
+                            ..Default::default()
                         });
                     }
                 }
@@ -1068,6 +1073,7 @@ impl SourceParser {
                         local_name: package_name.clone(),
                         source_module: package_name,
                         original_name: Some("package".to_string()),
+                        ..Default::default()
                     });
                 }
                 return;
@@ -1286,6 +1292,7 @@ impl SourceParser {
                                     local_name: local,
                                     source_module: format!("{}.{}", prefix, original),
                                     original_name: Some(original),
+                                    ..Default::default()
                                 });
                             }
                         } else {
@@ -1294,6 +1301,7 @@ impl SourceParser {
                                 local_name: item.to_string(),
                                 source_module: full_path,
                                 original_name: None,
+                                ..Default::default()
                             });
                         }
                     }
@@ -1305,6 +1313,7 @@ impl SourceParser {
                     local_name,
                     source_module: path.to_string(),
                     original_name: None,
+                    ..Default::default()
                 });
             }
             return;

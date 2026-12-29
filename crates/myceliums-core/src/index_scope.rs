@@ -131,11 +131,12 @@ impl IndexScope {
         self
     }
 
-    /// Whether `rel` is a file the resolver reads to resolve bare JS/TS
-    /// imports (#169) — `package.json`, `pnpm-workspace.yaml`, `lerna.json`,
-    /// `tsconfig*.json`, `jsconfig*.json`, or a recorded `extends` base —
-    /// outside the directories the walk skips. A change to one can change
-    /// every edge through an import, so it calls for a full analysis.
+    /// Whether `rel` is a file the resolver reads to find out what an import
+    /// means — `package.json`, `pnpm-workspace.yaml`, `lerna.json`,
+    /// `tsconfig*.json`, `jsconfig*.json` or a recorded `extends` base (#169),
+    /// `Cargo.toml` (#262) — outside the directories the walk skips. A change
+    /// to one can change every edge through an import, so it calls for a full
+    /// analysis.
     pub fn is_resolution_config(&self, rel: &Path) -> bool {
         let walked = rel.components().all(|component| match component {
             Component::Normal(name) => !Self::skips_name(&name.to_string_lossy()),
@@ -466,9 +467,9 @@ mod tests {
         }
     }
 
-    /// The files that decide what a bare JS/TS import binds count (#169):
-    /// by name, and the `extends` bases an index recorded — but not inside
-    /// the directories the walk skips.
+    /// The files that decide what a bare JS/TS import (#169) or the name of a
+    /// Rust crate (#262) binds count: by name, and the `extends` bases an index
+    /// recorded — but not inside the directories the walk skips.
     #[test]
     fn resolution_configs_affect_the_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -482,6 +483,8 @@ mod tests {
             "apps/web/tsconfig.app.json",
             "tsconfig.base.json",
             "jsconfig.json",
+            "Cargo.toml",
+            "crates/core/Cargo.toml",
         ] {
             assert!(scope.affects_index(dir.path(), Path::new(path)), "{path}");
         }
@@ -489,6 +492,8 @@ mod tests {
             "node_modules/x/package.json",
             ".changeset/package.json",
             "dist/package.json",
+            "target/package/core/Cargo.toml",
+            "Cargo.lock",
             "packages/tsconfig/base.json",
             "data.json",
         ] {

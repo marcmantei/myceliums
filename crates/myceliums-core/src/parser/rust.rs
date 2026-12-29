@@ -3,9 +3,10 @@
 use super::common::name_position;
 use super::{
     classify, siblings_before, BindingValue, CallForm, CallReference, DeclaredTypes,
-    ExpressionStep, ImportInfo, ParsedSymbol, SourceParser, TypeBinding, FILE_SCOPE,
+    ExpressionStep, ImportInfo, ParsedSymbol, SourceParser, TypeBinding,
 };
 use myceliums_storage::{SymbolKind, SymbolMetadata, Visibility};
+use std::collections::HashSet;
 use tree_sitter::Node;
 
 /// Item kinds an attribute such as `#[cfg(test)]` can be written on.
@@ -154,7 +155,7 @@ impl SourceParser {
                         signature: self.extract_rust_signature(node, source),
                         content: self.node_text(node, source).to_string(),
                         parent_name: parent.map(|s| s.to_string()),
-                        metadata: None,
+                        metadata: self.extract_rust_metadata(node, source),
                     });
                 }
             }
@@ -168,7 +169,7 @@ impl SourceParser {
                         signature: self.extract_rust_signature(node, source),
                         content: self.node_text(node, source).to_string(),
                         parent_name: parent.map(|s| s.to_string()),
-                        metadata: None,
+                        metadata: self.extract_rust_metadata(node, source),
                     });
                 }
             }
@@ -182,7 +183,7 @@ impl SourceParser {
                         signature: self.extract_rust_signature(node, source),
                         content: self.node_text(node, source).to_string(),
                         parent_name: parent.map(|s| s.to_string()),
-                        metadata: None,
+                        metadata: self.extract_rust_metadata(node, source),
                     });
                 }
             }
@@ -196,7 +197,7 @@ impl SourceParser {
                         signature: self.extract_rust_signature(node, source),
                         content: self.node_text(node, source).to_string(),
                         parent_name: parent.map(|s| s.to_string()),
-                        metadata: None,
+                        metadata: self.extract_rust_metadata(node, source),
                     });
                 }
             }
@@ -210,7 +211,7 @@ impl SourceParser {
                         signature: self.extract_rust_signature(node, source),
                         content: self.node_text(node, source).to_string(),
                         parent_name: parent.map(|s| s.to_string()),
-                        metadata: None,
+                        metadata: self.extract_rust_metadata(node, source),
                     });
                 }
             }
@@ -237,15 +238,9 @@ impl SourceParser {
             let ty = self.extract_rust_impl_type_name(node, source);
             let trait_node = node.child_by_field_name("trait");
             if let (Some(ty), Some(trait_node)) = (ty, trait_node) {
-                let ty = ty
-                    .trim_start_matches('&')
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&ty)
-                    .trim();
                 let base = self.node_text(trait_node, source);
                 out.push(DeclaredTypes {
-                    name: ty.to_string(),
+                    name: ty,
                     line: node.start_position().row as u32 + 1,
                     return_type: None,
                     bases: vec![base.split('<').next().unwrap_or(base).trim().to_string()],
@@ -369,27 +364,36 @@ impl SourceParser {
                 }
             }
             "macro_invocation" => {
-                // e.g., `println!("hello")`, `vec![1, 2, 3]`
+                // e.g., `println!("hello")`, `store::check!(1, 2)`
                 if let (Some(macro_node), Some(caller)) = (node.child_by_field_name("macro"), scope)
                 {
                     let macro_name = match macro_node.child_by_field_name("name") {
                         Some(name) => self.node_text(name, source),
                         None => self.node_text(macro_node, source),
                     };
+                    let mut chain = self.rust_path_steps(macro_node, source);
+                    chain.push(ExpressionStep::Call);
                     calls.push(CallReference {
                         name_at: name_position(macro_node, macro_name, source),
                         caller_name: caller.to_string(),
                         callee_name: macro_name.to_string(),
                         line: node.start_position().row as u32 + 1,
-                        chain: None,
+                        chain: (chain.len() > 2).then_some(chain),
                         file: None,
-                        form: CallForm::Bare,
+                        form: CallForm::Macro,
                         arg_count: None,
                     });
                     // The arguments of a macro are an unparsed token tree:
                     // `println!("{}", run(&argv))` still calls `run`.
                     if let Some(tree) = self.find_child_by_kind(node, "token_tree") {
+                        let first = calls.len();
                         self.extract_rust_token_tree_calls(tree, source, calls, caller);
+                        // `delegate!(self.poll(cx))` in `poll` calls the `poll` of
+                        // whatever the macro puts for `self`.
+                        if !EXPRESSION_MACROS.contains(&macro_name) {
+                            let of_macro = calls.split_off(first).into_iter();
+                            calls.extend(of_macro.filter(|call| !is_call_of_itself(call, caller)));
+                        }
                     }
                 }
             }
@@ -403,25 +407,32 @@ impl SourceParser {
     }
 
     /// Parameters, `let` bindings and struct fields with their declared
-    /// types or initialisers (#139).
+    /// types or initialisers (#139). `scope`: the lines of the function or the
+    /// inline module `node` is in.
     pub(super) fn extract_rust_bindings(
         &self,
         node: Node,
         source: &[u8],
         out: &mut Vec<TypeBinding>,
-        function: Option<(u32, u32)>,
+        scope: RustScope,
     ) {
-        let lines = |n: Node| {
-            (
-                n.start_position().row as u32 + 1,
-                n.end_position().row as u32 + 1,
-            )
+        let scope = match node.kind() {
+            "block" | "while_expression" | "for_expression" | "match_arm" => {
+                RustScope::Function(lines(node))
+            }
+            // What `if let` binds ends before the `else`.
+            "if_expression" => {
+                let then = node.child_by_field_name("consequence").unwrap_or(node);
+                RustScope::Function((lines(node).0, lines(then).1))
+            }
+            _ => scope,
         };
-        let local_scope = |n: Node| match function {
-            Some((_, end)) => (lines(n).0, end),
-            None => FILE_SCOPE,
+        let local_scope = |n: Node| match scope {
+            RustScope::Function((_, end)) => (lines(n).0, end),
+            RustScope::Module(lines) => lines,
         };
         let text = |n: Node| self.node_text(n, source).to_string();
+        let type_parameters = self.extract_rust_type_parameters(node, source, out);
         match node.kind() {
             // `static REGISTRY: Registry = ...;`, `const LIMIT: usize = 3;`
             "static_item" | "const_item" => {
@@ -450,9 +461,39 @@ impl SourceParser {
                             out.push(TypeBinding {
                                 name: text(field_name),
                                 owner: Some(name.clone()),
-                                scope: FILE_SCOPE,
+                                scope: lines(node),
                                 value: BindingValue::Type(text(ty)),
                             });
+                        }
+                    }
+                }
+                return;
+            }
+            // `Shape::Circle(1)` and `Shape::Empty` are a `Shape`.
+            "enum_item" => {
+                let name = node.child_by_field_name("name").map(text);
+                let body = node.child_by_field_name("body");
+                if let (Some(name), Some(body)) = (name, body) {
+                    let cursor = &mut body.walk();
+                    let variants = body.named_children(cursor);
+                    let variants = variants.filter_map(|child| child.child_by_field_name("name"));
+                    out.extend(variants.map(|variant| TypeBinding {
+                        name: text(variant),
+                        owner: Some(name.clone()),
+                        scope: lines(node),
+                        value: BindingValue::Type(name.clone()),
+                    }));
+                }
+                return;
+            }
+            // A `const LIMIT` in it is `Self::LIMIT`, not a name of the module.
+            "impl_item" | "trait_item" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let cursor = &mut body.walk();
+                    for child in body.named_children(cursor) {
+                        if child.kind() != "const_item" {
+                            self.extract_rust_where(child, &type_parameters, source, out);
+                            self.extract_rust_bindings(child, source, out, scope);
                         }
                     }
                 }
@@ -484,7 +525,7 @@ impl SourceParser {
                     }
                 }
                 if let Some(body) = node.child_by_field_name("body") {
-                    self.extract_rust_bindings(body, source, out, Some(span));
+                    self.extract_rust_bindings(body, source, out, RustScope::Function(span));
                 }
                 return;
             }
@@ -498,6 +539,7 @@ impl SourceParser {
                         (None, Some(value)) => self.rust_binding_value(value, source),
                         _ => BindingValue::Unknown,
                     };
+                    let first = out.len();
                     match rust_pattern_name(pattern, source) {
                         Some(name) => out.push(TypeBinding {
                             name,
@@ -507,19 +549,137 @@ impl SourceParser {
                         }),
                         None => self.rust_unknown_names(pattern, source, local_scope(node), out),
                     }
+                    self.begin_after_value(node, source, &mut out[first..]);
                 }
+            }
+            "mod_item" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.extract_rust_bindings(body, source, out, RustScope::Module(lines(node)));
+                }
+                return;
             }
             "for_expression" | "let_condition" | "match_arm" => {
                 let pattern = node.child_by_field_name("pattern");
                 if let Some(pattern) = pattern {
+                    let first = out.len();
                     self.rust_unknown_names(pattern, source, local_scope(node), out);
+                    // The value of a match arm is what it does.
+                    if node.kind() != "match_arm" {
+                        self.begin_after_value(node, source, &mut out[first..]);
+                    }
                 }
             }
             _ => {}
         }
         let cursor = &mut node.walk();
         for child in node.children(cursor) {
-            self.extract_rust_bindings(child, source, out, function);
+            self.extract_rust_bindings(child, source, out, scope);
+        }
+    }
+
+    /// The type parameters of an item, each with the traits that its `<…>` and
+    /// its `where` ask for. Returns their names.
+    fn extract_rust_type_parameters<'s>(
+        &self,
+        item: Node<'s>,
+        source: &'s [u8],
+        out: &mut Vec<TypeBinding>,
+    ) -> Vec<&'s str> {
+        let mut names = Vec::new();
+        if !matches!(
+            item.kind(),
+            "enum_item"
+                | "function_item"
+                | "function_signature_item"
+                | "impl_item"
+                | "struct_item"
+                | "trait_item"
+        ) {
+            return names;
+        }
+        let Some(parameters) = item.child_by_field_name("type_parameters") else {
+            return names;
+        };
+        let cursor = &mut parameters.walk();
+        for parameter in parameters.named_children(cursor) {
+            let name = parameter.child_by_field_name("name");
+            if let ("type_parameter", Some(name)) = (parameter.kind(), name) {
+                names.push(self.node_text(name, source));
+                out.push(self.rust_type_parameter(item, name, parameter, source));
+            }
+        }
+        self.extract_rust_where(item, &names, source, out);
+        names
+    }
+
+    /// What the `where` of `item` asks of the type parameters `names`: its own,
+    /// or for a method those of the `impl`.
+    fn extract_rust_where(
+        &self,
+        item: Node,
+        names: &[&str],
+        source: &[u8],
+        out: &mut Vec<TypeBinding>,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        let Some(clause) = self.find_child_by_kind(item, "where_clause") else {
+            return;
+        };
+        let cursor = &mut clause.walk();
+        for predicate in clause.named_children(cursor) {
+            if let Some(name) = predicate.child_by_field_name("left") {
+                if names.contains(&self.node_text(name, source)) {
+                    out.push(self.rust_type_parameter(item, name, predicate, source));
+                }
+            }
+        }
+    }
+
+    /// `name` with the `bounds` that `declaration` (`S: Store + Send`) gives it.
+    fn rust_type_parameter(
+        &self,
+        item: Node,
+        name: Node,
+        declaration: Node,
+        source: &[u8],
+    ) -> TypeBinding {
+        let bounds = declaration.child_by_field_name("bounds");
+        let bounds = bounds.map_or("", |bounds| self.node_text(bounds, source));
+        TypeBinding {
+            name: self.node_text(name, source).to_string(),
+            owner: None,
+            scope: lines(item),
+            value: BindingValue::TypeParameter(bounds.trim_start_matches(':').trim().to_string()),
+        }
+    }
+
+    /// `let line = line.trim();`: in the value the name still means the variable
+    /// before, so the new one begins with the next line.
+    fn begin_after_value(&self, node: Node, source: &[u8], bindings: &mut [TypeBinding]) {
+        let Some(value) = node.child_by_field_name("value") else {
+            return;
+        };
+        let mut names = HashSet::new();
+        if !bindings.is_empty() {
+            self.collect_rust_names(value, source, &mut names);
+        }
+        for binding in bindings {
+            if names.contains(binding.name.as_str()) {
+                binding.scope.0 = lines(value).1 + 1;
+            }
+        }
+    }
+
+    /// The names of variables and functions in `node`.
+    fn collect_rust_names<'s>(&self, node: Node<'s>, source: &'s [u8], out: &mut HashSet<&'s str>) {
+        if node.kind() == "identifier" {
+            out.insert(self.node_text(node, source));
+        }
+        let cursor = &mut node.walk();
+        for child in node.children(cursor) {
+            self.collect_rust_names(child, source, out);
         }
     }
 
@@ -531,7 +691,8 @@ impl SourceParser {
         scope: (u32, u32),
         out: &mut Vec<TypeBinding>,
     ) {
-        if pattern.kind() == "identifier" {
+        // `State { store, .. }` binds `store` as well.
+        if matches!(pattern.kind(), "identifier" | "shorthand_field_identifier") {
             out.push(TypeBinding {
                 name: self.node_text(pattern, source).to_string(),
                 owner: None,
@@ -540,10 +701,15 @@ impl SourceParser {
             });
             return;
         }
-        // The path of a tuple-struct or struct pattern names a type, not a binding.
+        // The path of a tuple-struct or struct pattern names a type, and the
+        // guard of a match arm (`Some(x) if is_open(x)`) uses names: neither
+        // is a binding.
         let cursor = &mut pattern.walk();
         for (i, child) in pattern.children(cursor).enumerate() {
-            if pattern.field_name_for_child(i as u32) == Some("type") {
+            if matches!(
+                pattern.field_name_for_child(i as u32),
+                Some("type" | "condition")
+            ) {
                 continue;
             }
             self.rust_unknown_names(child, source, scope, out);
@@ -581,9 +747,10 @@ impl SourceParser {
         }
     }
 
-    /// Bare calls written inside a macro's token tree: an identifier followed
-    /// by a parenthesised token tree, not preceded by `.` or `::` (method and
-    /// path calls are left out: without a parse their receiver is unknown).
+    /// Calls written inside a macro's token tree: a name followed by a
+    /// parenthesised token tree. A call with a receiver or a path counts when
+    /// plain names spell it out (`store.count()`, `config::parse()`); where
+    /// any other receiver starts (`rows[0].name()`) takes a parse to know.
     fn extract_rust_token_tree_calls(
         &self,
         tree: Node,
@@ -597,43 +764,24 @@ impl SourceParser {
             if token.kind() != "token_tree" {
                 continue;
             }
-            let called = i > 0
-                && tokens[i - 1].kind() == "identifier"
-                && self.node_text(*token, source).starts_with('(')
-                && !(i > 1 && matches!(self.node_text(tokens[i - 2], source), "." | "::"));
-            if called {
+            let is_call = self.node_text(*token, source).starts_with('(');
+            let callee = is_call.then(|| self.rust_token_path(&tokens[..i], source));
+            if let Some(mut steps) = callee.flatten() {
                 let name = tokens[i - 1];
+                let callee_name = self.node_text(name, source).to_string();
+                let is_bare = steps.len() == 1;
+                steps.push(ExpressionStep::Call);
                 calls.push(CallReference {
-                    name_at: name_position(name, self.node_text(name, source), source),
+                    name_at: name_position(name, &callee_name, source),
                     caller_name: caller.to_string(),
-                    callee_name: self.node_text(name, source).to_string(),
+                    callee_name,
                     line: name.start_position().row as u32 + 1,
-                    chain: None,
+                    chain: (!is_bare).then_some(steps),
                     file: None,
-                    form: CallForm::Bare,
-                    arg_count: None,
-                });
-            }
-            // `self.method(...)`: the one receiver a token tree spells out.
-            let on_self = i > 2
-                && tokens[i - 1].kind() == "identifier"
-                && self.node_text(*token, source).starts_with('(')
-                && self.node_text(tokens[i - 2], source) == "."
-                && tokens[i - 3].kind() == "self";
-            if on_self {
-                let name = self.node_text(tokens[i - 1], source).to_string();
-                calls.push(CallReference {
-                    name_at: name_position(tokens[i - 1], &name, source),
-                    caller_name: caller.to_string(),
-                    callee_name: name.clone(),
-                    line: tokens[i - 1].start_position().row as u32 + 1,
-                    chain: Some(vec![
-                        ExpressionStep::This,
-                        ExpressionStep::Field(name),
-                        ExpressionStep::Call,
-                    ]),
-                    file: None,
-                    form: CallForm::Member,
+                    form: match is_bare {
+                        true => CallForm::Bare,
+                        false => CallForm::Member,
+                    },
                     arg_count: None,
                 });
             }
@@ -641,29 +789,56 @@ impl SourceParser {
         }
     }
 
-    /// `a::b::c` as chain steps `[Ident(a), Field(b), Field(c)]`; generic
-    /// arguments (`Repo::<User>::new`) are dropped.
+    /// The names `tokens` end in, joined by `.` or `::`, as chain steps:
+    /// `[Ident(store), Field(count)]`. `None` when they do not end in a name,
+    /// or when something other than a name is joined to it.
+    fn rust_token_path(&self, tokens: &[Node], source: &[u8]) -> Option<Vec<ExpressionStep>> {
+        let text = |token: &Node| self.node_text(*token, source).to_string();
+        let (mut name, mut before) = tokens.split_last()?;
+        if name.kind() != "identifier" {
+            return None;
+        }
+        // Both from the last name to the first.
+        let (mut fields, mut path) = (Vec::new(), Vec::new());
+        while let Some((joint, rest)) = before.split_last() {
+            match self.node_text(*joint, source) {
+                "::" => path.push(text(name)),
+                "." if path.is_empty() => fields.push(text(name)),
+                "." => return None,
+                _ => break,
+            }
+            (name, before) = rest.split_last()?;
+            if !matches!(name.kind(), "identifier" | "self" | "super" | "crate") {
+                return None;
+            }
+        }
+        let mut steps = match name.kind() {
+            "self" if path.is_empty() => vec![ExpressionStep::This],
+            _ => {
+                path.push(text(name));
+                path.reverse();
+                path_steps(path)
+            }
+        };
+        steps.extend(fields.into_iter().rev().map(ExpressionStep::Field));
+        Some(steps)
+    }
+
+    /// `a::b::c` as chain steps `[Path([a, b]), Field(c)]`, `a` as `[Ident(a)]`;
+    /// generic arguments (`Repo::<User>::new`) are dropped.
     pub(super) fn rust_path_steps(&self, node: Node, source: &[u8]) -> Vec<ExpressionStep> {
         let mut segments = Vec::new();
         self.rust_path_segments(node, source, &mut segments);
-        segments
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| {
-                if i == 0 {
-                    ExpressionStep::Ident(s)
-                } else {
-                    ExpressionStep::Field(s)
-                }
-            })
-            .collect()
+        path_steps(segments)
     }
 
     fn rust_path_segments(&self, node: Node, source: &[u8], segments: &mut Vec<String>) {
         match node.kind() {
             "scoped_identifier" | "scoped_type_identifier" => {
-                if let Some(path) = node.child_by_field_name("path") {
-                    self.rust_path_segments(path, source, segments);
+                match node.child_by_field_name("path") {
+                    Some(path) => self.rust_path_segments(path, source, segments),
+                    // `::store::open`: a crate, whatever the module declares.
+                    None => segments.push(String::new()),
                 }
                 if let Some(name) = node.child_by_field_name("name") {
                     segments.push(self.node_text(name, source).to_string());
@@ -713,7 +888,23 @@ impl SourceParser {
                 }
             }
             "call_expression" => {
-                if let Some(func) = node.child_by_field_name("function") {
+                let func = node.child_by_field_name("function");
+                let arguments = node.child_by_field_name("arguments");
+                let is_pointer = func.is_some_and(|func| {
+                    let path = self.node_text(func, source);
+                    POINTERS_TO.iter().any(|name| {
+                        let place = path.strip_suffix(name);
+                        place.is_some_and(|place| place.is_empty() || place.ends_with("::"))
+                    })
+                });
+                // `Arc::new(store)` has the methods of `store`.
+                if let Some(held) = arguments
+                    .filter(|_| is_pointer)
+                    .and_then(|a| a.named_child(0))
+                {
+                    return self.collect_rust_chain_steps(held, source, steps);
+                }
+                if let Some(func) = func {
                     self.collect_rust_chain_steps(func, source, steps);
                 }
                 steps.push(ExpressionStep::Call);
@@ -772,19 +963,24 @@ impl SourceParser {
         }
     }
 
+    /// What `use`, `extern crate` and `mod store;` below `node` bind. `scope`:
+    /// the lines they are visible in, of the inline module or the block that
+    /// `node` is in.
     pub(super) fn extract_rust_imports(
         &self,
         node: Node,
         source: &[u8],
         imports: &mut Vec<ImportInfo>,
+        scope: RustScope,
     ) {
+        let first = imports.len();
+        let mut inner = scope;
         match node.kind() {
             "use_declaration" => {
                 // The use_declaration has an "argument" field containing the use tree
                 if let Some(arg) = node.child_by_field_name("argument") {
                     self.extract_rust_use_tree(arg, source, imports, "");
                 }
-                return; // Don't recurse further for use declarations
             }
             "extern_crate_declaration" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
@@ -794,32 +990,46 @@ impl SourceParser {
                         .map(|a| self.node_text(a, source).to_string());
                     imports.push(ImportInfo {
                         local_name: alias.unwrap_or_else(|| name.clone()),
-                        source_module: name,
-                        original_name: None,
+                        // The crate, whatever the module declares.
+                        source_module: format!("::{name}"),
+                        ..Default::default()
                     });
                 }
-                return;
             }
-            "mod_item" => {
+            "mod_item" if node.child_by_field_name("body").is_none() => {
                 // `mod foo;` (no body) is a file-level import
-                let has_body = node.child_by_field_name("body").is_some();
-                if !has_body {
-                    if let Some(name_node) = node.child_by_field_name("name") {
-                        let name = self.node_text(name_node, source).to_string();
-                        imports.push(ImportInfo {
-                            local_name: name.clone(),
-                            source_module: name,
-                            original_name: None,
-                        });
-                    }
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = self.node_text(name_node, source).to_string();
+                    imports.push(ImportInfo {
+                        local_name: name.clone(),
+                        source_module: name,
+                        ..Default::default()
+                    });
                 }
             }
+            "mod_item" => inner = RustScope::Module(lines(node)),
+            "block" => inner = RustScope::Function(lines(node)),
             _ => {}
+        }
+        if imports.len() > first {
+            let scope = match scope {
+                RustScope::Module(lines) => lines,
+                // The line of the `{` has the signature too, which does not see
+                // what the function imports.
+                RustScope::Function((first, last)) => ((first + 1).min(lines(node).0), last),
+            };
+            let is_public = self
+                .find_child_by_kind(node, "visibility_modifier")
+                .is_some();
+            for import in &mut imports[first..] {
+                (import.scope, import.is_public) = (scope, is_public);
+            }
+            return;
         }
 
         let cursor = &mut node.walk();
         for child in node.children(cursor) {
-            self.extract_rust_imports(child, source, imports);
+            self.extract_rust_imports(child, source, imports, inner);
         }
     }
 
@@ -851,11 +1061,14 @@ impl SourceParser {
                 };
 
                 if let Some(list) = list_node {
-                    // list is a use_list containing multiple items
-                    let cursor = &mut list.walk();
-                    for child in list.children(cursor) {
-                        self.extract_rust_use_tree(child, source, imports, &new_prefix);
-                    }
+                    self.extract_rust_use_tree(list, source, imports, &new_prefix);
+                }
+            }
+            // The braces of a path, or a list without one: `use {store::open, log};`
+            "use_list" => {
+                let cursor = &mut node.walk();
+                for child in node.named_children(cursor).filter(|c| !c.is_extra()) {
+                    self.extract_rust_use_tree(child, source, imports, prefix);
                 }
             }
             "use_as_clause" => {
@@ -882,6 +1095,7 @@ impl SourceParser {
                         local_name: local,
                         source_module: full_path,
                         original_name: Some(path_text),
+                        ..Default::default()
                     });
                 }
             }
@@ -901,7 +1115,7 @@ impl SourceParser {
                 imports.push(ImportInfo {
                     local_name,
                     source_module: full_path,
-                    original_name: None,
+                    ..Default::default()
                 });
             }
             "identifier" => {
@@ -914,7 +1128,7 @@ impl SourceParser {
                 imports.push(ImportInfo {
                     local_name: name,
                     source_module: full_path,
-                    original_name: None,
+                    ..Default::default()
                 });
             }
             "self" => {
@@ -924,18 +1138,22 @@ impl SourceParser {
                     local_name,
                     source_module: prefix.to_string(),
                     original_name: Some("self".to_string()),
+                    ..Default::default()
                 });
             }
             "use_wildcard" => {
-                // `use std::io::*` — glob import
+                // `use std::io::*`, `use std::{io::*}`, `use std::io::{*}`
+                let path = node.named_child(0).map(|p| self.node_text(p, source));
+                let segments = [Some(prefix), path, Some("*")];
+                let segments: Vec<&str> = segments
+                    .into_iter()
+                    .flatten()
+                    .filter(|segment| !segment.is_empty())
+                    .collect();
                 imports.push(ImportInfo {
                     local_name: "*".to_string(),
-                    source_module: if prefix.is_empty() {
-                        "*".to_string()
-                    } else {
-                        format!("{}::*", prefix)
-                    },
-                    original_name: None,
+                    source_module: segments.join("::"),
+                    ..Default::default()
                 });
             }
             _ => {
@@ -951,7 +1169,7 @@ impl SourceParser {
                     imports.push(ImportInfo {
                         local_name,
                         source_module: full_path,
-                        original_name: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -1029,6 +1247,89 @@ impl SourceParser {
         } else {
             Some(meta)
         }
+    }
+}
+
+/// The macros of the standard library that take expressions: a call in their
+/// arguments is what it looks like.
+const EXPRESSION_MACROS: [&str; 24] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "eprint",
+    "eprintln",
+    "format",
+    "format_args",
+    "matches",
+    "panic",
+    "print",
+    "println",
+    "ready",
+    "todo",
+    "try",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+    "join",
+];
+
+/// The functions of the standard library that make a pointer to their argument.
+const POINTERS_TO: [&str; 7] = [
+    "Arc::clone",
+    "Arc::new",
+    "Box::new",
+    "Box::pin",
+    "Pin::new",
+    "Rc::clone",
+    "Rc::new",
+];
+
+/// Whether `call` is `self.name()` in the method `name`.
+fn is_call_of_itself(call: &CallReference, name: &str) -> bool {
+    let chain = call.chain.as_deref().unwrap_or_default();
+    call.callee_name == name
+        && matches!(
+            chain,
+            [
+                ExpressionStep::This,
+                ExpressionStep::Field(_),
+                ExpressionStep::Call
+            ]
+        )
+}
+
+/// Where the bindings and imports of a Rust file are read, by its lines.
+#[derive(Clone, Copy)]
+pub(super) enum RustScope {
+    /// The file, or an inline module in it.
+    Module((u32, u32)),
+    Function((u32, u32)),
+}
+
+/// The first and the last line of `node`.
+fn lines(node: Node) -> (u32, u32) {
+    let line = |row: usize| row as u32 + 1;
+    (
+        line(node.start_position().row),
+        line(node.end_position().row),
+    )
+}
+
+/// The segments of a path as chain steps: what stands before the last `::`,
+/// and the name after it.
+fn path_steps(mut segments: Vec<String>) -> Vec<ExpressionStep> {
+    let Some(last) = segments.pop() else {
+        return Vec::new();
+    };
+    match segments.is_empty() {
+        true => vec![ExpressionStep::Ident(last)],
+        false => vec![ExpressionStep::Path(segments), ExpressionStep::Field(last)],
     }
 }
 
@@ -1439,7 +1740,7 @@ impl Config {
                 .find(|c| {
                     c.callee_name == callee
                         && c.chain.as_deref().and_then(|ch| ch.first())
-                            == Some(&ExpressionStep::Ident(first.to_string()))
+                            == Some(&ExpressionStep::Path(vec![first.to_string()]))
                 })
                 .map(|c| c.form)
         };
@@ -1462,6 +1763,121 @@ impl Config {
             .find(|c| c.callee_name == "render")
             .unwrap();
         assert_eq!(render.chain.as_deref().unwrap()[0], ExpressionStep::This);
+    }
+
+    /// What `delegate!(self.poll(cx))` in `poll` does, only the macro knows.
+    #[test]
+    fn a_macro_that_gets_its_own_method_is_no_recursion() {
+        let result = SourceParser::new(SourceLanguage::Rust)
+            .unwrap()
+            .parse(
+                "impl Either {
+                     fn poll(&self) { delegate!(self.poll(cx)); }
+                     fn size(&self) { delegate!(self.count(), size()); }
+                     fn depth(&self) { println!(\"{}\", self.depth()); }
+                 }",
+            )
+            .unwrap();
+        let calls = result
+            .calls
+            .iter()
+            .filter(|call| call.form != CallForm::Macro);
+        let calls: Vec<_> = calls
+            .map(|call| format!("{} → {}", call.caller_name, call.callee_name))
+            .collect();
+        assert_eq!(calls, ["size → count", "size → size", "depth → depth"]);
+    }
+
+    /// A receiver or a path counts when plain names spell it out.
+    #[test]
+    fn a_call_in_a_macro_has_the_receiver_its_names_spell_out() {
+        let result = SourceParser::new(SourceLanguage::Rust)
+            .unwrap()
+            .parse(
+                "fn main() {
+                     println!(\"{} {}\", store.count(), self.index.size());
+                     assert_eq!(config::parse(&text), crate::config::empty());
+                     assert!(rows[0].name() && open()?.is_new() && ::log::on());
+                 }",
+            )
+            .unwrap();
+        let mut calls: Vec<String> = result
+            .calls
+            .iter()
+            .filter_map(|call| {
+                let names = call.chain.as_deref()?.iter().map(|step| match step {
+                    ExpressionStep::Ident(name) => name.clone(),
+                    ExpressionStep::Field(name) => format!(".{name}"),
+                    ExpressionStep::Path(names) => format!("{}::", names.join("::")),
+                    ExpressionStep::This => "This".to_string(),
+                    ExpressionStep::Call => "()".to_string(),
+                    other => panic!("{other:?}"),
+                });
+                Some(names.collect::<Vec<_>>().join(" "))
+            })
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                "This .index .size ()",
+                "config:: .parse ()",
+                "crate::config:: .empty ()",
+                "store .count ()",
+            ]
+        );
+        let names: Vec<&str> = result
+            .calls
+            .iter()
+            .map(|call| call.callee_name.as_str())
+            .collect();
+        assert!(names.contains(&"open"), "a bare call: {names:?}");
+        for unknown in ["name", "is_new", "on"] {
+            assert!(!names.contains(&unknown), "{unknown}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_import_keeps_its_path() {
+        let result = SourceParser::new(SourceLanguage::Rust)
+            .unwrap()
+            .parse("use super::*;\nuse store::{index::*, open};\nuse config::{*};\nuse log::*;\n")
+            .unwrap();
+        let sources: Vec<&str> = result
+            .imports
+            .iter()
+            .filter(|import| import.local_name == "*")
+            .map(|import| import.source_module.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            ["super::*", "store::index::*", "config::*", "log::*"]
+        );
+    }
+
+    #[test]
+    fn a_list_of_imports_needs_no_path_before_it() {
+        let result = SourceParser::new(SourceLanguage::Rust)
+            .unwrap()
+            .parse("use {store::{index::Index, /* the only way in */ open}, log};\n")
+            .unwrap();
+        let sources: Vec<&str> = result
+            .imports
+            .iter()
+            .map(|import| import.source_module.as_str())
+            .collect();
+        assert_eq!(sources, ["store::index::Index", "store::open", "log"]);
+    }
+
+    /// `Some(x) if is_open(x)` binds `x`, not `is_open`.
+    #[test]
+    fn the_guard_of_a_match_arm_binds_no_name() {
+        let result = SourceParser::new(SourceLanguage::Rust)
+            .unwrap()
+            .parse("fn main() { match next() { Some(x) if store::is_open(x) => x, _ => 0 }; }")
+            .unwrap();
+        let bound: Vec<&str> = result.bindings.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(bound, ["x"]);
     }
 
     #[test]
@@ -1487,7 +1903,7 @@ impl Config {
         assert_eq!(
             find("users", None),
             BindingValue::Expr(vec![
-                ExpressionStep::Ident("UserService".into()),
+                ExpressionStep::Path(vec!["UserService".into()]),
                 ExpressionStep::Field("new".into()),
                 ExpressionStep::Call
             ])
