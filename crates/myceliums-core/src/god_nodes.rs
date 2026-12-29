@@ -28,9 +28,9 @@ pub struct GodNodeItem {
 ///
 /// `coupling_threshold` marks symbols with more connections than this value
 /// as high-coupling candidates for refactoring (default 20, checked as > threshold).
-pub fn compute_god_nodes(
+pub fn compute_god_nodes<'a>(
     symbols: &[CodeSymbol],
-    relationships: &[Relationship],
+    relationships: impl IntoIterator<Item = &'a Relationship>,
     top_n: usize,
     coupling_threshold: u32,
 ) -> Vec<GodNodeItem> {
@@ -38,7 +38,7 @@ pub fn compute_god_nodes(
     let mut out_degree: HashMap<&str, u32> = HashMap::new();
 
     for rel in relationships
-        .iter()
+        .into_iter()
         .filter(|r| r.kind == RelationshipKind::Calls)
     {
         *out_degree.entry(rel.source_uid.as_str()).or_insert(0) += 1;

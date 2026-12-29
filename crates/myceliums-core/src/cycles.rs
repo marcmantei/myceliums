@@ -2,17 +2,24 @@
 //! calls and imports.
 
 use crate::centrality::numbered;
+use crate::navigation::located_name;
+use crate::resolver::is_ambiguous_call;
 use myceliums_storage::{CodeSymbol, Relationship, RelationshipKind};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::replace;
+
+/// The most names an answer gives of one cycle. Those of thousands would fill
+/// an agent's context and say no more.
+const MAX_NAMES: usize = 20;
 
 /// Symbols that all reach each other.
 #[derive(Debug, Clone)]
 pub struct DependencyCycle {
     /// Symbol UIDs in this cycle
     pub member_uids: Vec<String>,
-    /// Human-readable names
+    /// Names that tell the members apart: their qualified names, with the file
+    /// where several share one, and with the line where a file has several.
     pub member_names: Vec<String>,
     /// Number of symbols in the cycle
     pub size: usize,
@@ -25,6 +32,10 @@ pub struct DependencyCycle {
 
 /// Detect circular dependencies through CALLS and/or IMPORTS edges.
 ///
+/// Without the calls that several symbols qualify for ([`is_ambiguous_call`]):
+/// where a method calls the one of its name on another object, the edges to
+/// both would make a cycle of methods that never call each other.
+///
 /// The largest first. The members of each are in the order of files and lines.
 pub fn detect_cycles(
     symbols: &[CodeSymbol],
@@ -34,7 +45,7 @@ pub fn detect_cycles(
     min_cycle_size: usize,
 ) -> Vec<DependencyCycle> {
     let (uids, links) = numbered(relationships.iter().filter(|r| {
-        (include_calls && r.kind == RelationshipKind::Calls)
+        (include_calls && r.kind == RelationshipKind::Calls && !is_ambiguous_call(r))
             || (include_imports && r.kind == RelationshipKind::Imports)
     }));
     let mut successors = vec![Vec::new(); uids.len()];
@@ -43,36 +54,78 @@ pub fn detect_cycles(
     }
     let by_uid: HashMap<&str, &CodeSymbol> = symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
     let symbol = |node: &usize| by_uid.get(uids[*node]).copied();
-    let names = |nodes: &[usize]| -> Vec<String> {
-        nodes
-            .iter()
-            .filter_map(symbol)
-            .map(|s| s.name.clone())
-            .collect()
-    };
 
     let mut cycles: Vec<DependencyCycle> = strong_components(&successors)
         .into_iter()
         .filter(|members| members.len() >= min_cycle_size.max(2))
         .map(|mut members| {
             members.sort_by_key(|node| symbol(node).map(|s| (&s.file_path, s.start_line)));
-            let mut files: Vec<String> = members
-                .iter()
-                .filter_map(symbol)
-                .map(|s| s.file_path.clone())
-                .collect();
+            let known: Vec<&CodeSymbol> = members.iter().filter_map(symbol).collect();
+            let mut files: Vec<String> = known.iter().map(|s| s.file_path.clone()).collect();
             files.dedup();
+            let member_names = distinct_names(&known);
+            let name_of: HashMap<&str, &String> = known
+                .iter()
+                .zip(&member_names)
+                .map(|(symbol, name)| (symbol.uid.as_str(), name))
+                .collect();
+            let round = short_round(&members, &successors)
+                .iter()
+                .filter_map(|node| name_of.get(uids[*node]).map(|name| name.to_string()))
+                .collect();
             DependencyCycle {
                 member_uids: members.iter().map(|node| uids[*node].to_string()).collect(),
-                member_names: names(&members),
+                member_names,
                 size: members.len(),
                 files,
-                round: names(&short_round(&members, &successors)),
+                round,
             }
         })
         .collect();
     cycles.sort_by_key(|cycle| Reverse(cycle.size));
     cycles
+}
+
+/// A name for each of `members` that no other one has. It says no more than it
+/// must: the qualified name, or else [`located_name`], or else that with the
+/// line. In linear time, for cycles of thousands.
+fn distinct_names(members: &[&CodeSymbol]) -> Vec<String> {
+    let mut with_name: HashMap<&str, usize> = HashMap::new();
+    let mut in_file: HashMap<(&str, &str), usize> = HashMap::new();
+    for member in members {
+        let name = member.qualified_name.as_str();
+        *with_name.entry(name).or_default() += 1;
+        *in_file.entry((name, &member.file_path)).or_default() += 1;
+    }
+    members
+        .iter()
+        .map(|member| {
+            let name = member.qualified_name.as_str();
+            if with_name[name] == 1 {
+                name.to_string()
+            } else if in_file[&(name, member.file_path.as_str())] == 1 {
+                located_name(*member)
+            } else {
+                format!("{}:{}", located_name(*member), member.start_line)
+            }
+        })
+        .collect()
+}
+
+/// The first twenty of the `names` of a cycle, and how many more there are.
+pub fn first_names(names: &[String], separator: &str) -> String {
+    let first = names[..names.len().min(MAX_NAMES)].join(separator);
+    match names.len().saturating_sub(MAX_NAMES) {
+        0 => first,
+        more => format!("{first} (+{more} more)"),
+    }
+}
+
+/// `a → b → a`: the way along the [`DependencyCycle::round`] and back to its
+/// start. A long one is cut like any list of names.
+pub fn way_round(round: &[String], arrow: &str) -> String {
+    let start = round.first().map_or("", String::as_str);
+    format!("{}{arrow}{start}", first_names(round, arrow))
 }
 
 /// The groups of nodes that all reach each other, in linear time (Kosaraju's
@@ -322,6 +375,59 @@ mod tests {
         // include_calls=true, include_imports=false → should find no cycles
         let cycles = detect_cycles(&symbols, &rels, true, false, 2);
         assert!(cycles.is_empty());
+    }
+
+    /// #273: a method that calls the one of its name on another object has an
+    /// edge to each namesake, and `fetch -> fetch -> fetch` was a cycle.
+    #[test]
+    fn a_call_with_several_candidates_closes_no_cycle() {
+        let symbols = ["a", "b"].map(|uid| make_symbol(uid, "fetch"));
+        let calls = |resolution: &str| {
+            [("a", "b"), ("b", "a")].map(|(source, target)| Relationship {
+                metadata: format!("line:1;resolved:{resolution}"),
+                ..make_call(source, target)
+            })
+        };
+        let found = |resolution| detect_cycles(&symbols, &calls(resolution), true, true, 2).len();
+        assert_eq!(found("ambiguous"), 0);
+        assert_eq!(found("name-match"), 1);
+    }
+
+    #[test]
+    fn the_names_tell_the_members_apart() {
+        let member = |uid: &str, qualified_name: &str, file: &str, start_line| CodeSymbol {
+            qualified_name: qualified_name.to_string(),
+            file_path: file.to_string(),
+            start_line,
+            ..make_symbol(uid, "fetch")
+        };
+        let symbols = [
+            member("1", "Store.fetch", "a.py", 1),
+            member("2", "Cache.fetch", "b.py", 1),
+            member("3", "Cache.fetch", "c.py", 1),
+            member("4", "Cache.fetch", "c.py", 9),
+        ];
+        let rels = [("1", "2"), ("2", "3"), ("3", "4"), ("4", "1")]
+            .map(|(source, target)| make_call(source, target));
+        let cycles = detect_cycles(&symbols, &rels, true, false, 2);
+        let names = [
+            "Store.fetch",
+            "b.py:Cache.fetch",
+            "c.py:Cache.fetch:1",
+            "c.py:Cache.fetch:9",
+        ];
+        assert_eq!(cycles[0].member_names, names);
+        assert_eq!(cycles[0].round, names);
+    }
+
+    #[test]
+    fn twenty_names_of_a_cycle_are_enough() {
+        let names: Vec<String> = (1..=21).map(|i| i.to_string()).collect();
+        assert_eq!(first_names(&names[..3], ", "), "1, 2, 3");
+        assert!(first_names(&names[..20], ", ").ends_with(", 19, 20"));
+        assert!(first_names(&names, ", ").ends_with(", 19, 20 (+1 more)"));
+        assert_eq!(way_round(&names[..2], " → "), "1 → 2 → 1");
+        assert!(way_round(&names, " → ").ends_with(" → 20 (+1 more) → 1"));
     }
 
     fn on_lines_1_to_4() -> Vec<CodeSymbol> {

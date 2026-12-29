@@ -7,7 +7,6 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Serialize)]
@@ -65,52 +64,27 @@ pub(crate) async fn get_centrality(
 
     let centrality = myceliums_core::compute_centrality(relationships.iter());
 
-    let uid_map: HashMap<&str, &myceliums_storage::CodeSymbol> =
-        symbols.iter().map(|s| (s.uid.as_str(), s)).collect();
-
-    let mut nodes: Vec<CentralityNodeResponse> = centrality
-        .values()
-        .filter_map(|c| {
-            uid_map
-                .get(c.uid.as_str())
-                .map(|sym| CentralityNodeResponse {
-                    uid: c.uid.clone(),
-                    name: sym.name.clone(),
-                    kind: sym.kind.to_string(),
-                    file: sym.file_path.clone(),
-                    degree: c.degree,
-                    betweenness: c.betweenness,
-                    closeness: c.closeness,
-                    eigenvector: c.eigenvector,
-                })
+    let ranked = myceliums_core::most_central(&symbols, &centrality, |of| match metric {
+        "degree" => of.degree,
+        "closeness" => of.closeness,
+        "eigenvector" => of.eigenvector,
+        _ => of.betweenness,
+    });
+    let total_nodes = ranked.len();
+    let nodes = ranked
+        .into_iter()
+        .take(top_n)
+        .map(|(symbol, of)| CentralityNodeResponse {
+            uid: symbol.uid.clone(),
+            name: symbol.name.clone(),
+            kind: symbol.kind.to_string(),
+            file: symbol.file_path.clone(),
+            degree: of.degree,
+            betweenness: of.betweenness,
+            closeness: of.closeness,
+            eigenvector: of.eigenvector,
         })
         .collect();
-
-    match metric {
-        "degree" => nodes.sort_by(|a, b| {
-            b.degree
-                .partial_cmp(&a.degree)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
-        "closeness" => nodes.sort_by(|a, b| {
-            b.closeness
-                .partial_cmp(&a.closeness)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
-        "eigenvector" => nodes.sort_by(|a, b| {
-            b.eigenvector
-                .partial_cmp(&a.eigenvector)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
-        _ => nodes.sort_by(|a, b| {
-            b.betweenness
-                .partial_cmp(&a.betweenness)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
-    }
-
-    let total_nodes = nodes.len();
-    nodes.truncate(top_n);
 
     Ok(Json(CentralityResponse {
         nodes,
@@ -293,6 +267,45 @@ pub(crate) async fn get_cycles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #273: equal scores came in another order with every request.
+    #[tokio::test]
+    async fn equal_scores_have_one_order() {
+        use crate::test_support::{app_state, request, sample_symbol, seed_store, test_data_dir};
+        use myceliums_storage::{Relationship, RelationshipKind};
+        let data_dir = test_data_dir("centrality_order");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut names: Vec<String> = (10..60).map(|i| format!("leaf{i}")).collect();
+        let calls: Vec<Relationship> = names
+            .iter()
+            .map(|leaf| Relationship {
+                uid: format!("hub->{leaf}"),
+                source_uid: "hub".to_string(),
+                target_uid: leaf.clone(),
+                kind: RelationshipKind::Calls,
+                repo_id: "ties".to_string(),
+                metadata: String::new(),
+            })
+            .collect();
+        names.insert(0, "hub".to_string());
+        let symbols: Vec<_> = names
+            .iter()
+            .rev()
+            .map(|name| (sample_symbol(name, "ties"), None))
+            .collect();
+        seed_store(&data_dir, "ties", &symbols, &calls).await;
+
+        let state = app_state(data_dir.clone());
+        for metric in CENTRALITY_METRICS {
+            let uri = format!("/api/repos/ties/centrality?top_n=100&metric={metric}");
+            let (_, _, answer) = request(state.clone(), "GET", &uri, None).await;
+            let nodes = answer["nodes"].as_array().unwrap();
+            let found: Vec<&str> = nodes.iter().filter_map(|n| n["name"].as_str()).collect();
+            assert_eq!(found, names, "{metric}");
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
 
     #[test]
     fn test_centrality_response_structure() {

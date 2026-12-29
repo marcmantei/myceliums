@@ -8,6 +8,8 @@ use crate::centrality::compute_centrality;
 use crate::dependencies::compute_module_coupling;
 use crate::error::Result;
 use crate::git_read::git_read;
+use crate::navigation::lead_of;
+use crate::parser::classify::is_test_path;
 use myceliums_storage::{CodeSymbol, Relationship, SymbolKind};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +58,13 @@ pub fn commits_per_file(root: &Path) -> Result<HashMap<String, u32>> {
         "--name-only",
         "--format=",
         "-z",
+        // The same answer whatever the user has configured: no text about
+        // signatures among the names (`log.showSignature`), the files of the
+        // first commit too (`log.showRoot`), and a renamed file under both of
+        // its names (`diff.renames`).
+        "--no-show-signature",
+        "--root",
+        "--no-renames",
     ];
     let names = git_read(root, &log, Duration::from_secs(30))?;
     let mut commits = HashMap::new();
@@ -88,10 +97,11 @@ pub fn compute_hotspot_scores(
         .filter(|symbol| symbol.is_test())
         .map(|symbol| symbol.uid.as_str())
         .collect();
-    let of_product = || {
-        let is_of_test = |r: &Relationship| tests.contains(r.source_uid.as_str());
-        relationships.iter().filter(move |r| !is_of_test(r))
-    };
+    let of_product: Vec<&Relationship> = relationships
+        .iter()
+        .filter(|r| !tests.contains(r.source_uid.as_str()) && !is_of_test_file(r))
+        .collect();
+    let of_product = || of_product.iter().copied();
     let centrality = compute_centrality(of_product());
 
     // 2. Module instability (file-level)
@@ -135,6 +145,13 @@ pub fn compute_hotspot_scores(
     items.sort_by(|a, b| b.score.total_cmp(&a.score));
     items.truncate(top_n);
     items
+}
+
+/// Whether the use stands in a test file outside every definition, as in the
+/// function that a test hands to `it("…", …)`. No symbol is its source then.
+fn is_of_test_file(edge: &Relationship) -> bool {
+    let file = lead_of(edge).and_then(|lead| lead.file);
+    file.is_some_and(|file| is_test_path(&file))
 }
 
 #[cfg(test)]
@@ -230,25 +247,66 @@ mod tests {
         assert_eq!(names(&hotspots), ["service"]);
     }
 
+    /// #273: what a test hands to `it("…", …)` has no name, so its file is the
+    /// source of the edge. A tested function came out more stable than it is.
+    #[test]
+    fn what_a_test_file_uses_outside_every_function_does_not_count() {
+        use crate::leads_to::{How, Lead};
+        let symbols = ["start", "handle", "save"].map(symbol);
+        let with_use_in = |file: Option<&str>| {
+            let mut relationships = vec![call("start", "handle"), call("handle", "save")];
+            relationships.extend(file.map(|file| {
+                Relationship {
+                    kind: RelationshipKind::LeadsTo,
+                    metadata: Lead {
+                        how: How::TopLevel,
+                        line: 1,
+                        file: Some(file.to_string()),
+                    }
+                    .to_metadata(),
+                    ..call("the uid of the file", "handle")
+                }
+            }));
+            let hotspots = compute_hotspot_scores(&symbols, &relationships, &HashMap::new(), 10);
+            hotspots[0].score
+        };
+        let without = with_use_in(None);
+        assert_eq!(with_use_in(Some("src/handle.test.ts")), without);
+        assert_ne!(with_use_in(Some("src/run.ts")), without);
+    }
+
     #[test]
     fn nothing_without_relationships() {
         let hotspots = compute_hotspot_scores(&[symbol("a")], &[], &HashMap::new(), 10);
         assert!(hotspots.is_empty());
     }
 
-    #[test]
-    fn commits_are_counted_for_each_file_below_the_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| git_read(dir.path(), args, Duration::from_secs(30)).unwrap();
-        git(&["init", "--quiet"]);
-        let commit = |files: &[&str], text: &str| {
+    /// A git repository in a directory of its own.
+    struct Repository(tempfile::TempDir);
+
+    impl Repository {
+        fn new() -> Self {
+            let repository = Self(tempfile::tempdir().unwrap());
+            repository.git(&["init", "--quiet"]);
+            repository
+        }
+
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git_read(self.path(), args, Duration::from_secs(30)).unwrap()
+        }
+
+        fn commit(&self, files: &[&str], text: &str) {
             for file in files {
-                let path = dir.path().join(file);
+                let path = self.path().join(file);
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(path, text).unwrap();
             }
-            git(&["add", "--all"]);
-            git(&[
+            self.git(&["add", "--all"]);
+            self.git(&[
                 "-c",
                 "user.name=Test",
                 "-c",
@@ -260,17 +318,65 @@ mod tests {
                 "--message",
                 text,
             ]);
-        };
-        commit(&["app/größe.py", "app/b c.py", "README.md"], "one");
-        commit(&["app/größe.py"], "two");
+        }
 
-        let everywhere = commits_per_file(dir.path()).unwrap();
+        /// Gives the last commit a signature. No key can have made it, but git
+        /// shows what its signature program says about it.
+        fn sign_last_commit(&self) {
+            const SIGNATURE: &str =
+                "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n";
+            let commit = self.git(&["cat-file", "commit", "HEAD"]);
+            let signed = self.path().join(".git/signed");
+            std::fs::write(&signed, commit.replacen("\n\n", SIGNATURE, 1)).unwrap();
+            let file = signed.to_str().unwrap();
+            let id = self.git(&["hash-object", "-t", "commit", "-w", file]);
+            self.git(&["update-ref", "HEAD", id.trim()]);
+        }
+    }
+
+    /// #273: with `log.showSignature`, gpg's text stood in front of the names,
+    /// and signed files had no commits.
+    #[test]
+    fn the_configuration_of_the_user_does_not_change_the_count() {
+        let repository = Repository::new();
+        repository.commit(&["a.py", "b.py"], "one");
+        std::fs::rename(
+            repository.path().join("b.py"),
+            repository.path().join("c.py"),
+        )
+        .unwrap();
+        repository.commit(&["a.py"], "two");
+        repository.sign_last_commit();
+        for setting in [
+            // Git itself stands in for gpg: it complains about its arguments.
+            ["gpg.program", "git"],
+            ["log.showSignature", "true"],
+            ["log.showRoot", "false"],
+        ] {
+            repository.git(&["config", setting[0], setting[1]]);
+        }
+        let expected = HashMap::from([("a.py", 2), ("b.py", 2), ("c.py", 1)]);
+        let expected = expected.into_iter().map(|(file, n)| (file.to_string(), n));
+        let expected: HashMap<String, u32> = expected.collect();
+        for renames in ["true", "false", "copies"] {
+            repository.git(&["config", "diff.renames", renames]);
+            assert_eq!(commits_per_file(repository.path()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn commits_are_counted_for_each_file_below_the_directory() {
+        let repository = Repository::new();
+        repository.commit(&["app/größe.py", "app/b c.py", "README.md"], "one");
+        repository.commit(&["app/größe.py"], "two");
+
+        let everywhere = commits_per_file(repository.path()).unwrap();
         assert_eq!(everywhere["app/größe.py"], 2);
         assert_eq!(everywhere["app/b c.py"], 1);
         assert_eq!(everywhere["README.md"], 1);
         assert_eq!(everywhere.len(), 3);
 
-        let below = commits_per_file(&dir.path().join("app")).unwrap();
+        let below = commits_per_file(&repository.path().join("app")).unwrap();
         assert_eq!(below["größe.py"], 2);
         assert_eq!(below.len(), 2);
     }

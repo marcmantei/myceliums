@@ -137,7 +137,10 @@ impl MyceliumsMcp {
                 Ok(subject) => vec![subject],
                 Err(_) => return String::new(),
             },
-            (None, Some(path)) => navigation::symbols_in_file(&symbols, path),
+            (None, Some(path)) => match graph.indexed_file(path).await {
+                Ok(file) => navigation::symbols_in_file(&symbols, &file),
+                Err(_) => return String::new(),
+            },
             (None, None) => return String::new(),
         };
         section(&symbols, &relationships, &subjects, Way::Into)

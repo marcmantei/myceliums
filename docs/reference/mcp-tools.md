@@ -440,7 +440,8 @@ line.
 What could break if I change this? Give at most one of `symbol_name`,
 `file_path` and `diff` (more is `invalid_params`). Text result.
 
-* **Symbol or file:** every symbol that calls or uses it (for a file: any
+* **Symbol or file:** every symbol that calls or uses it (for a file, given
+  as for [`get_dependencies`](#get_dependencies): any
   symbol the file defines), transitively up to `depth`, in sections *Direct
   dependents* (these must change too if a signature changes) and *Indirect
   dependents* (with `[depth N via X]`), each one line per dependent,
@@ -576,24 +577,35 @@ uses without a call (#220) and that implement no called method (dispatch, #190).
 Structured result (`DeadCodeOutput`).
 
 The surest come first (#251): the functions whose name occurs nowhere else in
-the project's files (`mentions: 0`) and that have no decorator, then such
-methods. The files are read when you ask, configuration and documentation
-included; hidden ones and build directories are not. It stays a list of
-candidates, not proof. A library may call a method by a name that only the
-library contains, such as `disconnectedCallback`. For the others, something may
-use the function by its name (`mentions` says how often it occurs), its
-decorator may hand it on (`decorators`, for example `@app.errorhandler(404)`),
-or the resolver missed a call.
+the project's files (`mentions: 0`) and that have no decorator, attribute or
+annotation, then such methods. The files are read when you ask, configuration
+and documentation included; hidden ones and build directories are not. It stays
+a list of candidates, not proof. A library may call a method by a name that only
+the library contains, such as `disconnectedCallback`. For the others, something
+may use the function by its name (`mentions` says how often it occurs; a heading
+in the documentation, a route and `$name` in a string count), its decorator may
+hand it on (`decorators`, for example `@app.errorhandler(404)`,
+`@Scheduled(…)` in Java or `[Fact]` in C#), or the resolver missed a call.
 
 [Test code](#test-code) is left out, because only its runner calls it;
-`tests_left_out` says how many functions that are. The methods that Python calls
-itself (`__enter__`) are never listed.
+`tests_left_out` says how many functions that are. What the language uses by
+itself is never listed (#273):
+
+- constructors, and in C++ destructors;
+- entry points: `main` in C, C++, C#, Dart, Go, Java, Kotlin, Rust, Scala, Swift
+  and Zig, and `init` in Go. In Python or JavaScript, `main` is a function like
+  any other;
+- the special methods of Python (`__enter__`), PHP (`__get`) and Ruby
+  (`method_missing`, `included`);
+- the prototypes of C and C++: the function is listed where it has a body.
+
+A function that only calls itself is listed. Two that call each other are not.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `repo_id` | string | no | working directory | Repository ID |
 | `path` | string | no | | Only this file, or files under this directory: repository-relative or absolute inside the repository, `./` and a trailing `/` allowed; a unique file suffix (`util.go`) names that file. A path that matches no indexed file or directory is an `isError` result, never an empty list |
-| `exclude_patterns` | string | no | | Comma-separated substrings; names containing one are skipped |
+| `exclude_patterns` | string | no | | Comma-separated substrings; names containing one are skipped. Empty parts are ignored |
 | `include_tests` | bool | no | `false` | Also list test code |
 | `limit` / `offset` | integer | no | `20` / `0` | Page (max 200) |
 
@@ -1025,7 +1037,7 @@ Detect structural weaknesses in the codebase: untested code (functions with no t
 
 Compute centrality metrics (degree, betweenness, closeness, eigenvector) for all symbols in the call graph. Returns the top-N symbols ranked by the chosen metric. Betweenness identifies bridge/bottleneck symbols, closeness measures how central a symbol is, eigenvector highlights symbols connected to other important symbols.
 
-The graph joins symbols that call, use or contain each other. With more than 512 of them, betweenness and closeness are estimates from the paths of 512 evenly chosen ones.
+The graph joins symbols that call, use or contain each other. With more than 512 of them, betweenness and closeness are estimates from the paths of 512 evenly chosen ones. Symbols with the same score are in the order of their names, then of their files and lines, so that the pages of one index fit together.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -1045,6 +1057,8 @@ Compute quality metrics for the Leiden community partitioning: overall modularit
 
 Detect circular dependencies: groups of symbols that all reach each other (strongly connected components). `Round` shows a short way round, on which each symbol calls the next one. Imports have no edges yet, so files that only import each other are not found.
 
+Calls that are `resolved: ambiguous` are left out (#273): several functions qualify for such a call, and a cycle of edges of which most are wrong is none. A cycle can therefore be missing if one of its calls is ambiguous; `find_callers` lists those calls. Members have their qualified names, with the file in front if several share one (`src/cache.py:Cache.fetch`) and the line behind if they are in one file. Of the names and files of a large cycle, the first 20 are shown and how many more there are.
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `repo_id` | string | no | most recent | Repository ID |
@@ -1056,15 +1070,17 @@ Detect circular dependencies: groups of symbols that all reach each other (stron
 
 Which files does this file use, and which use it? Lists the files whose functions and classes its code calls or uses, all files it reaches through them, and the files that use this one. Use before moving or deleting a file. Files that share only a type, a constant or a variable are not listed: imports have no edges yet.
 
+Calls that are `resolved: ambiguous` do not make a file use another, unless all functions that qualify are overloads in one file (#273). Files that only such calls join with this one are named in a line of their own, `Uncertain (N)`: read those calls before you delete the file.
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `repo_id` | string | no | most recent | Repository ID |
-| `file_path` | string | yes | | File path to analyze |
+| `file_path` | string | yes | | The file: relative to the repository root, `./` allowed, absolute, or the end of one indexed path (`user.ts`). A path that means no indexed file, or several, is an `isError` result with the next step, never an empty list |
 | `max_depth` | integer | no | unlimited | Maximum transitive depth |
 
 ### `get_module_coupling`
 
-Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories, from the calls and uses between them. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules: the most unstable that others depend on come first, and what nothing depends on comes last.
+Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) for all files or directories, from the calls and uses between them. Instability ranges from 0 (maximally stable, many dependents) to 1 (maximally unstable, depends on many others). Use to find fragile modules: the most unstable that others depend on come first, and what nothing depends on comes last. Ambiguous calls count as in [`get_dependencies`](#get_dependencies).
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -1076,7 +1092,7 @@ Compute module-level coupling metrics (afferent Ca, efferent Ce, instability I) 
 
 Identify refactoring hotspots by combining graph centrality, git churn, and module instability into a composite score. High-scoring functions, methods and classes of the product code are architecturally critical AND in files that change often, making them prime candidates for refactoring.
 
-`Score = betweenness × (1 + churn / 100) × (0.5 + instability)`. The churn is how many of the last 2,000 commits changed the file. The instability is the share of the file's links with other files that lead out of it. What only tests use does not count. Without git history, the score is that of a file without changes, and the answer says so.
+`Score = betweenness × (1 + churn / 100) × (0.5 + instability)`. The churn is how many of the last 2,000 commits changed the file. The instability is the share of the file's links with other files that lead out of it. What only tests use does not count, whether a function of theirs uses it or the code that a test file hands to `it("…", …)`. Without git history, the score is that of a file without changes, and the answer says so.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -1119,6 +1135,8 @@ Tools for high-level architectural analysis, linting, and visualization.
 ### `architecture_lint`
 
 Run architecture quality checks: circular dependencies, god nodes, high fan-out, unstable dependencies. Returns findings with severity levels and affected entities.
+
+No rule counts a call that is `resolved: ambiguous` (#273), except where [`get_dependencies`](#get_dependencies) does for files. Of the members of a large cycle, the first 20 are named.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|

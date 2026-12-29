@@ -71,18 +71,15 @@ async fn the_surest_come_first_and_tests_are_left_out() {
         let _ = running.waiting().await;
     });
     let client = ().serve(client_io).await.expect("client connects");
-    let find = async |include_tests: bool| -> Value {
-        let args = json!({
-            "repo_id": myceliums_core::analyzer::repo_id_from_path(&project),
-            "include_tests": include_tests,
-        });
+    let find = async |mut args: Value| -> Value {
+        args["repo_id"] = json!(myceliums_core::analyzer::repo_id_from_path(&project));
         let request = CallToolRequestParams::new("find_dead_code")
             .with_arguments(args.as_object().unwrap().clone());
         let result = client.call_tool(request).await.expect("no protocol error");
         result.structured_content.expect("a structured answer")
     };
 
-    let found = find(false).await;
+    let found = find(json!({})).await;
     let functions: Vec<_> = found["symbols"]
         .as_array()
         .unwrap()
@@ -116,7 +113,13 @@ async fn the_surest_come_first_and_tests_are_left_out() {
         assert_eq!(items.iter().find(missing), None, "no {field}");
     }
 
-    let found = find(true).await;
+    let found = find(json!({"include_tests": true})).await;
     assert_eq!(found["tests_left_out"], 0);
     assert_eq!(found["total_count"], 4);
+
+    // #273: every name contains the empty text after a last comma.
+    for (patterns, count) in [("", 3), ("left_,", 2), (" , nightly", 2), ("left_,n", 0)] {
+        let found = find(json!({"exclude_patterns": patterns})).await;
+        assert_eq!(found["total_count"], count, "{patterns:?}");
+    }
 }

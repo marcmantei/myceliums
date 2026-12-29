@@ -618,23 +618,8 @@ impl MyceliumsMcp {
                 (subject, vec![s], None)
             }
             (None, Some(path)) => {
-                // Core's file matching (exact path, else a unique suffix), as
-                // `myc impact <file>` uses it.
+                let path = graph.indexed_file(&path).await?;
                 let roots = navigation::symbols_in_file(&symbols, &path);
-                let path = match roots.first() {
-                    Some(s) => s.file_path.clone(),
-                    None => {
-                        let path = path.trim().trim_start_matches("./").to_string();
-                        let files = graph.files().await?;
-                        if !files.iter().any(|f| f.path == path) {
-                            return Err(ToolError::recoverable(
-                                format!("File `{path}` is not in the index."),
-                                "pass the path relative to the repository root (e.g. src/main.rs), or find the code with search_code",
-                            ));
-                        }
-                        path
-                    }
-                };
                 let subject = format!("{path} ({} definitions)", roots.len());
                 (subject, roots, Some(path))
             }

@@ -114,6 +114,13 @@ impl CallResolution {
     }
 }
 
+/// Whether `edge` is a guess: several symbols qualify for the call, and at most
+/// one of the edges to them is right. What follows edges from one to the next,
+/// or counts them, takes such a call for several.
+pub fn is_ambiguous_call(edge: &Relationship) -> bool {
+    CallResolution::from_metadata(&edge.metadata) == Some(CallResolution::Ambiguous)
+}
+
 /// Most symbols an ambiguous call is linked to. A call that several symbols
 /// qualify for gets an edge to each, labelled `ambiguous`, up to this many;
 /// beyond it the name says too little and the call gets no edge.

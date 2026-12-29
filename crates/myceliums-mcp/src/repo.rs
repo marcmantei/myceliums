@@ -3,7 +3,7 @@
 use crate::errors::{repo_id_error, service_error, ToolError};
 use crate::refresh::{refresh, state_of, Refreshed, Target, LONGEST_REFRESH};
 use crate::MyceliumsMcp;
-use myceliums_core::navigation::{is_located_name, located_name};
+use myceliums_core::navigation::{indexed_files, is_located_name, located_name};
 use myceliums_core::{
     Freshness, GlobalConfig, GraphCacheLimits, GraphService, GraphTable, NewWorktree, RefreshNeed,
     RepoGraph,
@@ -417,6 +417,27 @@ impl Graph<'_> {
         self.graph.files().await.map_err(service_error)
     }
 
+    /// The indexed file a caller means by `path`: relative to the repository
+    /// root, absolute, or the end of one indexed path. Anything else is an
+    /// error: "nothing uses it" would be a believable answer for a typo.
+    pub(crate) async fn indexed_file(&self, path: &str) -> Result<String, ToolError> {
+        let files = self.files().await?;
+        let paths = files.iter().map(|file| file.path.as_str());
+        let below = below_root(path.trim(), &self.info().path);
+        let mut found = indexed_files(paths, below.as_deref().unwrap_or(path)).into_iter();
+        match (found.next(), found.next()) {
+            (Some(file), None) => Ok(file.to_string()),
+            (Some(one), Some(other)) => Err(ToolError::recoverable(
+                format!("Several indexed files end with `{path}`."),
+                format!("pass the whole path, such as `{one}` or `{other}`"),
+            )),
+            (None, _) => Err(ToolError::recoverable(
+                format!("File `{path}` is not in the index."),
+                "pass the path relative to the repository root (e.g. src/main.rs), or find the code with search_code",
+            )),
+        }
+    }
+
     pub(crate) async fn communities(&self) -> Result<GraphTable<Community>, ToolError> {
         self.graph.communities().await.map_err(service_error)
     }
@@ -424,6 +445,27 @@ impl Graph<'_> {
     pub(crate) async fn processes(&self) -> Result<GraphTable<Process>, ToolError> {
         self.graph.processes().await.map_err(service_error)
     }
+}
+
+/// The absolute `path` relative to `root`, also when a symbolic link leads
+/// there. `None` for a relative path and for one outside of `root`.
+pub(crate) fn below_root(path: &str, root: &str) -> Option<String> {
+    if !Path::new(path).is_absolute() {
+        return None;
+    }
+    let real = |path: &str| {
+        let real = std::fs::canonicalize(path).ok()?;
+        Some(real.to_string_lossy().into_owned())
+    };
+    let roots = [Some(root.to_string()), real(root)];
+    let paths = [Some(path.to_string()), real(path)];
+    roots.iter().flatten().find_map(|root| {
+        paths.iter().flatten().find_map(|path| {
+            let rest = path.strip_prefix(root.trim_end_matches('/'))?;
+            let inside = rest.is_empty() || rest.starts_with('/');
+            inside.then(|| rest.trim_start_matches('/').to_string())
+        })
+    })
 }
 
 /// Why the index's communities are partial or were skipped (#172); `None`

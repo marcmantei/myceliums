@@ -312,9 +312,7 @@ pub struct DispatchCut<'a> {
 /// implementations of each would add those of the overload not called (on
 /// spring-framework, 20 wrong targets for 7 right ones on the dev set).
 pub fn dispatches_from(call: &Relationship) -> bool {
-    crate::navigation::FLOW.contains(&call.kind)
-        && crate::CallResolution::from_metadata(&call.metadata)
-            != Some(crate::CallResolution::Ambiguous)
+    crate::navigation::FLOW.contains(&call.kind) && !crate::is_ambiguous_call(call)
 }
 
 #[cfg(test)]

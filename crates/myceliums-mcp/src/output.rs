@@ -237,6 +237,8 @@ pub struct DependenciesOutput {
     pub dependents: Vec<String>,
     /// Sizes of the three lists before paging: direct, transitive, dependents.
     pub totals: [usize; 3],
+    /// Files that only calls with several possible targets join with this one.
+    pub uncertain: Vec<String>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
