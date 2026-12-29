@@ -29,12 +29,13 @@ pub const SYMBOL_CLASSIFICATION_VERSION: u32 = 1;
 /// `1`: every caller's unlinked call sites are recorded (#169), so graph walks
 /// can name the calls they cannot follow. `2`: what control reaches without
 /// a call is linked (#220). `3`: so are the handlers of routes and the
-/// listeners of events. An index recorded under an older version
+/// listeners of events. `4`: a call that only the name of a library method
+/// leads to the project has no edge. An index recorded under an older version
 /// ([`crate::RepoInfo::call_record_version`], `0` before #169) has no such
 /// record, so its walks would look complete; the cache check re-analyzes it
 /// instead of reusing it. Bump whenever the record changes what an existing
 /// index would hold.
-pub const CALL_RECORD_VERSION: u32 = 3;
+pub const CALL_RECORD_VERSION: u32 = 4;
 
 /// L2-normalize a vector in place to unit length.
 ///

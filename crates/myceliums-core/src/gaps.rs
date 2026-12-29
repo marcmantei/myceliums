@@ -13,7 +13,9 @@
 //!   project name nothing in scope binds, a call through a variable or
 //!   callback. A flow may go on through them;
 //! * **unlinked call sites named like** a walked symbol: callers no edge
-//!   shows;
+//!   shows. Here a call by the name of a library method counts too
+//!   (`payload.items()` for the project's `items`). Among the calls made it
+//!   does not: nearly every function maps, copies or joins something;
 //! * a tool-specific cut (a page, chains longer than the listed window).
 //!
 //! The MCP tools and the `myc` navigation commands render the reasons with
@@ -78,9 +80,10 @@ impl<'a> Gaps<'a> {
                 self.unknown.insert(&symbol.uid);
                 continue;
             }
-            for call in stats.unlinked_from(&symbol.file_path, &symbol.qualified_name) {
-                self.unlinked_out.push((symbol, call));
-            }
+            let calls = stats.unlinked_from(&symbol.file_path, &symbol.qualified_name);
+            let may_reach_project = |c: &&UnlinkedCall| c.reason != UnlinkedReason::LibraryMethod;
+            let calls = calls.iter().filter(may_reach_project);
+            self.unlinked_out.extend(calls.map(|call| (symbol, call)));
         }
     }
 
@@ -193,7 +196,7 @@ impl<'a> Gaps<'a> {
                 .map(|(name, n)| format!("`{name}` ({n})"))
                 .collect();
             out.push(format!(
-                "{total} call site(s) named like a symbol here got no CALLS edge (more than {} candidates, or not bound in scope), so callers may be missing: {}{}",
+                "{total} call site(s) named like a symbol here got no CALLS edge (more than {} candidates, the name of a library method, or not bound in scope), so callers may be missing: {}{}",
                 crate::MAX_AMBIGUOUS_TARGETS,
                 names.join(", "),
                 more(self.unlinked_in.len())
@@ -356,9 +359,15 @@ mod tests {
                         reason: UnlinkedReason::ThroughVariable,
                     },
                     UnlinkedCall {
-                        name: "get".into(),
+                        name: "fetch".into(),
                         line: 6,
                         reason: UnlinkedReason::TooManyCandidates,
+                    },
+                    // No gap: nearly always an array's or a string's.
+                    UnlinkedCall {
+                        name: "map".into(),
+                        line: 7,
+                        reason: UnlinkedReason::LibraryMethod,
                     },
                 ],
             );

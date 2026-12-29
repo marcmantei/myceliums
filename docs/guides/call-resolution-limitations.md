@@ -19,7 +19,7 @@ The parsers report each call with its line, the callee's name, how the call name
    - a module-level value with a declared type, also imported (`from .globals import current_app` where `current_app: Flask = ...`);
    - a call's declared return type (`load(text): Config`, `-> Self`, `func Load(...) (*Config, error)`).
 
-   On a typed receiver the call goes to that class's method, or the nearest base class's (Go: embedded struct's); on a module, to its top-level function; on a library type (a string, a `Map`, `strings`, `std::`), nowhere. Once a receiver is typed, a member its class does not declare — here or in a project base class — comes from a library base class (gin's `c.Writer.Header()`: `Header` is `http.ResponseWriter`'s), so the rest of the chain is a library value and is never matched by name. Two exceptions treat the receiver as untyped instead: a class with a base the resolver cannot pin down (a parameter, as in Django's related managers built by `create_forward_many_to_many_manager(superclass, …)`; a call result; a name two classes share), and a Rust type when a project trait declares a method of that name (the type may implement the trait elsewhere; `impl Trait for Type` is recorded as a base, so a trait's default method is found `exact`). Only a receiver whose type is not known — an untyped parameter, a field assigned from one, the result of a function without a declared return type — falls back to the method name: any *method* of that name in the language family, never a free function.
+   On a typed receiver the call goes to that class's method, or the nearest base class's (Go: embedded struct's); on a module, to its top-level function; on a library type (a string, a `Map`, `strings`, `std::`), nowhere. Once a receiver is typed, a member its class does not declare — here or in a project base class — comes from a library base class (gin's `c.Writer.Header()`: `Header` is `http.ResponseWriter`'s), so the rest of the chain is a library value and is never matched by name. Two exceptions treat the receiver as untyped instead: a class with a base the resolver cannot pin down (a parameter, as in Django's related managers built by `create_forward_many_to_many_manager(superclass, …)`; a call result; a name two classes share), and a Rust type when a project trait declares a method of that name (the type may implement the trait elsewhere; `impl Trait for Type` is recorded as a base, so a trait's default method is found `exact`). Only a receiver whose type is not known — an untyped parameter, a field assigned from one, the result of a function without a declared return type — falls back to the method name: any *method* of that name in the language family, never a free function, and nothing for [the name of a library method](#the-name-of-a-library-method-258).
 3. **Constructor call `new X()`** (and Python's `X()`) → the class `X` in scope. **`super(...)`** → the base class's constructor.
 4. **Languages whose extractor does not record call forms or bindings** (C, C++, C#, Ruby, Kotlin, Swift, PHP, Lua, Zig, PowerShell, Elixir, Scala, Objective-C, Dart): by name, any callable kind, nearest scope first — the caller's file, its imports, its directory, the whole language family.
 
@@ -27,11 +27,33 @@ The parsers report each call with its line, the callee's name, how the call name
 
 **Several candidates.** Where more than one symbol qualifies — a method name shared by two classes on an untyped receiver, two build-tag variants of a Go function — the call is linked to each candidate, labelled `ambiguous`, up to `MAX_AMBIGUOUS_TARGETS` (2). With three or more candidates the name says too little and the call gets no edge. Java overloads are first narrowed by argument count.
 
-**Product code calls no tests.** A call in product code that only its name leads to [test code](../reference/mcp-tools.md#test-code) gets no edge (#246). `payload.items()` on an untyped `payload` means a dict's `items`, also when the project's only method of that name is a stand-in in a test. The stand-in still counts as a candidate: next to `Feed.fetch_page` and a test's `StubFeed.fetch_page`, `x.fetch_page()` is linked to the first and labelled `ambiguous`. What an import or a known type proves keeps its edge, and calls made in tests are linked as before.
+**Product code calls no tests.** A call in product code that only its name leads to [test code](../reference/mcp-tools.md#test-code) gets no edge (#246). `rows.filter_by(…)` on an untyped `rows` means the database library's, also when the project's only method of that name is a stand-in in a test. The stand-in still counts as a candidate: next to `Feed.fetch_page` and a test's `StubFeed.fetch_page`, `x.fetch_page()` is linked to the first and labelled `ambiguous`. A test calls no stand-in of another test file either (#258): a class in `test_billing.py` is there for the tests in that file. What `conftest.py` or a helper in `tests/` defines is there for all. What an import or a known type proves keeps its edge.
 
 Every CALLS edge records how its target was found in its metadata (`line:<n>;resolved:<label>`); the MCP tools that list callers and callees show it.
 
-**Calls that get no edge are counted.** Each analysis records how many call sites were linked and why the others were not — more than two candidates, a library target, a call through a variable, nothing in scope, outside any function. `myc analyze` and the MCP `analyze` tool print the counts (on Django 5.1.4: 60,298 call sites linked; 97,203 not: 9,041 with more than two candidates, 68,032 into libraries, 2,006 through variables, 17,877 with nothing in scope, 247 outside any function). Unlinked call sites whose name a project function, method or class of the same language has are also counted per name, and each caller's own unlinked calls that may reach project code — more than two candidates, a project name nothing in scope binds, a call through a variable, parameter or callback — are recorded with their line (#169; library calls are not). The walks report both as places they could not follow ([below](#walks-that-stop-early)). Incremental re-indexing (`analyze_files`) keeps the last full run's record, so its lines can be stale for files changed since.
+**Calls that get no edge are counted.** Each analysis records how many call sites were linked and why the others were not — more than two candidates, the name of a library method, a library target, a call through a variable, nothing in scope, outside any function. `myc analyze` and the MCP `analyze` tool print the counts (on Django 5.1.4: 59,850 call sites linked; 97,651 not: 5,314 with more than two candidates, 4,174 by the name of a library method, 68,032 into libraries, 2,006 through variables, 17,878 with nothing in scope, 247 outside any function). Unlinked call sites whose name a project function, method or class of the same language has are also counted per name, and each caller's own unlinked calls that may reach project code — more than two candidates, a project name nothing in scope binds, a call through a variable, parameter or callback — are recorded with their line (#169; library calls are not). The walks report both as places they could not follow ([below](#walks-that-stop-early)); the names of library methods only where they count callers, since nearly every function maps, copies or joins something. Incremental re-indexing (`analyze_files`) keeps the last full run's record, so its lines can be stale for files changed since.
+
+### The name of a library method (#258)
+
+`payload.items()` on a value of unknown type may be the project's only `items`. More often it is a dict's. A name that the language's own types have a method of is therefore no evidence, and the call gets no edge:
+
+- **Python**: strings, lists, dicts, sets, files, regular expressions, paths, dates, threads and locks, loggers, futures, processes and queues (`items`, `replace`, `read_text`, `info`);
+- **JavaScript, TypeScript**: the built-in objects, and `Request`, `Response`, `Headers`, `URLSearchParams` and streams (`map`, `toString`, `json`);
+- **Rust**: the common types and traits of the standard library (`clone`, `map`, `collect`, `lock`).
+
+[`library_methods.rs`](../../crates/myceliums-core/src/resolver/library_methods.rs) has the names. What is called on a type (`datetime.now()`) is not among them: `clock.now()` is the project's. A receiver of known type and an import decide as before, and `find_callers` says how many call sites of the name have no edge.
+
+The edges that this rule and the one on stand-ins in other tests remove, judged by a [compiler](#against-a-compiler-219) and, where it says nothing, by reading the call:
+
+| repository | call edges | removed | wrong | right | edges a compiler contradicts, before → after |
+|---|---:|---:|---:|---:|---:|
+| Myceliums (Rust) | 12,626 | 1,397 | 1,354 | 43 | 12.3 → 2.4 % |
+| celery (Python) | 7,673 | 379 | 355 | 24 | 2.8 → 1.7 % |
+| flask (Python) | 1,315 | 36 | 26 | 10 | 1.1 → 0.5 % |
+| hono (TypeScript) | 1,202 | 77 | 64 | 13 | 2.2 → 0.5 % |
+| requests (Python) | 928 | 12 | 11 | 1 | 0.3 → 0.1 % |
+
+The right ones that are lost: `self.replace(…)` in a celery task, `client.open(…)` on a fixture of flask's tests, `child.toString()` in hono's JSX.
 
 ### Walks that stop early
 
@@ -384,7 +406,7 @@ For every language: a CALLS edge links dynamic dispatch to the statically bound 
 
 ### Missing edges
 
-A missing edge is now the more likely error, especially in untyped code: a method call on a value of unknown type whose name three or more classes share gets no edge; a call through a variable, parameter or callback never does; an implementation gets no callers through a library interface or through an `ambiguous` call. "No callers" does not mean "unused": `find_callers`, `find_callees`, `trace_flow` and `impact_of_change` list the call sites they could not follow in their `Incomplete` block ([walks that stop early](#walks-that-stop-early)).
+A missing edge is now the more likely error, especially in untyped code: a method call on a value of unknown type gets no edge if three or more classes share the name or a library type has it; a call through a variable, parameter or callback never does; an implementation gets no callers through a library interface or through an `ambiguous` call. "No callers" does not mean "unused": `find_callers`, `find_callees`, `trace_flow` and `impact_of_change` list the call sites they could not follow in their `Incomplete` block ([walks that stop early](#walks-that-stop-early)).
 
 ## Recommended practices
 

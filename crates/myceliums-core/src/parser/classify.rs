@@ -91,6 +91,14 @@ fn is_test_dir(dir: &str, depth: usize, parent: Option<&str>) -> bool {
             .is_some_and(|(_, last)| last == "Test" || last.ends_with("Tests"))
 }
 
+/// Whether the file at `path` is named as one with the tests themselves. Other
+/// files use nothing of it. They share what lies in a helper, or in
+/// `conftest.py`, whose fixtures pytest hands to them.
+pub(crate) fn is_test_module(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    is_test_file_name(name) && name != "conftest.py"
+}
+
 fn is_test_file_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let Some((stem, extension)) = name.split_once('.') else {
@@ -193,6 +201,16 @@ fn top_level_args(args: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_module_is_named_for_its_tests_and_shares_nothing() {
+        for path in ["tests/test_a.py", "src/a.test.ts", "pkg/a_test.go"] {
+            assert!(is_test_module(path), "{path}");
+        }
+        for path in ["tests/conftest.py", "tests/servers.py", "src/a.ts"] {
+            assert!(!is_test_module(path), "{path}");
+        }
+    }
 
     #[test]
     fn test_files_by_language_convention() {

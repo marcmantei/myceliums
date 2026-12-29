@@ -18,7 +18,8 @@
 //!   2. a call on a receiver (`x.f()`): through the module an import binds
 //!      (`config.parse()`), else any *method* of that name — never a free
 //!      function — and nothing for a receiver that is a literal or a
-//!      library module.
+//!      library module. Nothing either for a name that the language's own
+//!      types have a method of: `payload.items()` is a dict's.
 //!   3. a constructor call (`new X()`): the class `X` in scope.
 //!   4. a call from a language whose extractor does not record call forms:
 //!      by name, same file first, then imports, the directory and the whole
@@ -37,6 +38,7 @@
 mod compiled;
 mod imports;
 mod js_project;
+mod library_methods;
 mod name_uses;
 mod overrides;
 mod types;
@@ -51,6 +53,7 @@ use uuid::Uuid;
 
 use crate::explore::declaring_line;
 use crate::leads_to::How;
+use crate::parser::classify::is_test_module;
 use crate::parser::{
     CallForm, CallReference, DeclaredTypes, ExpressionStep, ImportInfo, NameUse, TypeBinding,
 };
@@ -58,6 +61,7 @@ use crate::scip::ScipNames;
 use imports::Bound;
 pub(crate) use js_project::is_config_file as is_resolution_config_name;
 pub use js_project::JsProject;
+use library_methods::is_library_method;
 use types::Ty;
 
 /// How the resolver picked the target of a CALLS edge.
@@ -120,6 +124,9 @@ pub const MAX_AMBIGUOUS_TARGETS: usize = 2;
 enum Unlinked {
     /// More than [`MAX_AMBIGUOUS_TARGETS`] symbols qualify.
     TooManyCandidates,
+    /// Only its name leads the call to a method of the project, and the
+    /// language's own types have a method of that name too.
+    LibraryMethod,
     /// The target is outside the project: a library value or import, a
     /// literal, a member a typed receiver's class does not declare.
     Library,
@@ -143,6 +150,10 @@ pub struct CallResolutionStats {
     pub linked: usize,
     /// Call sites more than [`MAX_AMBIGUOUS_TARGETS`] symbols qualify for.
     pub too_many_candidates: usize,
+    /// Call sites that only a name leads to a method of the project, a name
+    /// that the language's own types have a method of too.
+    #[serde(default)]
+    pub library_method: usize,
     /// Call sites whose target is outside the project.
     pub library: usize,
     /// Call sites through a parameter, variable or callback.
@@ -151,19 +162,19 @@ pub struct CallResolutionStats {
     pub unresolved: usize,
     /// Call sites outside every function (module-level code).
     pub no_caller: usize,
-    /// Unlinked call sites (too many candidates, or a project name nothing
-    /// in scope binds), per family and name: calls those symbols may
-    /// receive that no edge shows. Derived from
-    /// [`unlinked_by_caller`](Self::unlinked_by_caller) (its
-    /// [`UnlinkedReason::TooManyCandidates`] and
-    /// [`UnlinkedReason::NotInScope`] entries), so dropping a file's entries
+    /// Unlinked call sites (too many candidates, a library method's name, or
+    /// a project name nothing in scope binds), per family and name: calls
+    /// those symbols may receive that no edge shows. Derived from
+    /// [`unlinked_by_caller`](Self::unlinked_by_caller) (all its entries but
+    /// [`UnlinkedReason::ThroughVariable`]), so dropping a file's entries
     /// after an incremental re-index drops its call sites here too (#169).
     #[serde(default)]
     pub unlinked_by_name: BTreeMap<String, BTreeMap<String, usize>>,
     /// The call sites each caller makes that got no edge but may reach
     /// project code, per file and caller qualified name (#169): more than
-    /// [`MAX_AMBIGUOUS_TARGETS`] candidates, a name a project symbol has
-    /// that nothing in scope binds, a call through a variable, parameter or
+    /// [`MAX_AMBIGUOUS_TARGETS`] candidates, a name that library types have
+    /// a method of too, a name a project symbol has that nothing in scope
+    /// binds, a call through a variable, parameter or
     /// callback. A walk over CALLS edges does not follow them; the tools
     /// name them as places a flow may continue unseen. Library calls are
     /// not recorded.
@@ -204,6 +215,9 @@ pub struct UnlinkedCall {
 pub enum UnlinkedReason {
     /// More than [`MAX_AMBIGUOUS_TARGETS`] symbols qualify.
     TooManyCandidates,
+    /// The language's own types have a method of that name too, and nothing
+    /// says which type the receiver has. Mostly it is one of those.
+    LibraryMethod,
     /// A project symbol has the name, but nothing in scope binds it.
     NotInScope,
     /// A call through a parameter, local variable, field or callback.
@@ -217,6 +231,7 @@ impl UnlinkedReason {
             UnlinkedReason::TooManyCandidates => {
                 format!("more than {MAX_AMBIGUOUS_TARGETS} candidates")
             }
+            UnlinkedReason::LibraryMethod => "the name of a library method".to_string(),
             UnlinkedReason::NotInScope => "name not bound in scope".to_string(),
             UnlinkedReason::ThroughVariable => "through a variable or callback".to_string(),
         }
@@ -226,6 +241,7 @@ impl UnlinkedReason {
     fn of(reason: Unlinked, has_namesake: bool) -> Option<Self> {
         match reason {
             Unlinked::TooManyCandidates => Some(UnlinkedReason::TooManyCandidates),
+            Unlinked::LibraryMethod => Some(UnlinkedReason::LibraryMethod),
             Unlinked::Unresolved if has_namesake => Some(UnlinkedReason::NotInScope),
             Unlinked::ThroughVariable => Some(UnlinkedReason::ThroughVariable),
             Unlinked::Unresolved | Unlinked::Library => None,
@@ -240,6 +256,7 @@ impl CallResolutionStats {
     /// Call sites that got no edge, for any reason.
     pub fn unlinked(&self) -> usize {
         self.too_many_candidates
+            + self.library_method
             + self.library
             + self.through_variable
             + self.unresolved
@@ -297,10 +314,12 @@ impl CallResolutionStats {
     pub fn summary(&self) -> String {
         format!(
             "{} call sites linked; {} not: {} with more than {MAX_AMBIGUOUS_TARGETS} candidates, \
-             {} into libraries, {} through variables, {} with nothing in scope, {} outside any function",
+             {} by the name of a library method, {} into libraries, {} through variables, \
+             {} with nothing in scope, {} outside any function",
             self.linked,
             self.unlinked(),
             self.too_many_candidates,
+            self.library_method,
             self.library,
             self.through_variable,
             self.unresolved,
@@ -311,6 +330,7 @@ impl CallResolutionStats {
     fn count(&mut self, reason: Unlinked) {
         match reason {
             Unlinked::TooManyCandidates => self.too_many_candidates += 1,
+            Unlinked::LibraryMethod => self.library_method += 1,
             Unlinked::Library => self.library += 1,
             Unlinked::ThroughVariable => self.through_variable += 1,
             Unlinked::Unresolved => self.unresolved += 1,
@@ -326,10 +346,7 @@ impl CallResolutionStats {
                 continue;
             };
             for call in callers.values().flatten() {
-                if matches!(
-                    call.reason,
-                    UnlinkedReason::TooManyCandidates | UnlinkedReason::NotInScope
-                ) {
+                if call.reason != UnlinkedReason::ThroughVariable {
                     *names
                         .entry(family.to_string())
                         .or_default()
@@ -952,21 +969,31 @@ impl CallResolver {
             0 => Err(Unlinked::Unresolved),
             // The name says too little: no edge.
             n if n > MAX_AMBIGUOUS_TARGETS => Err(Unlinked::TooManyCandidates),
-            _ => self.without_stand_ins(site, targets),
+            _ => self.without_stand_ins(site, call, targets),
         }
     }
 
-    /// `targets` without test code that only its name led to, if the call is
-    /// in product code. That calls no tests: it means the library's `items` or
-    /// `read_text` that a test has a stand-in for.
+    /// `targets` without test code that only its name led to and that the call
+    /// does not reach. Product code calls no tests: it means the library's
+    /// `filter_by` that a test has a stand-in for. A test means that too, unless
+    /// the stand-in is in its own file or in a helper.
     ///
     /// Left out only now, after the stand-ins have counted as candidates. A
     /// name they have is often a library's, so a method of the product that
     /// shares it is no more certain a target than before.
-    fn without_stand_ins(&self, site: &Site, mut targets: Vec<(DefId, CallResolution)>) -> Targets {
-        if !site.caller.is_some_and(|caller| self.defs[caller].is_test) {
-            targets.retain(|&(id, how)| how > CallResolution::NameMatch || !self.defs[id].is_test);
-        }
+    fn without_stand_ins(
+        &self,
+        site: &Site,
+        call: &CallReference,
+        mut targets: Vec<(DefId, CallResolution)>,
+    ) -> Targets {
+        let in_test = site.caller.is_some_and(|caller| self.defs[caller].is_test);
+        targets.retain(|&(id, how)| {
+            let def = &self.defs[id];
+            let is_of_other_tests =
+                call.form == CallForm::Member && def.file != site.file && is_test_module(&def.file);
+            how > CallResolution::NameMatch || !def.is_test || (in_test && !is_of_other_tests)
+        });
         if targets.is_empty() {
             return Err(Unlinked::Unresolved);
         }
@@ -1310,15 +1337,19 @@ impl CallResolver {
     }
 
     /// Any method named `name` in the caller's language family: the call is
-    /// on a receiver whose type is not known.
+    /// on a receiver whose type is not known. None if the language's own types
+    /// have one too: they are what most values are.
     fn methods_named(&self, site: &Site, name: &str) -> Targets {
-        let methods = self
+        let methods: Vec<DefId> = self
             .named(name)
             .filter(|&id| {
                 let def = &self.defs[id];
                 def.family == site.family && def.kind == SymbolKind::Method
             })
             .collect();
+        if !methods.is_empty() && is_library_method(site.family, name) {
+            return Err(Unlinked::LibraryMethod);
+        }
         Ok(pick(methods, CallResolution::NameMatch))
     }
 
@@ -1975,12 +2006,12 @@ mod tests {
         let few = MAX_AMBIGUOUS_TARGETS.max(2);
         let mut symbols = vec![function("src/a.py", "main", (1, 9))];
         for i in 0..few {
-            symbols.push(method(&format!("src/m{i}.py"), "C.get", (1, 2)));
+            symbols.push(method(&format!("src/m{i}.py"), "C.fetch", (1, 2)));
         }
         let mut resolver = resolver(&symbols);
         declare_unknown(&mut resolver, "src/a.py", &["x"]);
-        let get = member("src/a.py", 2, "main", vec![ident("x")], "get");
-        let found = edges(&mut resolver, std::slice::from_ref(&get));
+        let fetch = member("src/a.py", 2, "main", vec![ident("x")], "fetch");
+        let found = edges(&mut resolver, std::slice::from_ref(&fetch));
         if MAX_AMBIGUOUS_TARGETS >= 2 {
             assert_eq!(found.len(), few);
             assert!(found.iter().all(|(_, _, label)| *label == "ambiguous"));
@@ -1988,16 +2019,53 @@ mod tests {
             assert!(found.is_empty());
         }
 
-        symbols.push(method("src/too_many.py", "C.get", (1, 2)));
+        symbols.push(method("src/too_many.py", "C.fetch", (1, 2)));
         for i in few..=MAX_AMBIGUOUS_TARGETS {
-            symbols.push(method(&format!("src/n{i}.py"), "C.get", (1, 2)));
+            symbols.push(method(&format!("src/n{i}.py"), "C.fetch", (1, 2)));
         }
         let mut resolver = self::resolver(&symbols);
         declare_unknown(&mut resolver, "src/a.py", &["x"]);
-        assert!(edges(&mut resolver, &[get]).is_empty());
+        assert!(edges(&mut resolver, &[fetch]).is_empty());
     }
 
-    /// Product code calls a library's `items`, not the only method of that
+    /// `payload.items()` is a dict's, also when one class of the project has
+    /// `items`. A known type decides as ever.
+    #[test]
+    fn the_name_of_a_library_method_alone_links_nothing() {
+        let mut resolver = resolver(&[
+            function("src/a.py", "main", (1, 9)),
+            class("src/cart.py", "Cart", (1, 9)),
+            method("src/cart.py", "Cart.items", (2, 3)),
+            method("src/cart.py", "Cart.check_out", (4, 5)),
+        ]);
+        resolver.register_file(
+            "src/a.py",
+            &[import("Cart", "src.cart", Some("Cart"))],
+            &[],
+            &[
+                binding("payload", (1, 9), BindingValue::Unknown),
+                binding("cart", (1, 9), BindingValue::Type("Cart".to_string())),
+            ],
+            &[],
+        );
+        let on = |receiver, name| member("src/a.py", 2, "main", vec![ident(receiver)], name);
+        let to_cart = |name, how| edge("src/a.py::main", name, how);
+        assert!(edges(&mut resolver, &[on("payload", "items")]).is_empty());
+        // Whoever asks for the callers of `Cart.items` is told of the call.
+        assert_eq!(resolver.stats().library_method, 1);
+        assert_eq!(resolver.stats().unlinked_named("python", "items"), 1);
+
+        let calls = [on("payload", "check_out"), on("cart", "items")];
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [
+                to_cart("src/cart.py::Cart.check_out", "name-match"),
+                to_cart("src/cart.py::Cart.items", "exact"),
+            ]
+        );
+    }
+
+    /// Product code calls a library's `filter_by`, not the only method of that
     /// name in the project, which a test has as a stand-in.
     #[test]
     fn a_name_alone_does_not_link_product_code_to_a_test() {
@@ -2009,16 +2077,16 @@ mod tests {
             function("src/a.py", "main", (1, 9)),
             method("src/feed.py", "Feed.fetch_page", (1, 2)),
             in_test(function("tests/test_a.py", "test_main", (1, 9))),
-            in_test(method("tests/test_a.py", "FakeRecord.items", (11, 12))),
+            in_test(method("tests/test_a.py", "FakeQuery.filter_by", (11, 12))),
             in_test(method("tests/test_feed.py", "StubFeed.fetch_page", (1, 2))),
         ]);
         declare_unknown(&mut resolver, "src/a.py", &["x"]);
         declare_unknown(&mut resolver, "tests/test_a.py", &["x"]);
         let on_x = |file, caller, name| member(file, 2, caller, vec![ident("x")], name);
         let calls = [
-            on_x("src/a.py", "main", "items"),
+            on_x("src/a.py", "main", "filter_by"),
             on_x("src/a.py", "main", "fetch_page"),
-            on_x("tests/test_a.py", "test_main", "items"),
+            on_x("tests/test_a.py", "test_main", "filter_by"),
         ];
         assert_eq!(
             edges(&mut resolver, &calls),
@@ -2031,9 +2099,36 @@ mod tests {
                 ),
                 edge(
                     "tests/test_a.py::test_main",
-                    "tests/test_a.py::FakeRecord.items",
+                    "tests/test_a.py::FakeQuery.filter_by",
                     "name-match"
                 ),
+            ]
+        );
+    }
+
+    /// The stand-in in one test file is not what the tests of another call.
+    /// What `conftest.py` and helpers define is there for all of them.
+    #[test]
+    fn a_name_alone_does_not_link_a_test_to_the_stand_in_of_another() {
+        let in_test = |mut symbol: CodeSymbol| {
+            symbol.metadata = Some(r#"{"test":true}"#.to_string());
+            symbol
+        };
+        let mut resolver = resolver(&[
+            in_test(function("tests/test_a.py", "test_main", (1, 9))),
+            in_test(method("tests/test_b.py", "FakeQuery.filter_by", (1, 2))),
+            in_test(method("tests/conftest.py", "Session.log_in", (1, 2))),
+            in_test(method("tests/servers.py", "MailServer.last_mail", (1, 2))),
+        ]);
+        declare_unknown(&mut resolver, "tests/test_a.py", &["x"]);
+        let calls = ["filter_by", "log_in", "last_mail"]
+            .map(|name| member("tests/test_a.py", 2, "test_main", vec![ident("x")], name));
+        let to = |target| edge("tests/test_a.py::test_main", target, "name-match");
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [
+                to("tests/conftest.py::Session.log_in"),
+                to("tests/servers.py::MailServer.last_mail"),
             ]
         );
     }
@@ -2091,8 +2186,8 @@ mod tests {
     fn one_edge_per_pair_with_the_strongest_label() {
         let mut resolver = resolver(&[
             function("src/main.rs", "run", (1, 9)),
-            method("src/a.rs", "Repo.get", (1, 2)),
-            method("src/b.rs", "Cache.get", (1, 2)),
+            method("src/a.rs", "Repo.fetch", (1, 2)),
+            method("src/b.rs", "Cache.fetch", (1, 2)),
         ]);
         resolver.register_file(
             "src/main.rs",
@@ -2103,23 +2198,23 @@ mod tests {
         );
         declare_unknown(&mut resolver, "src/main.rs", &["x"]);
         let calls = [
-            member("src/main.rs", 2, "run", vec![ident("x")], "get"),
+            member("src/main.rs", 2, "run", vec![ident("x")], "fetch"),
             CallReference {
                 form: CallForm::Unknown,
                 chain: Some(vec![
                     ident("Repo"),
-                    ExpressionStep::Field("get".into()),
+                    ExpressionStep::Field("fetch".into()),
                     ExpressionStep::Call,
                 ]),
-                ..call("src/main.rs", 5, "run", "get", CallForm::Unknown)
+                ..call("src/main.rs", 5, "run", "fetch", CallForm::Unknown)
             },
         ];
         let rels = resolver.resolve_calls(&calls, "repo");
         let to_repo = rels
             .iter()
-            .find(|r| r.target_uid == "src/a.rs::Repo.get")
+            .find(|r| r.target_uid == "src/a.rs::Repo.fetch")
             .unwrap();
-        assert_eq!(rels.len(), 2, "line 2 links both get methods");
+        assert_eq!(rels.len(), 2, "line 2 links both fetch methods");
         assert_eq!(to_repo.metadata, "line:5;resolved:exact");
     }
 
@@ -2211,7 +2306,8 @@ mod tests {
 
     /// `repo: Repository` makes `repo.add()` Repository.add, not Order.add;
     /// `user = User(...)` makes `user.save()` User.save; a list's `.get()`
-    /// is nobody's; an untyped receiver falls back to the method name.
+    /// is nobody's; an untyped receiver falls back to the method name, unless
+    /// a set has that method too.
     #[test]
     fn declared_and_constructed_receivers_select_the_class() {
         let mut resolver = python_shop();
@@ -2232,6 +2328,13 @@ mod tests {
                 vec![ident("thing")],
                 "add",
             ),
+            member(
+                "shop/service.py",
+                7,
+                "register",
+                vec![ident("thing")],
+                "save",
+            ),
         ];
         assert_eq!(
             edges(&mut resolver, &calls),
@@ -2243,18 +2346,13 @@ mod tests {
                 ),
                 edge(
                     "shop/service.py::register",
-                    "shop/models.py::Order.add",
+                    "shop/models.py::Order.save",
                     "ambiguous"
                 ),
                 edge(
                     "shop/service.py::register",
                     "shop/models.py::User.save",
                     "exact"
-                ),
-                edge(
-                    "shop/service.py::register",
-                    "shop/storage.py::Repository.add",
-                    "ambiguous"
                 ),
             ]
         );
@@ -3066,8 +3164,9 @@ mod tests {
             function("app.py", "helper", (30, 31)),
         ];
         for i in 0..3 {
-            symbols.push(method(&format!("m{i}.py"), "C.get", (1, 2)));
+            symbols.push(method(&format!("m{i}.py"), "C.fetch", (1, 2)));
         }
+        symbols.push(method("cache.py", "Cache.get", (1, 2)));
         let mut resolver = resolver(&symbols);
         resolver.register_file(
             "app.py",
@@ -3081,6 +3180,7 @@ mod tests {
         );
         let calls = [
             call("app.py", 2, "main", "helper", CallForm::Bare),
+            member("app.py", 3, "main", vec![ident("x")], "fetch"),
             member("app.py", 3, "main", vec![ident("x")], "get"),
             member("app.py", 4, "main", vec![ident("json")], "loads"),
             call("app.py", 5, "main", "callback", CallForm::Bare),
@@ -3093,21 +3193,23 @@ mod tests {
             (
                 stats.linked,
                 stats.too_many_candidates,
+                stats.library_method,
                 stats.library,
                 stats.through_variable,
                 stats.unresolved,
                 stats.no_caller
             ),
-            (1, 1, 1, 1, 1, 1)
+            (1, 1, 1, 1, 1, 1, 1)
         );
-        assert_eq!(stats.unlinked(), 5);
+        assert_eq!(stats.unlinked(), 6);
+        assert_eq!(stats.unlinked_named("python", "fetch"), 1);
         assert_eq!(stats.unlinked_named("python", "get"), 1);
         assert_eq!(
             stats.unlinked_named("python", "print"),
             0,
             "no project symbol is named print"
         );
-        assert!(stats.summary().starts_with("1 call sites linked; 5 not"));
+        assert!(stats.summary().starts_with("1 call sites linked; 6 not"));
         // Per caller: the calls that may reach project code, in line order;
         // not the library call (`json.loads`) or the built-in (`print`).
         let reasons: Vec<(&str, u32, UnlinkedReason)> = stats
@@ -3118,7 +3220,8 @@ mod tests {
         assert_eq!(
             reasons,
             [
-                ("get", 3, UnlinkedReason::TooManyCandidates),
+                ("fetch", 3, UnlinkedReason::TooManyCandidates),
+                ("get", 3, UnlinkedReason::LibraryMethod),
                 ("callback", 5, UnlinkedReason::ThroughVariable),
             ]
         );
@@ -3127,7 +3230,7 @@ mod tests {
         // record without it still reads.
         let json = serde_json::to_string(stats).unwrap();
         assert!(
-            json.contains(r#""n":"get","l":3,"r":"too-many-candidates""#),
+            json.contains(r#""n":"fetch","l":3,"r":"too-many-candidates""#),
             "{json}"
         );
         let back: CallResolutionStats = serde_json::from_str(&json).unwrap();
