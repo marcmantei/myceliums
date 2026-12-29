@@ -18,7 +18,7 @@ cargo install myc
 ```
 
 To pin an exact version rather than tracking the latest release, add
-`--version 0.3.2 --locked`.
+`--version 0.4.0 --locked`.
 
 ### Option B: Homebrew
 
