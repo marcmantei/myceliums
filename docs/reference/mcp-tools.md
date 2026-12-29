@@ -569,17 +569,30 @@ and what does not:
 
 ### `find_dead_code`
 
-Which functions and methods are never called? Lists the functions and methods
-that nothing calls or uses without a call (#220) and that implement no called
-method (dispatch, #190). A candidate list, not proof: entry points,
-implementations of library interfaces and calls the resolver missed look
-unused too. Structured result (`DeadCodeOutput`).
+Which functions and methods does nothing use? Lists those that nothing calls or
+uses without a call (#220) and that implement no called method (dispatch, #190).
+Structured result (`DeadCodeOutput`).
+
+The surest come first (#251): the functions whose name occurs nowhere else in
+the project's files (`mentions: 0`) and that have no decorator, then such
+methods. The files are read when you ask, configuration and documentation
+included; hidden ones and build directories are not. It stays a list of
+candidates, not proof. A library may call a method by a name that only the
+library contains, such as `disconnectedCallback`. For the others, something may
+use the function by its name (`mentions` says how often it occurs), its
+decorator may hand it on (`decorators`, for example `@app.errorhandler(404)`),
+or the resolver missed a call.
+
+[Test code](#test-code) is left out, because only its runner calls it;
+`tests_left_out` says how many functions that are. The methods that Python calls
+itself (`__enter__`) are never listed.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `repo_id` | string | no | working directory | Repository ID |
 | `path` | string | no | | Only this file, or files under this directory: repository-relative or absolute inside the repository, `./` and a trailing `/` allowed; a unique file suffix (`util.go`) names that file. A path that matches no indexed file or directory is an `isError` result, never an empty list |
 | `exclude_patterns` | string | no | | Comma-separated substrings; names containing one are skipped |
+| `include_tests` | bool | no | `false` | Also list test code |
 | `limit` / `offset` | integer | no | `20` / `0` | Page (max 200) |
 
 ### `analyze`

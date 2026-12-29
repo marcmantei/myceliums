@@ -526,13 +526,15 @@ pub struct GetSymbolDefinitionParams {
     pub symbol_name: String,
 }
 
-#[derive(Deserialize, schemars::JsonSchema, Default)]
+#[derive(Clone, Deserialize, schemars::JsonSchema, Default)]
 pub struct FindDeadCodeParams {
     pub repo_id: Option<String>,
     /// Only under this repository-relative file or directory
     pub path: Option<String>,
-    /// Comma-separated name substrings to skip (known entry points)
+    /// Comma-separated name parts to skip
     pub exclude_patterns: Option<String>,
+    /// Also list test code
+    pub include_tests: Option<bool>,
     /// Page size (default 20)
     #[schemars(range(min = 1, max = 200))]
     pub limit: Option<usize>,

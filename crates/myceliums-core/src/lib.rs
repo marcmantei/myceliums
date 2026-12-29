@@ -173,6 +173,7 @@ pub mod text;
 /// Timing of the analysis phases.
 pub mod timing;
 pub mod tokenize;
+pub mod unused;
 pub mod watch;
 pub mod wiki_export;
 

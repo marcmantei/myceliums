@@ -354,7 +354,7 @@ named after the questions agents ask, marked to load up front in Claude Code
 | `find_callees` | What does X call? |
 | `impact_of_change` | What breaks if I change this symbol, this file, or my uncommitted diff? |
 | `trace_flow` | How does control get from A to B? (call chains) |
-| `find_dead_code` | Which functions are never called? (optionally under a path) |
+| `find_dead_code` | Which functions does nothing use? (the surest first, optionally under a path) |
 | `list_repos` | Which repositories are indexed, under which `repo_id`? |
 | `analyze` | Index a project (cache-aware, `force: true` to rebuild) |
 

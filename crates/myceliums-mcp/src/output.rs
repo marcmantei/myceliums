@@ -521,8 +521,11 @@ pub struct SymbolDefinitionOutput {
 pub struct DeadCodeOutput {
     /// How current the index is.
     pub index_status: String,
+    /// The surest first: functions whose name occurs nowhere else, then such methods.
     pub symbols: Vec<DeadCodeItem>,
     pub total_count: u32,
+    /// Functions in test code that nothing calls; include_tests lists them.
+    pub tests_left_out: u32,
     /// Set when results were cut: how to fetch the next page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -537,6 +540,30 @@ pub struct DeadCodeItem {
     pub start_line: u32,
     pub end_line: u32,
     pub signature: String,
+    /// How often the name occurs elsewhere in the project's files; absent if
+    /// they cannot be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<u32>,
+    /// Decorators or attributes, which may hand it on to its caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
+}
+
+impl From<myceliums_core::unused::Unused<'_>> for DeadCodeItem {
+    fn from(unused: myceliums_core::unused::Unused<'_>) -> Self {
+        let symbol = unused.symbol;
+        Self {
+            name: symbol.name.clone(),
+            qualified_name: symbol.qualified_name.clone(),
+            kind: symbol.kind.to_string(),
+            file_path: symbol.file_path.clone(),
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            signature: symbol.signature.clone(),
+            mentions: unused.mentions.map(|count| count as u32),
+            decorators: unused.decorators,
+        }
+    }
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
