@@ -157,10 +157,52 @@ pub fn is_process_alive(pid: u32) -> bool {
 }
 
 /// Whether a process with this PID exists.
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn is_process_alive(pid: u32) -> bool {
-    // On Unix, kill(pid, 0) checks if the process exists without sending a signal.
-    // A return code of 0 means the process is alive.
+    use std::ffi::c_void;
+
+    if pid == 0 {
+        return false;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    // SAFETY: `OpenProcess` takes only scalar arguments and returns either null
+    // on failure or a process handle closed unconditionally below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // Access denied means the process exists, just under another user or
+        // elevation level; treat it as alive so its lock is not taken for stale.
+        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    }
+
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is a valid non-null process handle opened with
+    // `PROCESS_QUERY_LIMITED_INFORMATION`, and `exit_code` is a valid writable
+    // pointer. `CloseHandle` releases `handle` unconditionally before returning.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && exit_code == STILL_ACTIVE
+}
+
+/// Whether a process with this PID exists.
+#[cfg(not(any(unix, windows)))]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // Fallback for platforms that are neither Unix nor Windows.
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdout(std::process::Stdio::null())
@@ -227,7 +269,131 @@ mod tests {
     fn liveness_of_this_and_of_a_dead_process() {
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(99_999_999));
+        assert!(!is_process_alive(u32::MAX));
         assert!(!is_process_alive(0));
+    }
+
+    #[test]
+    fn live_child_blocks_lock_until_it_exits() {
+        use std::process::{Command, Stdio};
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path();
+        let lock_dir = locks_dir(data_dir);
+        fs::create_dir_all(&lock_dir).unwrap();
+
+        #[cfg(windows)]
+        let mut child = Command::new("findstr")
+            .arg("x")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper child process");
+
+        #[cfg(not(windows))]
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper child process");
+
+        let child_pid = child.id();
+        assert!(
+            is_process_alive(child_pid),
+            "running child process (PID {child_pid}) must report alive"
+        );
+
+        let path = lock_path(data_dir, "child-repo");
+        fs::write(&path, format!("{child_pid}\n2026-01-01T00:00:00Z")).unwrap();
+
+        // While the child is running, its lock must not be treated as stale.
+        let outcome = AnalysisLock::acquire(data_dir, "child-repo").unwrap();
+        assert!(
+            matches!(outcome, LockOutcome::AlreadyRunning { pid } if pid == child_pid),
+            "live child lock must block acquire"
+        );
+        assert_eq!(
+            parse_lock_pid(&fs::read_to_string(&path).unwrap()),
+            Some(child_pid)
+        );
+
+        // Close stdin so the child exits cleanly, then reap it while keeping
+        // `child` alive (on Windows this retains a handle so `OpenProcess`
+        // still succeeds and `GetExitCodeProcess` must distinguish exit != STILL_ACTIVE).
+        drop(child.stdin.take());
+        let _ = child.wait().expect("wait for child exit");
+        assert!(
+            !is_process_alive(child_pid),
+            "exited child process (PID {child_pid}) must report dead while handle is still open"
+        );
+
+        // Drop the `Child` handle as well and confirm it stays dead and stale
+        // lock cleanup now succeeds.
+        drop(child);
+        assert!(
+            !is_process_alive(child_pid),
+            "exited child process (PID {child_pid}) must report dead after handle drop"
+        );
+
+        let outcome2 = AnalysisLock::acquire(data_dir, "child-repo").unwrap();
+        assert!(
+            matches!(outcome2, LockOutcome::Acquired(_)),
+            "stale lock from exited child must be cleaned up"
+        );
+        assert_eq!(
+            parse_lock_pid(&fs::read_to_string(&path).unwrap()),
+            Some(std::process::id())
+        );
+    }
+
+    #[test]
+    fn concurrent_acquire_respects_live_lock() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+
+        let holder = match AnalysisLock::acquire(&data_dir, "concurrent-repo").unwrap() {
+            LockOutcome::Acquired(lock) => lock,
+            LockOutcome::AlreadyRunning { pid } => {
+                panic!("initial lock unexpectedly held by PID {pid}")
+            }
+        };
+
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let dir = data_dir.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                AnalysisLock::acquire(&dir, "concurrent-repo").unwrap()
+            }));
+        }
+
+        let my_pid = std::process::id();
+        for h in handles {
+            let outcome = h.join().unwrap();
+            assert!(
+                matches!(outcome, LockOutcome::AlreadyRunning { pid } if pid == my_pid),
+                "concurrent acquirer must observe the live holder"
+            );
+        }
+
+        // Lock file must still exist and belong to the original holder.
+        let path = lock_path(&data_dir, "concurrent-repo");
+        assert_eq!(
+            parse_lock_pid(&fs::read_to_string(&path).unwrap()),
+            Some(my_pid)
+        );
+
+        drop(holder);
+        let after = AnalysisLock::acquire(&data_dir, "concurrent-repo").unwrap();
+        assert!(matches!(after, LockOutcome::Acquired(_)));
     }
 
     #[test]
