@@ -5,8 +5,10 @@
 # until someone runs this again.
 set -euo pipefail
 
-# Not on an external disk: macOS keeps programs of launchd away from those. Not in
-# a home directory: jobs can see the names in every directory above this one.
+# Not on an external disk: macOS keeps programs of launchd away from those. An app
+# may ask for access, but then only the sandbox would stand between a job and
+# everything on that disk. Not in a home directory: jobs can see the names in
+# every directory above this one.
 # Spotlight indexes nothing in a directory with this ending.
 state=/Users/Shared/myceliums-macos-runner.noindex
 source=$(cd "$(dirname "$0")" && pwd)

@@ -38,9 +38,15 @@ SWITCH = "MACOS_RUNNER"
 ASK_SECONDS = 30
 # A runner that got no job in this time will not get one (the run was cancelled).
 PICKUP_SECONDS = 180
-CACHE_LIMIT_GB = 30
+# How long the runner may take to tell GitHub that its job has ended before its time.
+SIGN_OFF_SECONDS = 30
+# What stays free on the disk of the Mac, whatever a job does.
+KEPT_FREE_GB = 15
+# What a job writes if it has to build the dependencies too (23 GB in December 2026).
+JOB_GB = 25
+CACHE_LIMIT_GB = 15
 # How many crates a job compiles, and how many tests of a program it runs, at once.
-AT_ONCE = "6"
+AT_ONCE = "4"
 KEPT_LOGS = 30
 
 SANDBOX_PROFILE = Path(__file__).resolve().parent / "sandbox.sb"
@@ -127,6 +133,24 @@ kill -KILL 0
     path.chmod(0o700)
 
 
+def write_cleanup_hook(path: Path) -> None:
+    """The script the runner starts after a job's last step, also if one failed.
+
+    It deletes what the job built from this repository, three quarters of the
+    build cache: the test programs hold half a gigabyte each. The next job
+    builds them again in any case, see `job_environment`. cargo cleans one
+    profile at a time. A job without a checkout or cargo has nothing to delete,
+    and that is no reason for it to fail.
+    """
+    path.write_text("""#!/bin/bash
+cd "$GITHUB_WORKSPACE" || exit 0
+for profile in dev release; do
+  cargo clean --workspace --profile "$profile" || true
+done
+""")
+    path.chmod(0o700)
+
+
 def listening_ports(netstat_output: str) -> set[int]:
     """The ports in the output of `netstat -an -p tcp` that programs listen on."""
     sockets = (line.split() for line in netstat_output.splitlines())
@@ -201,7 +225,8 @@ def job_environment(state: Path) -> dict[str, str]:
 
     `cargo`, `rustup` and `target` stay from job to job. The checkout does not:
     its files are always newer than what cargo built before, so cargo builds
-    this repository's crates again and only reuses the dependencies.
+    this repository's crates again and only reuses the dependencies. That is why
+    only those stay in `target`.
     """
     tools, sdk = developer_tools()
     return {
@@ -247,26 +272,64 @@ def install_software(state: Path) -> Path:
     return software
 
 
+def free_gb(state: Path) -> float:
+    return shutil.disk_usage(state).free / 2**30
+
+
+def has_room(state: Path) -> bool:
+    """Whether the disk has room for a job. If not, the build cache goes first."""
+    needed = KEPT_FREE_GB + JOB_GB
+    cache = state / "target"
+    if free_gb(state) < needed and cache.exists():
+        log(f"{free_gb(state):.0f} GB are free, a job needs {needed}: deleting the build cache")
+        shutil.rmtree(cache)
+    return free_gb(state) >= needed
+
+
 def prepare_directories(state: Path) -> Path:
     """A new runner directory, home and temporary directory for one job."""
     software = install_software(state)
     for name in ("runner", "home", "tmp"):
         shutil.rmtree(state / name, ignore_errors=True)
-    for name in ("home", "tmp", "cargo", "rustup", "target", "tool-cache", "logs"):
+    # Not `target`: cargo creates it and marks it as a cache, and only then cleans it.
+    for name in ("home", "tmp", "cargo", "rustup", "tool-cache", "logs"):
         (state / name).mkdir(exist_ok=True)
-    size = int(subprocess.run(["du", "-sk", state / "target"], capture_output=True, text=True,
-                              check=True).stdout.split()[0]) / 2**20
-    if size > CACHE_LIMIT_GB:
-        log(f"the build cache has {size:.0f} GB, starting a new one")
-        shutil.rmtree(state / "target")
-        (state / "target").mkdir()
+    cache = state / "target"
+    if cache.exists():
+        size = int(subprocess.run(["du", "-sk", cache], capture_output=True, text=True,
+                                  check=True).stdout.split()[0]) / 2**20
+        if size > CACHE_LIMIT_GB:
+            log(f"the build cache has {size:.0f} GB, starting a new one")
+            shutil.rmtree(cache)
     # A clone shares its blocks with the original: no copying.
     subprocess.run(["cp", "-Rc", software, state / "runner"], check=True)
     return state / "runner"
 
 
+def wait_for_end(process: subprocess.Popen, state: Path, admitted: Path) -> None:
+    """Until the runner has ended, or has to: it got no job, or its job fills the disk."""
+    started = time.monotonic()
+    while process.poll() is None:
+        if not admitted.exists() and time.monotonic() - started > PICKUP_SECONDS:
+            return
+        if free_gb(state) < KEPT_FREE_GB:
+            log(f"giving the job up: less than {KEPT_FREE_GB} GB are free")
+            return
+        time.sleep(1)
+
+
 def stop(process: subprocess.Popen, state: Path) -> None:
-    """Ends the runner and everything it started, also what left its process group."""
+    """Ends the runner and everything it started, also what left its process group.
+
+    One that still runs gets a Ctrl-C first: it then tells GitHub that its job
+    has failed. Of a runner that is just gone, GitHub learns much later.
+    """
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGINT)
+        try:
+            process.wait(timeout=SIGN_OFF_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -306,19 +369,23 @@ def run_job(state: Path, run: dict, lasting: set[int]) -> bool:
     """
     runner = prepare_directories(state)
     admitted = runner / ".admitted"
-    hook = state / "admit-job.sh"
+    admission_hook = state / "admit-job.sh"
+    cleanup_hook = state / "clean-up-after-job.sh"
     profile = state / "job.sb"
-    write_admission_hook(hook, run, admitted)
+    write_admission_hook(admission_hook, run, admitted)
+    write_cleanup_hook(cleanup_hook)
     write_sandbox_profile(profile, lasting)
     name = f"{label_of(run)}-{secrets.token_hex(3)}"
     registration = github("actions/runners/generate-jitconfig", method="POST", body={
         "name": name, "runner_group_id": 1, "labels": [label_of(run)], "work_folder": "_work"})
     environment = job_environment(state)
-    environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(hook)
+    environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(admission_hook)
+    environment["ACTIONS_RUNNER_HOOK_JOB_COMPLETED"] = str(cleanup_hook)
     # The runner takes it out of its environment before it starts a job.
     environment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = registration["encoded_jit_config"]
     log(f"runner {name} for {run['event']} of {run['head_branch']}: {run['html_url']}")
     (state / "logs" / name).mkdir()
+    started = time.monotonic()
     process = None
     try:
         with (state / "logs" / name / "runner.log").open("w") as output:
@@ -326,11 +393,7 @@ def run_job(state: Path, run: dict, lasting: set[int]) -> bool:
                 ["/usr/bin/sandbox-exec", "-f", str(profile), "-D", f"STATE={state}", str(runner / "run.sh")],
                 cwd=runner, env=environment, stdin=subprocess.DEVNULL, stdout=output,
                 stderr=subprocess.STDOUT, start_new_session=True)
-        started = time.monotonic()
-        while process.poll() is None:
-            if not admitted.exists() and time.monotonic() - started > PICKUP_SECONDS:
-                break
-            time.sleep(1)
+        wait_for_end(process, state, admitted)
         got_job = admitted.exists()
     finally:
         if process is not None:
@@ -353,38 +416,49 @@ def forget_leftovers() -> None:
             forget_runner(runner["id"])
 
 
-def take_jobs(switch_on: bool) -> None:
-    """Sets or removes the repository variable that sends the jobs to this Mac."""
-    if not switch_on:
-        github(f"actions/variables/{SWITCH}", method="DELETE")
-        return
-    try:
-        github("actions/variables", method="POST", body={"name": SWITCH, "value": LABEL})
-    except subprocess.CalledProcessError as error:
-        if "HTTP 409" not in error.stderr:  # 409: it exists
-            raise
+class Switch:
+    """The repository variable that sends the macOS jobs to this Mac."""
+
+    def __init__(self) -> None:
+        # Not known: an earlier process may have left it behind.
+        self.on = None
+
+    def turn(self, on: bool, reason: str) -> None:
+        if on is self.on:
+            return
+        try:
+            if on:
+                github("actions/variables", method="POST", body={"name": SWITCH, "value": LABEL})
+            else:
+                github(f"actions/variables/{SWITCH}", method="DELETE")
+        except subprocess.CalledProcessError as error:
+            # 409: it is there already. 404: it is gone already.
+            if ("HTTP 409" if on else "HTTP 404") not in error.stderr:
+                raise
+        self.on = on
+        log(f"{'taking' if on else 'not taking'} the macOS jobs of {REPOSITORY}: {reason}")
 
 
 def serve(state: Path) -> None:
     with (state / "serving.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        log(f"working in {state}")
         forget_leftovers()
-        take_jobs(True)
-        log(f"taking the macOS jobs of {REPOSITORY}, working in {state}")
+        switch = Switch()
         try:
             ports = PortWatch()
             while True:
-                serve_next(state, ports)
+                serve_next(state, ports, switch)
         finally:
-            take_jobs(False)
-            log("no longer taking jobs; GitHub's runners do")
+            switch.turn(False, "stopped")
 
 
-def serve_next(state: Path, ports: PortWatch) -> None:
+def serve_next(state: Path, ports: PortWatch, switch: Switch) -> None:
     """Runs a waiting job, or waits for one until it is time to ask again."""
     try:
         ports.look()
-        run = next_waiting_run()
+        switch.turn(has_room(state), f"{free_gb(state):.0f} GB are free on the disk")
+        run = next_waiting_run() if switch.on else None
         if run is not None and run_job(state, run, ports.lasting()):
             return
     except (subprocess.SubprocessError, OSError) as error:

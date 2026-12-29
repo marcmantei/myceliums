@@ -15,7 +15,7 @@ sandbox-exec ──► runner ──► admission hook: is this really that run?
    │                         no  ► the runner is killed before the first step
    │                         yes ► the job builds and tests
    ▼
-runner, home and temporary files are deleted; build cache and logs stay
+all it wrote is deleted, except for the built dependencies and the logs
 ```
 
 ## What may run on it
@@ -68,9 +68,14 @@ stopped, it deletes the variable and new runs go to GitHub's runners again. If t
 Mac loses power or network, jobs wait until it is back, at most 24 hours. To send
 them to GitHub instead: `gh variable delete MACOS_RUNNER`, then restart the run.
 
-It needs up to 40 GB on the internal disk, Xcode's command line tools, `gh` (logged
-in as a repository admin) and Homebrew's `protobuf`. Rust comes from the workflow.
-A job compiles six crates or runs six tests at once, so the Mac stays usable.
+It needs Xcode's command line tools, `gh` (logged in as a repository admin) and
+Homebrew's `protobuf`. Rust comes from the workflow. A job compiles four crates or
+runs four tests at once, so the Mac stays usable.
+
+A job writes up to 25 GB to the internal disk, and the service leaves 15 GB free.
+With less than 40 GB it first deletes its build cache (15 GB at most). If that is
+not enough, it takes no jobs until there is room again. If the disk fills up during
+a job, the job fails with "The runner has received a shutdown signal".
 
 Run `install.sh` itself, not `bash install.sh`: macOS shows the programs that
 Homebrew's bash starts no connections, and the sandbox needs to know which ports
