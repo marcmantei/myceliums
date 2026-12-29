@@ -1,6 +1,17 @@
 name: Update Homebrew Formula
 
 on:
+  # The last step of release.yml. The event below never comes from there: what a
+  # workflow does with its own token starts no other workflow.
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: true
+  # A release that somebody publishes by hand.
   release:
     types: [published]
   # Manually re-syncable. Without this the tap can only be corrected by cutting
@@ -39,20 +50,26 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Download checksums
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          curl -sL "https://github.com/marcmantei/myceliums/releases/download/${{ steps.version.outputs.tag }}/checksums-sha256.txt" -o checksums.txt
+          curl -fsSL --retry 5 "https://github.com/marcmantei/myceliums/releases/download/$TAG/checksums-sha256.txt" -o checksums.txt
           cat checksums.txt
 
+      # A formula without a checksum would install for nobody.
       - name: Parse checksums
         id: checksums
         run: |
-          get_sha() {
-            grep "$1" checksums.txt | awk '{print $1}'
+          set -euo pipefail
+          put_sha() {
+            sha=$(awk -v file="$2" '$2 == file {print $1}' checksums.txt)
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no checksum for $2"; exit 1; }
+            echo "$1=$sha" >> "$GITHUB_OUTPUT"
           }
-          echo "aarch64_apple=$(get_sha 'myc-aarch64-apple-darwin.tar.gz')" >> "$GITHUB_OUTPUT"
-          echo "x86_64_apple=$(get_sha 'myc-x86_64-apple-darwin.tar.gz')" >> "$GITHUB_OUTPUT"
-          echo "aarch64_linux=$(get_sha 'myc-aarch64-unknown-linux-gnu.tar.gz')" >> "$GITHUB_OUTPUT"
-          echo "x86_64_linux=$(get_sha 'myc-x86_64-unknown-linux-gnu.tar.gz')" >> "$GITHUB_OUTPUT"
+          put_sha aarch64_apple myc-aarch64-apple-darwin.tar.gz
+          put_sha x86_64_apple myc-x86_64-apple-darwin.tar.gz
+          put_sha aarch64_linux myc-aarch64-unknown-linux-gnu.tar.gz
+          put_sha x86_64_linux myc-x86_64-unknown-linux-gnu.tar.gz
 
       - name: Checkout homebrew-tap
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -120,3 +137,11 @@ jobs:
 
           git commit -m "Update myc to ${{ steps.version.outputs.version }}"
           git push
+
+      - name: Install from the tap
+        run: |
+          set -euo pipefail
+          brew=/home/linuxbrew/.linuxbrew/bin/brew
+          "$brew" install marcmantei/tap/myc
+          "$brew" test marcmantei/tap/myc
+          "$brew" list --versions myc | grep -F "${{ steps.version.outputs.version }}"

@@ -4,7 +4,7 @@ Get your codebase indexed and queryable in under 2 minutes.
 
 ## Prerequisites
 
-- **Rust/Cargo 1.70+** (for building from source) or a pre-built binary
+- **Rust 1.88 or newer** (for building from source) or a pre-built binary
 - A codebase you want to analyze
 
 ## Installation
