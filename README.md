@@ -204,7 +204,7 @@ myc serve --port 3000  # custom port
 cargo install myc
 ```
 
-To pin an exact version, add `--version 0.3.2 --locked`.
+To pin an exact version, add `--version 0.4.0 --locked`.
 
 **Homebrew:**
 

@@ -8,6 +8,32 @@ pull requests.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+The index now follows the code by itself, and one question answers what used to take an agent many searches.
+
+**Before you upgrade**
+
+- An index made by 0.3 is analyzed once more: by the next `myc analyze`, or by the first question if it has no vectors.
+- The default embedding model is now `jina-embeddings-v2-base-code`. It finds code better from questions in English, and embedding takes longer. For questions in other languages, or a quick first index, set `multilingual-e5-small`.
+- `myc mcp` offers ten tools instead of 55, under new names. `myc mcp --toolsets core,deprecated` keeps the old names for this release.
+- The tools answer in short text instead of JSON, and the Rust libraries return typed errors.
+
+**New**
+
+- Edits and commits are in the next answer without running an analysis, and a new git worktree or clone takes over index and vectors within seconds.
+- `explore_code` and `myc explore` answer "how does X work?" with the source of the functions involved.
+- Routes, events, callbacks, components, overridden methods and documentation are part of the graph.
+- Search covers all repositories, in the dashboard too. `myc scope` shows what an analysis would read, and a compiler's SCIP index can decide the calls.
+
+**More reliable on large repositories**
+
+- A call of a common name such as `items`, `map` or `clone` no longer leads to the wrong function.
+- Hotspots, centrality, cycles and file dependencies answer. They failed or gave zeros as soon as two functions called each other.
+- Unused functions come with the surest first and without tests, and an analysis names the files it leaves out.
+
+**Known gap:** in a Rust workspace, calls into another crate are not in the graph yet (#262).
+
 ### Breaking
 - **`find_callers` and `find_callees` answer in compact text; `impact_of_change` and `trace_flow` list hits grouped by file (#181).** A tool result stays in the agent's context and is re-sent with every later call, so the navigation tools now give one line per hit, `qualified_name kind :start-end`, under a heading line with its file (each file once), plus `[depth N via X]` past depth 1, `(resolved: …)` on name-matched edges, and the `Incomplete`/`Next` block. `find_callers`/`find_callees` no longer return `structuredContent` or an output schema; `detail: "full"` returns the previous JSON (`CallersOutput`/`CalleesOutput`) as text, now with each hit's `signature`. A file heading plus a qualified name is a handle every symbol parameter accepts, so `explain_symbol` shows any hit in full. `impact_of_change` (symbol and file mode) drops the *Files with dependents* section, which repeated the file headings, and pages over dependents; `trace_flow` marks the symbols on chains `[chain N, call K]`. Measured with the new `agent_eval.py replay` (`evals/agent/aeval/replay.py`; report: `evals/agent/results/2026-11-23-compact-output/REPLAY.md`), which replays the 265 myceliums calls of the #163/#171 sessions against two builds on the same Django and Vue indexes: 1,104,910 → 505,145 characters (274,810 → 136,478 tokens in `o200k_base`, an OpenAI tokenizer used for the ratio, not Claude's); `find_callers` 956,541 → 418,522, `find_callees` 78,335 → 33,043, `impact_of_change` 29,185 → 20,205, `trace_flow` 40,849 → 33,375. For every call of all four tools both builds give the same hits (file, qualified name, start line, depth or chain position, `via`, edge marks), totals, `Incomplete` reasons and `Next` step, and error results are the same text; the replay checks this. The deprecated `get_callers`/`get_callees` keep their structured output. `myc format-hook` reads both forms.
 - **Smaller tool definitions (#181).** The core tools' descriptions say what each answers and when to use it; how to read results moved into the server instructions, which are stated once per request instead of once per tool (Claude Code re-sends them, like the tool definitions, in every request prefix). Input schemas of every tool lose `$schema`, `title`, `format`, `minimum: 0` and the `null` an optional field added to `type` and `enum`; the core tools' `repo_id` and `offset` carry no description. What the model receives for the default profile (name, description and input schema of the nine core tools) went from 11,847 to 6,697 characters (2,807 → 1,592 tokens in `o200k_base`, not Claude's tokenizer; #178 measured the old definitions at about 5.4k Claude tokens); the server instructions grew from 1,548 to 1,778 characters. The `tools/list` JSON of the core profile went from 19,264 to 9,920 characters. A test (`tools_list_snapshot`) fails when the core definitions or the instructions grow more than 10 % past these sizes. The tool set, names and parameters are unchanged apart from the new `detail`.
@@ -246,7 +272,8 @@ pull requests.
 ### Added
 - Initial public release: tree-sitter parsing for 23 languages, call-graph construction, community detection, hybrid search, Cypher-like queries, an MCP server and the `myc` CLI.
 
-[Unreleased]: https://github.com/marcmantei/myceliums/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/marcmantei/myceliums/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/marcmantei/myceliums/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/marcmantei/myceliums/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/marcmantei/myceliums/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/marcmantei/myceliums/tree/v0.3.0

@@ -10,12 +10,12 @@ By default, myceliums expects a `.git` directory in the project root. If it does
 myc analyze ./my-folder --no-git-check
 ```
 
-This works with any myceliums command that targets a project path:
+`myc session` has the flag too. Questions need none once there is an index:
 
 ```bash
-myc analyze ./my-folder --no-git-check
-myc session ./my-folder --yes --no-git-check
-myc search "query" --no-git-check
+cd ./my-folder
+myc search "query"
+myc callers my_function
 ```
 
 ## Change Detection
