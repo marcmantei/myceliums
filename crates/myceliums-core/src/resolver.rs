@@ -26,7 +26,8 @@
 //!
 //!   Where several symbols remain, the call is linked to each of them,
 //!   labelled `ambiguous`, as long as there are at most
-//!   [`MAX_AMBIGUOUS_TARGETS`]; beyond that it gets no edge.
+//!   [`MAX_AMBIGUOUS_TARGETS`]; beyond that it gets no edge. The name alone
+//!   never links product code to test code.
 //!
 //! Where a SCIP index says what a name refers to, none of this is asked: a
 //! compiler has looked already ([`crate::scip`]).
@@ -454,6 +455,8 @@ struct Def {
     is_file_local: bool,
     /// Declared here and defined elsewhere: a function in a C header.
     is_prototype: bool,
+    /// Part of the project's tests.
+    is_test: bool,
 }
 
 impl Def {
@@ -616,6 +619,7 @@ impl CallResolver {
                 before_parameters.split_whitespace().any(|w| w == "static")
             },
             is_prototype: is_c && symbol.content.trim_end().ends_with(';'),
+            is_test: metadata.test,
         });
         self.by_name
             .entry(symbol.name.clone())
@@ -948,8 +952,25 @@ impl CallResolver {
             0 => Err(Unlinked::Unresolved),
             // The name says too little: no edge.
             n if n > MAX_AMBIGUOUS_TARGETS => Err(Unlinked::TooManyCandidates),
-            _ => Ok(targets),
+            _ => self.without_stand_ins(site, targets),
         }
+    }
+
+    /// `targets` without test code that only its name led to, if the call is
+    /// in product code. That calls no tests: it means the library's `items` or
+    /// `read_text` that a test has a stand-in for.
+    ///
+    /// Left out only now, after the stand-ins have counted as candidates. A
+    /// name they have is often a library's, so a method of the product that
+    /// shares it is no more certain a target than before.
+    fn without_stand_ins(&self, site: &Site, mut targets: Vec<(DefId, CallResolution)>) -> Targets {
+        if !site.caller.is_some_and(|caller| self.defs[caller].is_test) {
+            targets.retain(|&(id, how)| how > CallResolution::NameMatch || !self.defs[id].is_test);
+        }
+        if targets.is_empty() {
+            return Err(Unlinked::Unresolved);
+        }
+        Ok(targets)
     }
 
     /// Of several overloads (Java), the ones that can take `arg_count`
@@ -1974,6 +1995,47 @@ mod tests {
         let mut resolver = self::resolver(&symbols);
         declare_unknown(&mut resolver, "src/a.py", &["x"]);
         assert!(edges(&mut resolver, &[get]).is_empty());
+    }
+
+    /// Product code calls a library's `items`, not the only method of that
+    /// name in the project, which a test has as a stand-in.
+    #[test]
+    fn a_name_alone_does_not_link_product_code_to_a_test() {
+        let in_test = |mut symbol: CodeSymbol| {
+            symbol.metadata = Some(r#"{"test":true}"#.to_string());
+            symbol
+        };
+        let mut resolver = resolver(&[
+            function("src/a.py", "main", (1, 9)),
+            method("src/feed.py", "Feed.fetch_page", (1, 2)),
+            in_test(function("tests/test_a.py", "test_main", (1, 9))),
+            in_test(method("tests/test_a.py", "FakeRecord.items", (11, 12))),
+            in_test(method("tests/test_feed.py", "StubFeed.fetch_page", (1, 2))),
+        ]);
+        declare_unknown(&mut resolver, "src/a.py", &["x"]);
+        declare_unknown(&mut resolver, "tests/test_a.py", &["x"]);
+        let on_x = |file, caller, name| member(file, 2, caller, vec![ident("x")], name);
+        let calls = [
+            on_x("src/a.py", "main", "items"),
+            on_x("src/a.py", "main", "fetch_page"),
+            on_x("tests/test_a.py", "test_main", "items"),
+        ];
+        assert_eq!(
+            edges(&mut resolver, &calls),
+            [
+                // The stand-in for `Feed` makes it no more certain.
+                edge(
+                    "src/a.py::main",
+                    "src/feed.py::Feed.fetch_page",
+                    "ambiguous"
+                ),
+                edge(
+                    "tests/test_a.py::test_main",
+                    "tests/test_a.py::FakeRecord.items",
+                    "name-match"
+                ),
+            ]
+        );
     }
 
     /// `handler = authenticate; handler()` resolves to `authenticate`.
