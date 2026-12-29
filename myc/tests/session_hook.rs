@@ -163,10 +163,8 @@ fn builds_in_the_background_then_reports_a_fresh_index() {
     let project = git_project(tmp.path());
     let id = repo_id(&project);
 
-    // No index yet: the hook returns at once and says a build is running.
-    let started = Instant::now();
+    // No index yet: the hook says a build is running.
     let first = session_hook(&data, &project, &[]);
-    assert!(started.elapsed() < Duration::from_secs(5), "{first:?}");
     let v = hook_output(&first);
     let ctx = context(&v);
     assert!(ctx.contains(&id), "{ctx}");
@@ -219,42 +217,35 @@ fn a_slow_reindex_returns_at_once_and_leaves_no_zombie() {
     let data = tmp.path().join("data");
     let project = git_project(tmp.path());
     let pid_file = tmp.path().join("child.pid");
+    let may_end = tmp.path().join("may-end");
+    // Runs until it may end, or for a minute.
     let fake = script(
         tmp.path(),
         &format!(
-            "echo $$ > '{}'; echo fake-analyze \"$@\"; sleep 3",
-            pid_file.display()
+            "echo $$ > '{}'; echo fake-analyze \"$@\"
+             for i in $(seq 600); do [ -e '{}' ] && exit; sleep 0.1; done",
+            pid_file.display(),
+            may_end.display()
         ),
     );
 
-    // macOS checks a freshly linked program before its first start, which takes
-    // seconds for a debug build: not what is measured here.
-    let version = Command::new(env!("CARGO_BIN_EXE_myc"))
-        .arg("--version")
-        .output()
-        .expect("myc runs");
-    assert!(version.status.success());
-
-    let started = Instant::now();
     let out = session_hook(&data, &project, &[("MYC_SESSION_REINDEX_EXE", &fake)]);
-    let elapsed = started.elapsed();
     let v = hook_output(&out);
-    assert!(elapsed < Duration::from_secs(3), "hook waited {elapsed:?}");
     assert!(context(&v).contains("building in the background"), "{v}");
 
-    assert!(wait_until(Duration::from_secs(10), || pid_file.exists()));
-    let pid = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .to_string();
+    let read_pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();
+    assert!(wait_until(Duration::from_secs(30), || read_pid().ends_with('\n')));
+    let pid = read_pid().trim().to_string();
+    assert!(alive(&pid), "the hook waited for the end of the re-index");
     let log = data
         .join("logs")
         .join(format!("session-{}.log", repo_id(&project)));
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(wait_until(Duration::from_secs(30), || {
         std::fs::read_to_string(&log).is_ok_and(|t| t.contains("fake-analyze analyze "))
     }));
+    std::fs::write(&may_end, "").unwrap();
     assert!(
-        wait_until(Duration::from_secs(20), || !alive(&pid)),
+        wait_until(Duration::from_secs(30), || !alive(&pid)),
         "child {pid} still exists (running or a zombie)"
     );
 }

@@ -44,7 +44,16 @@ env:
 jobs:
   probe:
     name: Stack Probe (${{ matrix.os }}, ${{ matrix.profile }})
-    runs-on: ${{ matrix.os }}
+    # The macOS legs of the owner's runs go to the maintainer's Mac mini while it
+    # takes jobs: .github/macos-runner.
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' && vars.MACOS_RUNNER
+      && github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner
+      && (github.event.pull_request.head.repo.full_name || github.repository) == github.repository
+      && !startsWith(github.head_ref, 'dependabot/')
+      && format('{0}-{1}', vars.MACOS_RUNNER, github.run_id)
+      || matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -57,12 +66,13 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Install protoc (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         run: brew install protobuf
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: stack-probe-${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/main' }}

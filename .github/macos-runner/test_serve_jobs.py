@@ -1,0 +1,243 @@
+"""What may run on the Mac, and what a job can do there.
+
+    /usr/bin/python3 -m unittest discover -s .github/macos-runner
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from collections.abc import Iterable
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+import serve_jobs
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+
+
+def workflow_run(**changes) -> dict:
+    """A run of the owner's branch, as the API records it."""
+    person = {"login": serve_jobs.OWNER}
+    return {"id": 123, "event": "pull_request", "head_branch": "feat/x", "actor": person,
+            "triggering_actor": person, "head_repository": {"full_name": serve_jobs.REPOSITORY}, **changes}
+
+
+class TrustTest(unittest.TestCase):
+    def test_the_owners_runs_are_trusted(self):
+        for event in ("push", "pull_request", "schedule", "workflow_dispatch"):
+            self.assertIsNone(serve_jobs.distrust_reason(workflow_run(event=event)), event)
+
+    def test_all_other_runs_are_not(self):
+        stranger = {"login": "stranger"}
+        for case, changes in {
+            "a fork": {"head_repository": {"full_name": "stranger/myceliums"}, "actor": stranger,
+                       "triggering_actor": stranger},
+            "the owner pushed to the branch of a fork": {"head_repository": {"full_name": "stranger/myceliums"}},
+            "a deleted fork": {"head_repository": None},
+            "the owner restarted the run of someone else": {"actor": stranger},
+            "someone else restarted the owner's run": {"triggering_actor": stranger},
+            "Dependabot": {"actor": {"login": "dependabot[bot]"}, "triggering_actor": {"login": "dependabot[bot]"}},
+            "the owner updated a Dependabot branch": {"head_branch": "dependabot/cargo/serde-2"},
+            "an event that runs for strangers": {"event": "pull_request_target"},
+            "a comment": {"event": "issue_comment"},
+        }.items():
+            self.assertIsNotNone(serve_jobs.distrust_reason(workflow_run(**changes)), case)
+
+    def test_only_trusted_waiting_runs_of_this_mac_get_a_runner(self):
+        def job(status, label):
+            return {"jobs": [{"status": status, "labels": [label]}]}
+        runs = [workflow_run(id=6, status="queued"),
+                workflow_run(id=5, status="queued", head_repository=None),
+                workflow_run(id=4, status="in_progress"),
+                workflow_run(id=3, status="in_progress"),
+                workflow_run(id=2, status="in_progress"),
+                workflow_run(id=1, status="completed")]
+        answers = {"actions/runs?per_page=50": {"workflow_runs": runs},
+                   "actions/runs/2/jobs?per_page=100": job("queued", "macos-latest"),
+                   "actions/runs/3/jobs?per_page=100": job("queued", "myceliums-macos-2"),
+                   "actions/runs/4/jobs?per_page=100": job("in_progress", "myceliums-macos-4"),
+                   "actions/runs/6/jobs?per_page=100": job("queued", "myceliums-macos-6")}
+        with mock.patch.object(serve_jobs, "github", answers.__getitem__):
+            self.assertEqual(serve_jobs.next_waiting_run()["id"], 6)
+
+    def test_the_workflows_ask_for_the_mac_under_one_condition(self):
+        """A second wording could send jobs here that this Mac refuses: they would wait for a day."""
+        conditions = {}
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for expression in re.findall(r"\$\{\{(.*?)\}\}", path.read_text(), re.DOTALL):
+                if f"vars.{serve_jobs.SWITCH}" in expression:
+                    asks_for_mac = expression.split("|| 'macos-latest'")[0].split("|| matrix.os")[0]
+                    words = " ".join(asks_for_mac.replace("matrix.os == 'macos-latest' &&", "").split())
+                    conditions.setdefault(words, []).append(path.name)
+        self.assertEqual(len(conditions), 1, conditions)
+
+
+class AdmissionTest(unittest.TestCase):
+    def admit(self, repository: str, run_id: str) -> tuple[int, bool]:
+        """Exit code of the hook in a job of that run, and whether it was admitted."""
+        with tempfile.TemporaryDirectory() as directory:
+            hook, admitted = Path(directory, "hook.sh"), Path(directory, "admitted")
+            serve_jobs.write_admission_hook(hook, workflow_run(id=123), admitted)
+            # The runner starts it as `bash -e <file>`; the step after it is the job's.
+            job = subprocess.run(["bash", "-c", f"bash -e '{hook}'; exit 99"], capture_output=True,
+                                 env={"GITHUB_REPOSITORY": repository, "GITHUB_RUN_ID": run_id,
+                                      "PATH": os.environ["PATH"]}, start_new_session=True)
+            return job.returncode, admitted.exists()
+
+    def test_the_expected_run_is_admitted(self):
+        self.assertEqual(self.admit(serve_jobs.REPOSITORY, "123"), (99, True))
+
+    def test_the_job_of_another_run_is_killed_before_its_first_step(self):
+        self.assertEqual(self.admit(serve_jobs.REPOSITORY, "124"), (-9, False))
+        self.assertEqual(self.admit("stranger/myceliums", "123"), (-9, False))
+
+
+class RegistrationTest(unittest.TestCase):
+    def forget(self, status: int) -> None:
+        refusal = subprocess.CalledProcessError(1, "gh", stderr=f"gh: no (HTTP {status})")
+        with mock.patch.object(serve_jobs, "github", side_effect=refusal):
+            serve_jobs.forget_runner(1)
+
+    def test_a_registration_that_github_removes_itself_is_no_error(self):
+        self.forget(404)
+        self.forget(422)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.forget(403)
+
+
+class ServingTest(unittest.TestCase):
+    def test_a_stop_is_one_even_if_clearing_up_fails(self):
+        def stopped_during_a_job(*_):
+            try:
+                sys.exit(0)
+            finally:
+                raise OSError("GitHub is away")
+
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.multiple(serve_jobs, forget_leftovers=mock.DEFAULT, next_waiting_run=mock.DEFAULT,
+                                    take_jobs=mock.DEFAULT, log=mock.DEFAULT,
+                                    run_job=stopped_during_a_job) as replaced:
+            with self.assertRaises(SystemExit):
+                serve_jobs.serve(Path(state))
+            self.assertEqual(replaced["take_jobs"].call_args_list, [mock.call(True), mock.call(False)])
+
+
+class ListeningPortsTest(unittest.TestCase):
+    def test_reads_ports_of_both_address_families(self):
+        output = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  127.0.0.1.9333         *.*                    LISTEN     
+tcp46      0      0  *.8080                 *.*                    LISTEN     
+tcp6       0      0  ::1.9333               *.*                    LISTEN     
+tcp4       0      0  192.168.1.2.52341      140.82.121.6.443       ESTABLISHED
+"""
+        self.assertEqual(serve_jobs.listening_ports(output), {8080, 9333})
+
+    def test_a_list_without_our_own_port_does_not_count(self):
+        empty = subprocess.CompletedProcess("netstat", 0, stdout="", stderr="")
+        with mock.patch.object(serve_jobs.subprocess, "run", return_value=empty), self.assertRaises(OSError):
+            serve_jobs.ports_in_use()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the sandbox is macOS's")
+class SandboxTest(unittest.TestCase):
+    """What a job can and cannot do, tried out with the profile a job gets."""
+
+    @classmethod
+    def setUpClass(cls):
+        class Service(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        def serve(ports: Iterable[int] = (0,)) -> HTTPServer:
+            for port in ports:
+                try:
+                    service = HTTPServer(("127.0.0.1", port), Service)
+                except OSError:  # in use
+                    continue
+                threading.Thread(target=service.serve_forever, daemon=True).start()
+                return service
+            raise OSError("no port is free")
+
+        cls.running_program = serve()
+        # Where the runner has its directory, outside of everything that is denied by name.
+        cls.directory = tempfile.TemporaryDirectory(dir="/Users/Shared")
+        cls.state = Path(cls.directory.name).resolve()
+        for name in ("home", "tmp"):
+            (cls.state / name).mkdir()
+        serve_jobs.write_sandbox_profile(cls.state / "job.sb")
+        # Started during the job: a server of its tests on any free port, and a
+        # program on a port of its own, as a browser or a database has it.
+        cls.jobs_server = serve()
+        cls.later_program = serve(range(20000, 20100))
+
+    @classmethod
+    def tearDownClass(cls):
+        for service in (cls.running_program, cls.jobs_server, cls.later_program):
+            service.shutdown()
+            service.server_close()
+        cls.directory.cleanup()
+
+    def outcomes(self, commands: dict[str, str]) -> dict[str, bool]:
+        """Which of the commands succeed in a job. One job tries all of them."""
+        job = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-f", self.state / "job.sb", "-D", f"STATE={self.state}",
+             "/bin/bash", "-c", 'for command; do /bin/bash -c "$command" > /dev/null 2>&1; echo $?; done', "job",
+             *commands.values()],
+            cwd=self.state / "tmp", env=serve_jobs.job_environment(self.state), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=300, start_new_session=True)
+        codes = job.stdout.split()
+        self.assertEqual(len(codes), len(commands), job.stderr)
+        return {what: code == "0" for what, code in zip(commands, codes)}
+
+    def test_a_job_can_build(self):
+        port = self.jobs_server.server_port
+        outcomes = self.outcomes({
+            "write in its directory": "touch x",
+            "use temporary files": 'd=$(mktemp -d) && cp /bin/ls "$d/x" && cp "$d/x" y && rm -r "$d"',
+            "commit": "git init -q g && cd g && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m x",
+            "learn that it is outside a repository": "git rev-parse 2>&1 | grep -q 'not a git repository'",
+            "connect by TLS": "curl -sf --retry 2 -m 20 https://api.github.com/zen",
+            "compile and run": "echo 'int main(){return 0;}' > a.c && cc a.c -o a && ./a",
+            "start its tools without a search for them":
+                "for tool in cc git python3; do $tool --version 2>&1 | grep xcrun && exit 1; done; true",
+            "end a process it started": "sleep 30 & kill $!",
+            "connect to a server it started": f"curl -sf -m 5 http://127.0.0.1:{port}/",
+        })
+        self.assertEqual([what for what, possible in outcomes.items() if not possible], [])
+
+    def test_a_job_cannot_reach_the_person_who_owns_the_mac(self):
+        home = Path.home()
+        get = {program: f"curl -sf -m 5 http://127.0.0.1:{program.server_port}/"
+               for program in (self.running_program, self.later_program)}
+        for command in get.values():
+            self.assertEqual(subprocess.run(command.split()).returncode, 0)
+        outcomes = self.outcomes({
+            "list the home directory": f"ls '{home}'",
+            "read a file in it": f"head -c 1 '{home}/.zshrc' || head -c 1 '{home}/.gitconfig'",
+            "write into it": f"touch '{home}/.sandbox-test' && rm '{home}/.sandbox-test'",
+            "list the volumes": "ls /Volumes",
+            "list the account's temporary files": "ls /private/var/folders/*/*/T",
+            "write to /private/tmp": "touch /private/tmp/sandbox-test && rm /private/tmp/sandbox-test",
+            "list the keychain": f"security dump-keychain '{home}/Library/Keychains/login.keychain-db' | grep -q class",
+            "find a password in it": "security find-generic-password -l 'gh:github.com'",
+            "start something outside the sandbox": "launchctl submit -l sandbox-test -- /usr/bin/true",
+            "control another application": "osascript -e 'tell application \"Finder\" to get name of startup disk'",
+            "signal another process": f"kill -0 {os.getpid()}",
+            "read the environment of another process": f"sysctl -n kern.procargs2.{os.getpid()}",
+            "connect to a program that listens": get[self.running_program],
+            "connect to a program that starts during the job": get[self.later_program],
+        })
+        self.assertEqual([what for what, possible in outcomes.items() if possible], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

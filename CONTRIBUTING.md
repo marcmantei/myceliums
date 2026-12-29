@@ -57,7 +57,10 @@ behavior as described there.
 1. **Open an issue first** for significant changes — this avoids duplicate work and lets us discuss the approach.
 2. **Fork the repo** and create a feature branch from `main`.
 3. **Keep PRs focused** — one feature or fix per PR.
-4. **Write tests** for new functionality.
+4. **Write tests** for new functionality. A test must not depend on how fast
+   the machine is: the Mac that runs them has other work too. Measure processor
+   time, or check a state ("the child still runs"), and give up only after half a
+   minute.
 5. **Ensure CI checks pass** before submitting:
    ```bash
    cargo test --workspace
@@ -65,7 +68,8 @@ behavior as described there.
    cargo fmt --all -- --check
    ```
    CI also runs `cargo deny check` (advisories, licenses, sources — policy in
-   [`deny.toml`](deny.toml)), the test suite on macOS, and an MSRV build. A new
+   [`deny.toml`](deny.toml)), the test suite on macOS (for the maintainer's own
+   branches on [their Mac](.github/macos-runner/README.md)), and an MSRV build. A new
    dependency must pass `cargo deny check` locally (`cargo install cargo-deny
    --locked`).
 6. **Follow the [pull request template](.github/pull_request_template.md)** — it

@@ -154,19 +154,18 @@ mod tests {
     fn a_detached_child_runs_in_its_own_session_and_logs_to_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("logs").join("x.log");
-        let started = std::time::Instant::now();
         let mut child = spawn_detached(
             Path::new("/bin/sh"),
-            &["-c".into(), "echo out; echo err >&2; sleep 2".into()],
+            &["-c".into(), "echo out; echo err >&2; exec sleep 60".into()],
             &log,
         )
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(child.try_wait().unwrap().is_none(), "waited for its end");
         let pid = child.id() as libc::pid_t;
         // SAFETY: getsid only reads the session id of a process.
         let sid = unsafe { libc::getsid(pid) };
         assert_eq!(sid, pid, "child leads its own session");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let text = std::fs::read_to_string(&log).unwrap();
             if text.contains("out\n") && text.contains("err\n") {

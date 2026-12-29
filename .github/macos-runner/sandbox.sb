@@ -1,0 +1,55 @@
+;; What a job may do on this Mac: build and test in its own directory.
+;;
+;; The job runs under the account of the person who owns the Mac, so without this
+;; profile it could read everything that person can: keys, mail, other projects.
+;; STATE is the runner's own directory (serve_jobs.py passes it in).
+(version 1)
+(allow default)
+
+;; Change nothing outside its own directory.
+(deny file-write*)
+(allow file-write*
+    (subpath (param "STATE"))
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/dtracehelper")
+    (regex #"^/dev/tty"))
+
+;; Read nothing that belongs to people: home directories, other volumes, their
+;; temporary files. Whether a path exists stays visible, or tools that walk up
+;; to the root directory (git, cargo) would fail.
+(deny file-read-data file-read-xattr
+    (subpath "/Users")
+    (subpath "/Volumes")
+    (subpath "/private/tmp")
+    (subpath "/private/var/folders"))
+(allow file-read-data file-read-xattr (subpath (param "STATE")))
+;; The runner starts only if it can list every directory above its own.
+(allow file-read-data (path-ancestors (param "STATE")))
+
+;; mktemp ignores TMPDIR and insists on the account's temporary directory. A job
+;; may use such files there, but not list the directory: it cannot find others'.
+(allow file-read-data file-read-xattr file-write*
+    (regex #"^/private/var/folders/[^/]+/[^/]+/T/tmp\.[A-Za-z0-9]+(/|$)"))
+
+;; Leave other programs alone: no signals to them, no look at their arguments
+;; and environment, no remote control, nothing started outside the sandbox. The
+;; keychain is out of reach by its file; com.apple.SecurityServer stays allowed,
+;; because TLS does not work without it.
+(deny signal)
+(allow signal (target same-sandbox))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-lookup
+    (global-name "com.apple.securityd.xpc")
+    (global-name "com.apple.pasteboard.1")
+    (global-name "com.apple.coreservices.launchservicesd")
+    (global-name "com.apple.coreservices.quarantine-resolver"))
+
+;; Sockets of other programs (Docker, SSH agent). DNS goes through mDNSResponder.
+(deny network-outbound (subpath "/"))
+(allow network-outbound
+    (subpath (param "STATE"))
+    (literal "/private/var/run/mDNSResponder"))

@@ -85,13 +85,29 @@ jobs:
   # release workflow's native Intel runner.
   test-macos:
     name: Test (macOS)
-    runs-on: macos-latest
+    # The owner's runs go to the maintainer's Mac mini while it takes jobs, all
+    # others (forks, Dependabot) to GitHub's runner: .github/macos-runner.
+    runs-on: >-
+      ${{ vars.MACOS_RUNNER
+      && github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner
+      && (github.event.pull_request.head.repo.full_name || github.repository) == github.repository
+      && !startsWith(github.head_ref, 'dependabot/')
+      && format('{0}-{1}', vars.MACOS_RUNNER, github.run_id)
+      || 'macos-latest' }}
+    timeout-minutes: 90
+    # One Mac: a newer push to a pull request replaces the waiting or running job.
+    concurrency:
+      group: test-macos-${{ github.head_ref || github.run_id }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Same reason as the Linux test job: provenance tests need history.
           fetch-depth: 0
+      # The Mac mini has protoc and keeps its build of the dependencies itself.
       - name: Install protoc
+        if: runner.environment == 'github-hosted'
         run: brew install protobuf
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
         with:
@@ -100,6 +116,7 @@ jobs:
       # cache can never make cargo treat changed workspace sources as fresh
       # (plain actions/cache of target/ did exactly that on main after #114).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: test
           # Only main saves: PR caches are unusable elsewhere and crowd the 10 GB repo limit.

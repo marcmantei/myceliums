@@ -13,7 +13,7 @@
 //!   stack sized to the tree, and trees deeper than [`MAX_TREE_DEPTH`] are
 //!   refused.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use myceliums_core::parser::{
     parse_budget, ParseAbort, SourceLanguage, SourceParser, DEFAULT_PARSE_TIMEOUT, MAX_TREE_DEPTH,
@@ -74,10 +74,30 @@ const TREE_SITTER_LANGUAGES: &[SourceLanguage] = &[
     SourceLanguage::Svelte,
 ];
 
+/// The processor time this thread has used. Other programs of a busy machine
+/// do not count, so they fail no limit.
+#[cfg(unix)]
+fn processor_time() -> Duration {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime writes a timespec to the valid pointer; it is read
+    // only when the call says that it did.
+    let time = unsafe {
+        let status = libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr());
+        assert_eq!(status, 0, "the thread has a clock");
+        time.assume_init()
+    };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+#[cfg(not(unix))]
+fn processor_time() -> Duration {
+    std::time::UNIX_EPOCH.elapsed().unwrap()
+}
+
 /// Run both extraction paths, as the fuzz target does, and return how long
-/// they took together.
+/// they computed together.
 fn time_both_paths(lang: SourceLanguage, source: &str) -> Duration {
-    let start = Instant::now();
+    let before = processor_time();
     SourceParser::new(lang)
         .unwrap()
         .parse(source)
@@ -86,7 +106,7 @@ fn time_both_paths(lang: SourceLanguage, source: &str) -> Duration {
         .unwrap()
         .parse_with_dsl(source)
         .expect("parse_with_dsl succeeds");
-    start.elapsed()
+    processor_time() - before
 }
 
 fn issue_127_source() -> String {
@@ -146,30 +166,25 @@ fn issue_127_stalls_end_at_the_size_aware_budget() {
         let source = String::from_utf8_lossy(&input[1..]).into_owned();
         let budget = parse_budget(source.len(), DEFAULT_PARSE_TIMEOUT);
         for dsl in [false, true] {
-            // A shared CI machine can hold any one run up for a second.
-            let quickest = (0..3).map(|_| {
-                let mut parser = SourceParser::new(SourceLanguage::ObjectiveC).unwrap();
-                let start = Instant::now();
-                let result = if dsl {
-                    parser.parse_with_dsl(&source)
-                } else {
-                    parser.parse(&source)
-                };
-                let elapsed = start.elapsed();
-                // Should tree-sitter ever finish these, a fast success is fine too.
-                if let Err(err) = result {
-                    assert_eq!(
-                        err.parse_abort(),
-                        Some(&ParseAbort::Timeout(budget)),
-                        "{name} (dsl: {dsl}): {err:#}"
-                    );
-                }
-                elapsed
-            });
-            let quickest = quickest.min().unwrap();
+            let mut parser = SourceParser::new(SourceLanguage::ObjectiveC).unwrap();
+            let before = processor_time();
+            let result = if dsl {
+                parser.parse_with_dsl(&source)
+            } else {
+                parser.parse(&source)
+            };
+            let took = processor_time() - before;
+            // Should tree-sitter ever finish these, a fast success is fine too.
+            if let Err(err) = result {
+                assert_eq!(
+                    err.parse_abort(),
+                    Some(&ParseAbort::Timeout(budget)),
+                    "{name} (dsl: {dsl}): {err:#}"
+                );
+            }
             assert!(
-                quickest < budget + Duration::from_millis(750),
-                "{name} (dsl: {dsl}): took {quickest:?}, budget {budget:?}"
+                took < budget + Duration::from_millis(750),
+                "{name} (dsl: {dsl}): took {took:?}, budget {budget:?}"
             );
         }
     }
