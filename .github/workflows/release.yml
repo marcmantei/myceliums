@@ -76,8 +76,11 @@ jobs:
           # this back to macos-latest.
           - target: x86_64-apple-darwin
             os: macos-15-intel
+          # Also on an Intel Mac: GitHub often has no arm64 one free and gives
+          # the job up after 15 minutes (#270). This way round nothing is in the
+          # way, the build scripts ask for the architecture of the target.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -123,8 +126,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-release-
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-cargo-release-
 
       - name: Build binary
         if: matrix.target != 'aarch64-unknown-linux-gnu'
@@ -151,9 +154,9 @@ jobs:
             sha256sum myc-${{ matrix.target }}.tar.gz > myc-${{ matrix.target }}.tar.gz.sha256
           fi
 
-      # Cross-compiled, so it cannot run here: the `check` job does it.
+      # All of these machines are x86_64: the `check` job runs the arm64 packages.
       - name: Check the packaged binary
-        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        if: startsWith(matrix.target, 'x86_64-')
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: python3 .github/release/check_package.py "myc-${{ matrix.target }}.tar.gz" "$VERSION"
@@ -174,10 +177,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Built on x86_64: nothing has run it yet.
+          # Built on x86_64: nothing has run them yet.
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          # Once more on a Mac that is in daily use, if it takes jobs
+          # On a Mac that is in daily use, if it takes jobs
           # (.github/macos-runner/README.md).
           - target: aarch64-apple-darwin
             os: macos-latest

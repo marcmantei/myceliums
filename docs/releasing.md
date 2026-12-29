@@ -33,8 +33,8 @@ git push origin v0.4.0
 | Job | What it does |
 |---|---|
 | Version | The tag, the manifests and the changelog name the same version |
-| Build | Builds `myc` for Linux and macOS, each on x86_64 and arm64, and packages it |
-| Check | Uses every packaged program on its own kind of machine, with [`check_package.py`](../.github/release/check_package.py): analysis, callers, search by meaning, MCP server. The arm64 one for macOS runs on GitHub's Mac and on the [Mac that takes jobs](../.github/macos-runner/README.md) |
+| Build | Builds `myc` for Linux and macOS, each for x86_64 and arm64, and packages it. All on x86_64 machines: GitHub often has no arm64 Mac free |
+| Check | Uses every packaged program on its own kind of machine, with [`check_package.py`](../.github/release/check_package.py): analysis, callers, search by meaning, MCP server. The arm64 one for macOS runs on the [Mac that takes jobs](../.github/macos-runner/README.md), or on GitHub's if that one takes none |
 | Package the crates | Builds every crate from what would be uploaded |
 | Create Release | Bills of materials, checksums, build provenance and the GitHub release |
 | Publish the crates | crates.io. **A published version cannot be taken back**, only [yanked](https://doc.rust-lang.org/cargo/commands/cargo-yank.html) |
