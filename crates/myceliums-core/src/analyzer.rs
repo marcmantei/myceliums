@@ -80,6 +80,8 @@ struct VectorCounts {
     kept: usize,
     /// Of `stored`, those taken from the indexes of other checkouts.
     shared: usize,
+    /// Texts the embedding server took only cut short.
+    cut: usize,
     /// Why there are failures.
     error: Option<String>,
 }
@@ -704,6 +706,7 @@ impl Analyzer {
             );
         }
 
+        let mut cut = 0;
         let mut error = None;
         if !self.skip_embeddings && !self.defer_embeddings && !missing.is_empty() {
             match crate::embeddings::get_embedder_for(meta.clone()).await {
@@ -719,27 +722,27 @@ impl Analyzer {
                         .await;
                     match generated {
                         Ok(mut vectors) => {
+                            cut = vectors.cut;
                             error = vectors.refusal.take();
                             chunk_rows.extend(vectors.chunk_rows(&missing));
                             pairs.extend(vectors.into_symbol_rows(&missing));
                         }
                         Err(e) => {
                             warn!(
-                                "Failed to generate embeddings: {} ({} symbols left un-embedded)",
-                                e,
+                                "Failed to generate embeddings: {e:#} ({} symbols left \
+                                 un-embedded)",
                                 missing.len()
                             );
-                            error = Some(e.to_string());
+                            error = Some(format!("{e:#}"));
                         }
                     }
                 }
                 Err(e) => {
                     warn!(
-                        "Failed to load embedding model: {} ({} symbols left un-embedded)",
-                        e,
+                        "Failed to load embedding model: {e:#} ({} symbols left un-embedded)",
                         missing.len()
                     );
-                    error = Some(e.to_string());
+                    error = Some(format!("{e:#}"));
                 }
             }
         }
@@ -754,11 +757,9 @@ impl Analyzer {
                 n
             }
             Err(e) => {
-                warn!(
-                    "Failed to store embeddings: {} ({} symbols left un-embedded)",
-                    e, total
-                );
-                error = Some(e.to_string());
+                let e = anyhow::Error::from(e);
+                warn!("Failed to store embeddings: {e:#} ({total} symbols left un-embedded)");
+                error = Some(format!("{e:#}"));
                 0
             }
         };
@@ -785,6 +786,7 @@ impl Analyzer {
             // Nothing stored, nothing reused.
             kept: kept.min(stored),
             shared: shared.min(stored),
+            cut: cut.min(stored),
             error,
         }
     }
@@ -798,10 +800,10 @@ impl Analyzer {
     ) -> VectorCounts {
         let total = symbols.len();
         let failed = |what: &str, e: crate::MyceliumError| {
-            warn!("Failed to {what}: {e} ({total} symbols left un-embedded)");
+            warn!("Failed to {what}: {e:#} ({total} symbols left un-embedded)");
             VectorCounts {
                 failures: total,
-                error: Some(e.to_string()),
+                error: Some(format!("{e:#}")),
                 ..Default::default()
             }
         };
@@ -818,6 +820,7 @@ impl Analyzer {
             Ok(vectors) => vectors,
             Err(e) => return failed("generate embeddings", e),
         };
+        let cut = vectors.cut;
         let error = vectors.refusal.take();
         let chunk_rows = vectors.chunk_rows(&candidates);
         let rows = vectors.into_symbol_rows(&candidates);
@@ -836,6 +839,7 @@ impl Analyzer {
         VectorCounts {
             stored,
             failures: total - stored,
+            cut,
             error,
             ..Default::default()
         }
@@ -1631,6 +1635,7 @@ impl Analyzer {
             failures: embedding_failures,
             kept: embeddings_reused,
             shared: embeddings_shared,
+            cut: embeddings_cut,
             error: embedding_error,
         } = vectors;
 
@@ -1704,6 +1709,7 @@ impl Analyzer {
             embedding_error,
             embeddings_reused,
             embeddings_shared,
+            embeddings_cut,
             embeddings_pending,
             mentions_count,
             timing: Some(timing),
@@ -1854,6 +1860,7 @@ impl Analyzer {
                 embedding_error: None,
                 embeddings_reused: 0,
                 embeddings_shared: 0,
+                embeddings_cut: 0,
                 embeddings_pending: 0,
                 mentions_count: 0,
                 timing: None,
@@ -2357,6 +2364,7 @@ impl Analyzer {
         let VectorCounts {
             stored: embedding_count,
             failures: embedding_failures,
+            cut: embeddings_cut,
             error: embedding_error,
             ..
         } = vectors;
@@ -2400,6 +2408,7 @@ impl Analyzer {
             embedding_error,
             embeddings_reused: 0,
             embeddings_shared: 0,
+            embeddings_cut,
             embeddings_pending: 0,
             mentions_count,
             timing: None,
@@ -2917,6 +2926,9 @@ pub struct AnalysisResult {
     /// Of `symbols_embedded`, the vectors taken from the indexes of other
     /// checkouts of the project ([`Analyzer::with_other_checkouts`]).
     pub embeddings_shared: usize,
+    /// Texts of `symbols_embedded` that the embedding server refused whole and
+    /// took only cut short in this run (#272).
+    pub embeddings_cut: usize,
     /// Symbols a run with [`Analyzer::defer_embeddings`] left without a
     /// vector for [`crate::embed_pending`]; 0 otherwise.
     pub embeddings_pending: usize,
@@ -3882,6 +3894,7 @@ public class Uses {
             embedding_error: None,
             embeddings_reused: 0,
             embeddings_shared: 0,
+            embeddings_cut: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,
@@ -3916,6 +3929,7 @@ public class Uses {
             embedding_error: None,
             embeddings_reused: 0,
             embeddings_shared: 0,
+            embeddings_cut: 0,
             embeddings_pending: 0,
             mentions_count: 0,
             timing: None,

@@ -55,7 +55,9 @@ pub(crate) struct Job {
     time_left: Option<Duration>,
     started: Instant,
     finished: Option<Duration>,
-    /// What the embedding server answered to a text it does not take.
+    /// Texts the embedding server refused whole and took only cut short.
+    cut: usize,
+    /// What the embedding server answered to a text it has no vector for.
     refusal: Option<String>,
     pub state: JobState,
     /// Set to stop the job between two model batches.
@@ -97,16 +99,22 @@ impl Job {
                 )
             }
             JobState::Finished => {
+                let cut = match self.cut {
+                    0 => String::new(),
+                    cut => format!(
+                        " {cut} of them were cut short because the server refused the whole text."
+                    ),
+                };
                 let refused = self
                     .refusal
                     .as_ref()
                     .map(|refusal| {
                         let refused = self.total - self.done;
-                        format!(" The server does not take {refused} others: {refusal}")
+                        format!(" The server has no vector for {refused} others: {refusal}")
                     })
                     .unwrap_or_default();
                 format!(
-                    "Embeddings: built in the background with {}, {} symbols in {}.{refused}",
+                    "Embeddings: built in the background with {}, {} symbols in {}.{cut}{refused}",
                     self.model,
                     self.done,
                     minutes(self.finished.unwrap_or_default())
@@ -251,7 +259,7 @@ pub(crate) fn start(job: PendingJob) {
     start_with(job, cancel, async move {
         let store = Store::open_existing(&db_path, &repo_id)
             .await
-            .map_err(|e| format!("cannot open the index: {e}"))?;
+            .map_err(|e| format!("cannot open the index: {:#}", anyhow::Error::from(e)))?;
         let progress = |embedded: EmbeddingProgress| {
             update(&repo_id, |job| {
                 job.done = embedded.done;
@@ -263,7 +271,7 @@ pub(crate) fn start(job: PendingJob) {
             stop.load(Ordering::SeqCst)
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
     });
 }
 
@@ -283,6 +291,7 @@ fn start_with(
             time_left: None,
             started: Instant::now(),
             finished: None,
+            cut: 0,
             refusal: None,
             state: JobState::Running,
             cancel: cancel.clone(),
@@ -348,6 +357,7 @@ impl<G> Drop for Supervisor<G> {
         match outcome {
             Ok(outcome) => {
                 job.done = outcome.embedded;
+                job.cut = outcome.cut;
                 job.refusal = outcome.refusal;
                 job.state = if outcome.stopped {
                     JobState::Stopped
@@ -372,6 +382,7 @@ mod tests {
             time_left: None,
             started: Instant::now(),
             finished: Some(Duration::from_secs(300)),
+            cut: 0,
             refusal: None,
             state,
             cancel: Arc::default(),
@@ -400,11 +411,17 @@ mod tests {
         assert!(stopped.contains("call analyze to resume"), "{stopped}");
         let finished = job(400, 400, JobState::Finished).line();
         assert!(finished.contains("400 symbols in 5 min"), "{finished}");
+        assert!(!finished.contains("cut short"), "{finished}");
         let mut refused = job(397, 400, JobState::Finished);
+        refused.cut = 19;
         refused.refusal = Some("422: too long".to_string());
         let refused = refused.line();
         assert!(
-            refused.ends_with("does not take 3 others: 422: too long"),
+            refused.contains("19 of them were cut short because the server refused"),
+            "{refused}"
+        );
+        assert!(
+            refused.ends_with("has no vector for 3 others: 422: too long"),
             "{refused}"
         );
     }
@@ -478,6 +495,7 @@ mod tests {
             symbols_total: 10,
             pending: 10,
             embedded: 3,
+            cut: 0,
             refused: 0,
             refusal: None,
             stopped: true,
@@ -495,6 +513,26 @@ mod tests {
             assert_eq!(running_at_release, Some(true), "{name}");
             assert!(!is_running(&repo_id), "{name}");
         }
+    }
+
+    /// #272: whoever reads the report hears that vectors stand for the
+    /// beginning of their symbols.
+    #[test]
+    fn a_finished_job_says_how_many_texts_were_cut() {
+        let repo_id = "cut-texts";
+        let outcome = PendingOutcome {
+            symbols_total: 10,
+            pending: 10,
+            embedded: 10,
+            cut: 2,
+            refused: 0,
+            refusal: None,
+            stopped: false,
+        };
+        end_job(repo_id, Some(Ok(outcome)), || {});
+        let line = super::job(repo_id).unwrap().line();
+        jobs().remove(repo_id);
+        assert!(line.contains("2 of them were cut short"), "{line}");
     }
 
     /// A job of the same repository that starts as soon as the lock is free
@@ -535,6 +573,7 @@ mod tests {
                 symbols_total: 10,
                 pending: 10,
                 embedded: 3,
+                cut: 0,
                 refused: 0,
                 refusal: None,
                 stopped: true,

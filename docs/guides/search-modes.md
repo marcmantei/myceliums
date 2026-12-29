@@ -147,7 +147,7 @@ myc analyze . --skip-embeddings
 
 When using myceliums through MCP (e.g., in Claude Code or Cursor), the same search modes are available through one tool, `search_code`, and its `mode` parameter:
 
-- `mode=auto` (the default) runs hybrid search when the index has embeddings, and keyword search otherwise (the result says so)
+- `mode=auto` (the default) runs hybrid search when the index has embeddings, and keyword search otherwise, or when the embedding server gives no vector for the question (the result says so)
 - `mode=keyword` ranks by names, qualified names and signatures and needs no model
 - `mode=semantic` performs semantic search
 - `mode=hybrid` performs hybrid search, with optional reranking (`rerank=true`)

@@ -253,7 +253,7 @@ and line range.
 |-----------|------|----------|---------|-------------|
 | `query` | string | yes | | A name or a description of what the code does |
 | `repo_id` | string | no | working directory | Repository ID, or `*` for [all repositories](#all-repositories) |
-| `mode` | enum | no | `auto` | `auto`: hybrid when the index has embeddings, else keyword (the result says so). `keyword`: names, qualified names and signatures, no model. `semantic`: vector similarity only. `hybrid`: keyword and vector rankings fused |
+| `mode` | enum | no | `auto` | `auto`: hybrid, or keyword when the index has no embeddings or the question cannot be embedded (the result says so). `keyword`: names, qualified names and signatures, no model. `semantic`: vector similarity only. `hybrid`: keyword and vector rankings fused |
 | `limit` / `offset` | integer | no | `20` / `0` | Page (max 100) |
 | `rerank` | bool | no | `false` | Rerank the top 50 hybrid results with a cross-encoder |
 | `explain` | bool | no | `false` | Show the scoring breakdown of each result |
@@ -663,10 +663,13 @@ first vectors are stored. The job stages each symbol's vector next to its body
 chunks, every 1,024 symbols or 20 seconds, in tables the graph is not read
 from: the graph cache stays and running calls are not disturbed. At the end it
 moves the vectors onto the symbols' rows in one write (a search or impact call
-that this write interrupts runs once more) and compacts the tables.
+that this write interrupts runs once more) and compacts the tables. `server_stats`
+then says how it ended, also how many texts an embedding server refused or took
+only [cut short](commands.md#embedding-accounting).
 
-The job stops between two model batches, or between two reads of the model
-download, when the server stops serving (stdin closed, Ctrl-C) — the process
+The job stops between two model batches, during a request to an embedding
+server, or between two reads of the model download, when the MCP server stops
+serving (stdin closed, Ctrl-C) — the process
 waits for it at most 5 seconds — and when the index is built again, by
 `analyze` or by a refresh before an answer. A stopped or failed job keeps what it
 stored, and `analyze` of the still current index resumes it (a cached answer that

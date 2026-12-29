@@ -6,7 +6,7 @@
 //! another name) are deprecated aliases over the same implementation.
 
 use super::prelude::*;
-use myceliums_core::{Embedder, HybridParams, TestPolicy};
+use myceliums_core::{Embedder, HybridParams, MyceliumError, TestPolicy};
 use std::sync::Arc;
 
 /// Most results a search tool returns per page.
@@ -72,6 +72,15 @@ fn embedder_error(e: impl std::fmt::Display) -> ToolError {
         format!("Cannot load the embedding model for this index: {e}."),
         "call search_code with mode=keyword (needs no model), or re-run analyze",
     )
+}
+
+/// What a search by meaning failed with. Without a vector of the question, a
+/// search for its words still finds something (#272).
+fn meaning_error(what: &str, e: MyceliumError) -> ToolError {
+    match e {
+        MyceliumError::Embedding(reason) => ToolError::QuestionNotEmbedded { reason },
+        e => ToolError::internal(what, e),
+    }
 }
 
 /// Whether the index holds embedding vectors, read from the metadata
@@ -348,7 +357,7 @@ impl MyceliumsMcp {
         let query_vector = embedder
             .embed_query(query)
             .await
-            .map_err(|e| ToolError::internal("cannot embed the query", e))?;
+            .map_err(|e| meaning_error("cannot embed the query", e))?;
         let store = &graph.store();
         let results =
             myceliums_core::semantic_search(store.as_ref(), &query_vector, page.fetch(), &tests)
@@ -412,7 +421,7 @@ impl MyceliumsMcp {
         let mut results = if explain {
             core_hybrid_search_explain(embedder, &symbols, store.as_ref(), query, fetch, &params)
                 .await
-                .map_err(|e| ToolError::internal("hybrid search failed", e))?
+                .map_err(|e| meaning_error("hybrid search failed", e))?
         } else {
             myceliums_core::hybrid_search_with(
                 embedder,
@@ -423,7 +432,7 @@ impl MyceliumsMcp {
                 &params,
             )
             .await
-            .map_err(|e| ToolError::internal("hybrid search failed", e))?
+            .map_err(|e| meaning_error("hybrid search failed", e))?
         };
         // The vector half read the store directly; so does the warning.
         let warning = partial_index_warning(store).await;
@@ -556,8 +565,18 @@ impl MyceliumsMcp {
                 };
                 match embedder {
                     Some(embedder) => {
-                        self.hybrid_results(&graph, &embedder, query, page, rerank, explain, tests)
-                            .await?
+                        let found = self
+                            .hybrid_results(&graph, &embedder, query, page, rerank, explain, tests)
+                            .await;
+                        match found {
+                            Err(ToolError::QuestionNotEmbedded { reason }) => format!(
+                                "Keyword search (the question could not be embedded for search \
+                                 by meaning: {reason}).\n\n{}",
+                                self.keyword_results(&graph, query, page, explain, tests)
+                                    .await?
+                            ),
+                            found => found?,
+                        }
                     }
                     None if crate::embedding_jobs::is_running(&graph.info().id) => format!(
                         "Keyword search (embeddings are being built in the background; search \

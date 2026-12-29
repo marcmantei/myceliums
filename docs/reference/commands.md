@@ -54,7 +54,7 @@ index is reported explicitly, with the reason:
 
 ```
   Embeddings:    900 (900/1240 symbols)
-  ⚠ 340 of 1240 symbols could not be embedded and are invisible to semantic and hybrid search: Embedding request to http://127.0.0.1:8080/v1/embeddings failed. `myc analyze --force` embeds them and keeps the others.
+  ⚠ 340 of 1240 symbols could not be embedded and are invisible to semantic and hybrid search: Embedding request to http://127.0.0.1:8080/v1/embeddings failed: error sending request: client error (Connect): tcp connect error: Connection refused (os error 111). `myc analyze --force` embeds them and keeps the others.
 ```
 
 - **The graph is in use before the model runs.** `myc analyze` puts the new
@@ -67,7 +67,20 @@ index is reported explicitly, with the reason:
   its own is longer than the model reads, and is cut in half until the server
   takes it. A symbol of which the server does not even take 256 bytes stays
   without a vector and counts as a failure; three such in a row end the run,
-  because then it is not about the texts (#243).
+  because then it is not about the texts (#243). A symbol for which the server
+  returns a vector with `null` or NaN stays without one, too, and the run goes
+  on (#272).
+- **A text is cut only when the server refuses it for good.** Status 500 can
+  also mean an error that passes, so the whole text is sent again after 0.5, 1
+  and 2 seconds, and once more when the server has taken a part of it. If it
+  still takes only that part, all texts longer than the part are cut without
+  this wait. The vector of a cut text stands for the beginning of its symbol.
+  The summary counts them: `Embeddings: 1240 (1240/1240 symbols, 19 cut short
+  because the server refused the whole text)` (#272).
+- **A run that ends with an error counts every symbol without a vector as a
+  failure**, whether the model, the server or a write failed, as on a full
+  disk. A server that does not answer is such an error after
+  [300 seconds](config.md#embedding) (#272).
 - **A re-analysis keeps existing vectors.** Symbols whose embedding text is
   unchanged take their vector over from the index being replaced (same model
   only), shown as `Embeddings: 1240 (1243/1243 symbols, 1240 kept from the
