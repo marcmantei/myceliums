@@ -80,6 +80,8 @@ struct VectorCounts {
     kept: usize,
     /// Of `stored`, those taken from the indexes of other checkouts.
     shared: usize,
+    /// Why there are failures.
+    error: Option<String>,
 }
 
 /// Asked between steps of an analysis: `true` stops it with
@@ -702,6 +704,7 @@ impl Analyzer {
             );
         }
 
+        let mut error = None;
         if !self.skip_embeddings && !self.defer_embeddings && !missing.is_empty() {
             match crate::embeddings::get_embedder_for(meta.clone()).await {
                 Ok(embedder) => {
@@ -715,27 +718,29 @@ impl Analyzer {
                         )
                         .await;
                     match generated {
-                        Ok(vectors) => {
+                        Ok(mut vectors) => {
+                            error = vectors.refusal.take();
                             chunk_rows.extend(vectors.chunk_rows(&missing));
-                            pairs.extend(
-                                missing
-                                    .iter()
-                                    .zip(vectors.primary)
-                                    .map(|(s, v)| (s.uid.clone(), v)),
-                            );
+                            pairs.extend(vectors.into_symbol_rows(&missing));
                         }
-                        Err(e) => warn!(
-                            "Failed to generate embeddings: {} ({} symbols left un-embedded)",
-                            e,
-                            missing.len()
-                        ),
+                        Err(e) => {
+                            warn!(
+                                "Failed to generate embeddings: {} ({} symbols left un-embedded)",
+                                e,
+                                missing.len()
+                            );
+                            error = Some(e.to_string());
+                        }
                     }
                 }
-                Err(e) => warn!(
-                    "Failed to load embedding model: {} ({} symbols left un-embedded)",
-                    e,
-                    missing.len()
-                ),
+                Err(e) => {
+                    warn!(
+                        "Failed to load embedding model: {} ({} symbols left un-embedded)",
+                        e,
+                        missing.len()
+                    );
+                    error = Some(e.to_string());
+                }
             }
         }
 
@@ -753,6 +758,7 @@ impl Analyzer {
                     "Failed to store embeddings: {} ({} symbols left un-embedded)",
                     e, total
                 );
+                error = Some(e.to_string());
                 0
             }
         };
@@ -779,6 +785,59 @@ impl Analyzer {
             // Nothing stored, nothing reused.
             kept: kept.min(stored),
             shared: shared.min(stored),
+            error,
+        }
+    }
+
+    /// Embeds and stores the vectors of the `symbols` of changed files.
+    #[cfg(feature = "embeddings")]
+    async fn embed_changed(
+        &self,
+        symbols: &[CodeSymbol],
+        meta: &crate::embeddings::IndexEmbeddingMeta,
+    ) -> VectorCounts {
+        let total = symbols.len();
+        let failed = |what: &str, e: crate::MyceliumError| {
+            warn!("Failed to {what}: {e} ({total} symbols left un-embedded)");
+            VectorCounts {
+                failures: total,
+                error: Some(e.to_string()),
+                ..Default::default()
+            }
+        };
+        let embedder = match crate::embeddings::get_embedder_for(meta.clone()).await {
+            Ok(embedder) => embedder,
+            Err(e) => return failed("load embedding model", e),
+        };
+        let candidates: Vec<&CodeSymbol> = symbols.iter().collect();
+        let progress = self.embedding_progress();
+        let mut vectors = match embedder
+            .embed_index(&candidates, self.embed_options(), None, progress.as_deref())
+            .await
+        {
+            Ok(vectors) => vectors,
+            Err(e) => return failed("generate embeddings", e),
+        };
+        let error = vectors.refusal.take();
+        let chunk_rows = vectors.chunk_rows(&candidates);
+        let rows = vectors.into_symbol_rows(&candidates);
+        let stored = match self.store.store_embeddings(rows).await {
+            Ok(stored) => stored,
+            Err(e) => return failed("store embeddings", e.into()),
+        };
+        if stored > 0 {
+            self.record_embedding_meta(meta).await;
+            if let Err(e) = self.store.store_chunk_vectors(chunk_rows).await {
+                warn!("Failed to store chunk vectors: {e} (long symbols keep their first window)");
+            }
+        }
+        // One vector per symbol at most.
+        debug_assert!(stored <= total);
+        VectorCounts {
+            stored,
+            failures: total - stored,
+            error,
+            ..Default::default()
         }
     }
 
@@ -1552,6 +1611,7 @@ impl Analyzer {
             failures: embedding_failures,
             kept: embeddings_reused,
             shared: embeddings_shared,
+            error: embedding_error,
         } = vectors;
 
         self.record_fingerprints(&fingerprints).await;
@@ -1621,6 +1681,7 @@ impl Analyzer {
             symbols_total,
             symbols_embedded: embedding_count,
             embedding_failures,
+            embedding_error,
             embeddings_reused,
             embeddings_shared,
             embeddings_pending,
@@ -1770,6 +1831,7 @@ impl Analyzer {
                 symbols_total: 0,
                 symbols_embedded: 0,
                 embedding_failures: 0,
+                embedding_error: None,
                 embeddings_reused: 0,
                 embeddings_shared: 0,
                 embeddings_pending: 0,
@@ -2252,81 +2314,23 @@ impl Analyzer {
         all_rels.extend(name_refs.relationships);
         self.store.store_relationships(&all_rels).await?;
 
-        // Generate embeddings if not skipped and feature enabled.
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_count: usize = 0;
-        #[cfg(not(feature = "embeddings"))]
-        let embedding_failures: usize = 0;
-
         // Symbols in this incremental batch are the embedding candidates.
         let symbols_total = all_symbols.len();
 
+        // Generate embeddings if not skipped and feature enabled.
+        #[cfg(not(feature = "embeddings"))]
+        let vectors = VectorCounts::default();
         #[cfg(feature = "embeddings")]
-        let (embedding_count, embedding_failures): (usize, usize) = match &embed_meta {
-            None => (0, 0),
-            Some(meta) => match crate::embeddings::get_embedder_for(meta.clone()).await {
-                Ok(embedder) => {
-                    let candidates: Vec<&CodeSymbol> = all_symbols.iter().collect();
-                    let progress = self.embedding_progress();
-                    match embedder
-                        .embed_index(&candidates, self.embed_options(), None, progress.as_deref())
-                        .await
-                    {
-                        Ok(vectors) => {
-                            let chunk_rows = vectors.chunk_rows(&candidates);
-                            let pairs: Vec<(String, Vec<f32>)> = all_symbols
-                                .iter()
-                                .zip(vectors.primary)
-                                .map(|(s, v)| (s.uid.clone(), v))
-                                .collect();
-                            match self.store.store_embeddings(pairs).await {
-                                Ok(n) => {
-                                    if n > 0 {
-                                        self.record_embedding_meta(meta).await;
-                                        if let Err(e) =
-                                            self.store.store_chunk_vectors(chunk_rows).await
-                                        {
-                                            warn!(
-                                                "Failed to store chunk vectors: {e} (long \
-                                                 symbols keep their first window)"
-                                            );
-                                        }
-                                    }
-                                    // `n` counts stored vectors, one per candidate
-                                    // symbol, so it never exceeds `symbols_total`.
-                                    debug_assert!(n <= symbols_total);
-                                    (n, symbols_total - n)
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "Failed to store embeddings: {} \
-                                         ({} symbols left un-embedded)",
-                                        e, symbols_total
-                                    );
-                                    (0, symbols_total)
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to generate embeddings: {} \
-                                 ({} symbols left un-embedded)",
-                                e, symbols_total
-                            );
-                            (0, symbols_total)
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to load embedding model: {} \
-                         ({} symbols left un-embedded)",
-                        e, symbols_total
-                    );
-                    (0, symbols_total)
-                }
-            },
+        let vectors = match &embed_meta {
+            None => VectorCounts::default(),
+            Some(meta) => self.embed_changed(&all_symbols, meta).await,
         };
+        let VectorCounts {
+            stored: embedding_count,
+            failures: embedding_failures,
+            error: embedding_error,
+            ..
+        } = vectors;
 
         // Fold this batch into the index-wide embedding accounting so query-time
         // partial-index warnings stay accurate after an incremental re-index.
@@ -2364,6 +2368,7 @@ impl Analyzer {
             symbols_total,
             symbols_embedded: embedding_count,
             embedding_failures,
+            embedding_error,
             embeddings_reused: 0,
             embeddings_shared: 0,
             embeddings_pending: 0,
@@ -2856,7 +2861,7 @@ fn refuse_incremental_template_mix(
 }
 
 /// Summary statistics returned after a full or incremental analysis.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct AnalysisResult {
     /// Number of code symbols (functions, classes, etc.) indexed.
     pub symbol_count: usize,
@@ -2873,6 +2878,9 @@ pub struct AnalysisResult {
     /// Symbols whose embedding generation or storage failed. Non-zero means the
     /// index is partial and semantic/hybrid search will omit those symbols.
     pub embedding_failures: usize,
+    /// Why there are `embedding_failures`: the error of the model, the
+    /// embedding server or the store.
+    pub embedding_error: Option<String>,
     /// Of `symbols_embedded`, the vectors taken over from the index this run
     /// replaced (unchanged symbols, same model) instead of being embedded
     /// again. 0 for incremental runs.
@@ -3747,6 +3755,7 @@ public class Uses {
             symbols_total: 0,
             symbols_embedded: 0,
             embedding_failures: 0,
+            embedding_error: None,
             embeddings_reused: 0,
             embeddings_shared: 0,
             embeddings_pending: 0,
@@ -3857,6 +3866,7 @@ public class Uses {
             symbols_total: 10,
             symbols_embedded: 6,
             embedding_failures: 4,
+            embedding_error: None,
             embeddings_reused: 0,
             embeddings_shared: 0,
             embeddings_pending: 0,
@@ -3890,6 +3900,7 @@ public class Uses {
             symbols_total: 4,
             symbols_embedded: 4,
             embedding_failures: 0,
+            embedding_error: None,
             embeddings_reused: 0,
             embeddings_shared: 0,
             embeddings_pending: 0,

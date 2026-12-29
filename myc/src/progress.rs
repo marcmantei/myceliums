@@ -1,5 +1,7 @@
 //! Progress reporting for `myc analyze` on stderr.
 
+use std::time::{Duration, Instant};
+
 /// Progress bar reporter using `indicatif`. Draws on stderr so stdout
 /// stays clean for JSON hook output.
 pub(crate) struct IndicatifReporter {
@@ -26,6 +28,13 @@ impl IndicatifReporter {
         if let Some(bar) = guard.take() {
             bar.finish_and_clear();
         }
+    }
+}
+
+/// No bar stays on the screen when the run ends early.
+impl Drop for IndicatifReporter {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -149,9 +158,16 @@ impl myceliums_core::progress::ProgressReporter for IndicatifReporter {
     }
 }
 
+/// Time between two lines of a [`PlainReporter`] about the embedding.
+const PLAIN_INTERVAL: Duration = Duration::from_secs(60);
+
 /// For a log or a pipe: names the phases that come after the graph, so that a
-/// run that takes long there shows it (#172).
-pub(crate) struct PlainReporter;
+/// run that takes long there shows it (#172), and how far the embedding is.
+#[derive(Default)]
+pub(crate) struct PlainReporter {
+    /// When the embedding began, and when it was last heard of.
+    embedding: std::sync::Mutex<Option<(Instant, Instant)>>,
+}
 
 impl myceliums_core::progress::ProgressReporter for PlainReporter {
     fn report(&self, phase: myceliums_core::progress::AnalysisPhase) {
@@ -159,7 +175,44 @@ impl myceliums_core::progress::ProgressReporter for PlainReporter {
         match phase {
             AnalysisPhase::DetectingCommunities => eprintln!("Detecting communities..."),
             AnalysisPhase::TracingProcesses => eprintln!("Tracing processes..."),
+            AnalysisPhase::GeneratingEmbeddings { current, total } => {
+                let now = Instant::now();
+                let mut embedding = self.embedding.lock().unwrap();
+                let (began, last) = embedding.get_or_insert((now, now));
+                if now - *last >= PLAIN_INTERVAL && current < total {
+                    *last = now;
+                    eprintln!("{}", embedding_line(current, total, now - *began));
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// `Embedded 1200 of 5600 symbols, about 12 min left`.
+fn embedding_line(current: usize, total: usize, elapsed: Duration) -> String {
+    let mut line = format!("Embedded {current} of {total} symbols");
+    if current > 0 {
+        let left = elapsed.as_secs_f64() * (total - current) as f64 / current as f64;
+        line += &format!(", about {:.0} min left", (left / 60.0).ceil());
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_says_how_far_the_embedding_is() {
+        let minutes = |n: u64| Duration::from_secs(60 * n);
+        assert_eq!(
+            embedding_line(1000, 5000, minutes(3)),
+            "Embedded 1000 of 5000 symbols, about 12 min left"
+        );
+        assert_eq!(
+            embedding_line(0, 5000, minutes(3)),
+            "Embedded 0 of 5000 symbols"
+        );
     }
 }

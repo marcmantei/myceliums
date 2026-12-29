@@ -492,14 +492,8 @@ impl ModelIndex {
             .context("embedding the corpus")?;
         let chunk_rows = vectors.chunk_rows(&refs);
         let embed = vectors.stats.clone();
-        let pairs: Vec<(String, Vec<f32>)> = corpus
-            .symbols()
-            .iter()
-            .zip(vectors.primary)
-            .map(|(symbol, vector)| (symbol.uid.clone(), vector))
-            .collect();
         let stored = store
-            .store_embeddings(pairs)
+            .store_embeddings(vectors.into_symbol_rows(&refs))
             .await
             .context("storing corpus embeddings")?;
         if stored != corpus.len() {

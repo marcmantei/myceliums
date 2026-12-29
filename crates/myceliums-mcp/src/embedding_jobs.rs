@@ -53,6 +53,8 @@ pub(crate) struct Job {
     pub total: usize,
     started: Instant,
     finished: Option<Duration>,
+    /// What the embedding server answered to a text it does not take.
+    refusal: Option<String>,
     pub state: JobState,
     /// Set to stop the job between two model batches.
     cancel: Arc<AtomicBool>,
@@ -102,12 +104,22 @@ impl Job {
                     self.model, self.done, self.total
                 )
             }
-            JobState::Finished => format!(
-                "Embeddings: built in the background with {}, {} symbols in {}.",
-                self.model,
-                self.done,
-                minutes(self.finished.unwrap_or_default())
-            ),
+            JobState::Finished => {
+                let refused = self
+                    .refusal
+                    .as_ref()
+                    .map(|refusal| {
+                        let refused = self.total - self.done;
+                        format!(" The server does not take {refused} others: {refusal}")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "Embeddings: built in the background with {}, {} symbols in {}.{refused}",
+                    self.model,
+                    self.done,
+                    minutes(self.finished.unwrap_or_default())
+                )
+            }
             JobState::Stopped => format!(
                 "Embeddings: background embedding with {} stopped after {}/{} symbols; call \
                  analyze to resume it.",
@@ -277,6 +289,7 @@ fn start_with(
             total: job.pending,
             started: Instant::now(),
             finished: None,
+            refusal: None,
             state: JobState::Running,
             cancel: cancel.clone(),
         },
@@ -341,6 +354,7 @@ impl<G> Drop for Supervisor<G> {
         match outcome {
             Ok(outcome) => {
                 job.done = outcome.embedded;
+                job.refusal = outcome.refusal;
                 job.state = if outcome.stopped {
                     JobState::Stopped
                 } else {
@@ -363,6 +377,7 @@ mod tests {
             total,
             started: Instant::now() - Duration::from_secs(120),
             finished: Some(Duration::from_secs(300)),
+            refusal: None,
             state,
             cancel: Arc::default(),
         }
@@ -386,6 +401,13 @@ mod tests {
         assert!(stopped.contains("call analyze to resume"), "{stopped}");
         let finished = job(400, 400, JobState::Finished).line();
         assert!(finished.contains("400 symbols in 5 min"), "{finished}");
+        let mut refused = job(397, 400, JobState::Finished);
+        refused.refusal = Some("422: too long".to_string());
+        let refused = refused.line();
+        assert!(
+            refused.ends_with("does not take 3 others: 422: too long"),
+            "{refused}"
+        );
     }
 
     /// A job whose work panics ends as failed, releases the repository's
@@ -457,6 +479,8 @@ mod tests {
             symbols_total: 10,
             pending: 10,
             embedded: 3,
+            refused: 0,
+            refusal: None,
             stopped: true,
         };
         for (name, outcome) in [
@@ -512,6 +536,8 @@ mod tests {
                 symbols_total: 10,
                 pending: 10,
                 embedded: 3,
+                refused: 0,
+                refusal: None,
                 stopped: true,
             })
         });

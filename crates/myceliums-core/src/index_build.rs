@@ -10,7 +10,8 @@ use crate::analyzer::{repo_id_from_path, repo_name_from_path, AnalysisResult, An
 use crate::cache::get_head_commit;
 use crate::community::{CommunityPlan, CommunityState, CommunityStatus};
 use crate::config::ProjectConfig;
-use crate::embeddings::{IndexEmbeddingMeta, PreviousVectors};
+use crate::embedding_stats::EmbeddingStats;
+use crate::embeddings::{EmbedOptions, IndexEmbeddingMeta, PreviousVectors};
 use crate::error::Result;
 use crate::freshness::{files_to_read, record_read_besides};
 use crate::index_scope::IndexScope;
@@ -125,9 +126,55 @@ pub struct BuiltIndex {
     pub community_status: CommunityStatus,
     /// How many processes were traced.
     pub processes: usize,
-    /// The model for the symbols left without a vector, if there are any
-    /// ([`IndexBuild::embed_later`]).
+    /// The model for the symbols left without a vector, if
+    /// [`IndexBuild::embed_later`] left any.
     pub pending_model: Option<String>,
+}
+
+impl BuiltIndex {
+    /// Embeds the symbols that [`IndexBuild::embed_later`] left without a
+    /// vector, and waits for it, while the graph is in use already (#243).
+    /// Whatever ends this early leaves what it has embedded, and the next
+    /// analysis embeds the rest.
+    ///
+    /// An error of the model or of the embedding server is no error of this
+    /// function: [`BuiltIndex::analysis`] says what became of the symbols.
+    pub async fn embed_pending(
+        &mut self,
+        data_dir: &Path,
+        options: EmbedOptions,
+        progress: &dyn ProgressReporter,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let live = RepoRegistry::repo_db_path(data_dir, &self.info.id);
+        let store = Store::open_existing(&live, &self.info.id).await?;
+        let report = |current: usize, total: usize| {
+            progress.report(AnalysisPhase::GeneratingEmbeddings { current, total })
+        };
+        let outcome = crate::embed_pending(&store, options, Some(&report), &|| false).await;
+
+        let analysis = &mut self.analysis;
+        analysis.embedding_error = match outcome {
+            Ok(outcome) => outcome.refusal,
+            Err(e) => Some(e.to_string()),
+        };
+        // The account of all runs that embedded this index, also of one that
+        // ended with an error.
+        if let Some(stats) = EmbeddingStats::load(&store).await? {
+            analysis.embedding_count = stats.symbols_embedded;
+            analysis.symbols_embedded = stats.symbols_embedded;
+            analysis.embedding_failures = stats.embedding_failures;
+            analysis.embeddings_pending = stats
+                .symbols_total
+                .saturating_sub(stats.symbols_embedded + stats.embedding_failures);
+        }
+        let embedding_ms = started.elapsed().as_secs_f64() * 1000.0;
+        analysis.timing = analysis
+            .timing
+            .take()
+            .map(|timing| timing.with_embedding(embedding_ms));
+        Ok(())
+    }
 }
 
 impl IndexBuild {
@@ -515,6 +562,63 @@ mod tests {
         // Somebody asked for the other one.
         let w = repo_id_from_path(&project.join("w"));
         assert!(registry.get(&w).is_some());
+    }
+
+    /// #243: the graph is in use before the model ran, and what the model or
+    /// the server does not do is said, not lost.
+    #[tokio::test]
+    async fn an_index_is_embedded_while_it_is_in_use() {
+        use crate::pending_embeddings::tests::{config, embedding_server_with};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let is_down = Arc::new(AtomicBool::new(true));
+        let server_is_down = is_down.clone();
+        let (base_url, _) =
+            embedding_server_with(move |_| server_is_down.load(Ordering::SeqCst).then_some(503))
+                .await;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project = repository(dir.path()).canonicalize().unwrap();
+        std::fs::write(project.join("src/b.ts"), "export function b() {}").unwrap();
+        let lock = lock(&data, &project);
+        let build = || async {
+            let options = BuildOptions::default();
+            let config = Some(config(&base_url));
+            let build = IndexBuild::prepare(&data, &project, config, options).await;
+            let built = build.unwrap().embed_later().run(&lock).await;
+            built.unwrap()
+        };
+        let options = EmbedOptions::default();
+
+        let mut built = build().await;
+        let total = built.analysis.symbols_total;
+        assert!(total > 0);
+        assert_eq!(built.analysis.embeddings_pending, total);
+        let registry = RepoRegistry::load(&registry_path(&data)).unwrap();
+        assert!(registry.get(&built.info.id).is_some(), "in use already");
+        built
+            .embed_pending(&data, options, &SilentReporter)
+            .await
+            .unwrap();
+        let analysis = &built.analysis;
+        assert_eq!(analysis.embedding_failures, total);
+        assert_eq!(analysis.embeddings_pending, 0);
+        let error = analysis.embedding_error.as_deref().unwrap();
+        assert!(error.contains("503"), "{error}");
+
+        is_down.store(false, Ordering::SeqCst);
+        let mut built = build().await;
+        built
+            .embed_pending(&data, options, &SilentReporter)
+            .await
+            .unwrap();
+        let analysis = &built.analysis;
+        assert_eq!(analysis.symbols_embedded, total);
+        assert_eq!(analysis.embedding_failures, 0);
+        assert_eq!(analysis.embedding_error, None);
+        let timing = analysis.timing.as_ref().unwrap();
+        assert!(timing.embedding_generation_ms > 0.0);
+        // Nothing left to do for the next one.
+        assert_eq!(build().await.analysis.embeddings_pending, 0);
     }
 
     #[tokio::test]
