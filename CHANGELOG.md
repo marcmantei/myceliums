@@ -182,6 +182,7 @@ pull requests.
 - Lint findings in test code, now that clippy covers `--all-targets` (#81–#85, #87).
 - Hybrid search returns tied results in a fixed order instead of a per-process random one (#92).
 - The manual benchmarks workflow no longer hides failing benches behind `continue-on-error` (#92).
+- **Product code no longer seems to call test code (#246).** A call on a value of unknown type is linked by the method's name alone, and often a test's stand-in has the project's only method of that name: `payload.items()` led to a test class with a method `items`. Such an edge is now left out when the caller is not test code itself. In celery that is 58 of 7,731 call edges, in Vue 106 of 3,719. What an import or a known type proves stays. Re-run `myc analyze` to correct an existing index.
 
 ### Removed
 - The `benchmark` job in `ci.yml`, which could never run (#90).
